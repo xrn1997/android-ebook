@@ -21,7 +21,7 @@ fun List<SearchBookEntity>.applying(event: BookShelfEvent): List<SearchBookEntit
     val (book, add) = when (event) {
         is BookShelfEvent.Added -> event.bookShelf to true
         is BookShelfEvent.Removed -> event.bookShelf to false
-        is BookShelfEvent.ProgressUpdated, is BookShelfEvent.ChaptersUpdated -> return this
+        is BookShelfEvent.ProgressUpdated, is BookShelfEvent.MatchMetaUpdated, is BookShelfEvent.ChaptersUpdated -> return this
     }
     if (indexOfFirst { it.noteUrl == book.noteUrl && it.add != add } == -1) return this
     return map { item ->

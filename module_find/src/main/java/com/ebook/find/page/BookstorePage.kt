@@ -37,11 +37,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -76,43 +76,24 @@ import com.ebook.db.entity.LibraryKindBookListEntity
 import com.ebook.db.entity.SearchBookEntity
 import com.ebook.find.R
 import com.ebook.find.entity.BookType
+import com.ebook.find.mvvm.viewmodel.LibraryIntent
 import com.ebook.find.mvvm.viewmodel.LibrarySourceState
 import com.ebook.find.mvvm.viewmodel.LibraryViewModel
 import com.therouter.TheRouter
-import com.xrn1997.common.mvvm.IBaseRefreshView
-import com.xrn1997.common.mvvm.util.MvvmBinder
 import com.xrn1997.common.ui.RefreshableList
 
 /**
  * 书城页（Compose）：替代原 MainFindFragment（ViewBinding + RefreshView 壳）。
  *
- * - 刷新容器：lib_common 的 [RefreshableList]（Material3 PullToRefreshBox）
- * - 刷新信号：ViewModel 的 internal Channel 只能经 [MvvmBinder] 消费，
- *   经 [IBaseRefreshView] 映射到本地 isRefreshing 状态
- * - 工具栏：原 BaseMvvmRefreshFragment 的 toolbarView → [TopAppBar]（colorSurface 语义色）
+ * - 刷新容器：lib_common 的 [RefreshableList]（Material3 PullToRefreshBox），由 [LibraryViewModel.uiState] 的 `refresh` 快照驱动
+ * - 工具栏：[TopAppBar]（colorSurface 语义色），由本页自己的标题栏承载
  * - 书源（ADR-0016 P3-c）：顶部一颗切换胶囊 + 无可用书源时的引导态。
- *   页面**不主动触发首屏刷新**：书库与分类都由 `LibraryViewModel.currentSource` 驱动，
- *   旧写法那个 `LaunchedEffect(Unit) { refreshData() }` 与它并发会各拉一次同一个源
+ *   页面**不主动触发首屏刷新**：书库与分类都由 `LibraryViewModel` 订阅默认源驱动
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BookstorePage(viewModel: LibraryViewModel = hiltViewModel()) {
-    val kindBooks by viewModel.list.collectAsState()
-    val bookTypes by viewModel.bookTypeList.collectAsState()
-    val sources by viewModel.sources.collectAsState()
-    val currentSource by viewModel.currentSource.collectAsState()
-    val sourceState by viewModel.sourceState.collectAsState()
-    var isRefreshing by remember { mutableStateOf(false) }
-    // 刷新信号绑定（@Composable 版）：绑定生命周期归组合控制，进出 Tab 自动绑/解绑——
-    // 旧写法把 binder 包进 DisposableEffect 无法取消其内部挂 lifecycleScope 的协程，会残留孤儿 collector
-    val refreshView = remember {
-        object : IBaseRefreshView {
-            override fun finishRefresh() {
-                isRefreshing = false
-            }
-        }
-    }
-    MvvmBinder.bindRefresh(view = refreshView, viewModel = viewModel)
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
 
     Column(modifier = Modifier.fillMaxSize()) {
         // 原 toolbarView：书城标题 + colorSurface 背景
@@ -125,9 +106,9 @@ fun BookstorePage(viewModel: LibraryViewModel = hiltViewModel()) {
         // 书源切换器固定在工具栏下方、不随列表滚动：换源决定的是整页数据的基准，
         // 滚两屏就找不到它的话，用户想纠正也纠正不回来
         BookSourceSelector(
-            currentSource = currentSource,
-            sources = sources,
-            onSelectSource = viewModel::switchSource,
+            currentSource = state.currentSource,
+            sources = state.sources,
+            onSelectSource = { url -> viewModel.dispatch(LibraryIntent.SwitchSource(url)) },
             modifier = Modifier.padding(
                 start = CommonUiTokens.pagePadding,
                 end = CommonUiTokens.pagePadding,
@@ -135,18 +116,21 @@ fun BookstorePage(viewModel: LibraryViewModel = hiltViewModel()) {
             )
         )
         RefreshableList(
-            isRefreshing = isRefreshing,
+            isRefreshing = state.refresh.isRefreshing,
             isLoadingMore = false,
-            onRefresh = {
-                isRefreshing = true
-                viewModel.refreshData()
-            },
-            onLoadMore = { viewModel.loadMore() },
+            onRefresh = { viewModel.dispatch(LibraryIntent.Refresh) },
+            onLoadMore = {},
             enableLoadMore = false,
         ) { listState ->
             // Ready 之外都不渲染书库内容（那一刻没有「内容」可言），改由引导态接手。
             // sourceUrl 一并带下去：分类入口跳转时要把「这些分类胶囊属于哪个源」写进导航参数
-            LibraryContent(listState, kindBooks, bookTypes, sourceState, currentSource?.sourceUrl.orEmpty())
+            LibraryContent(
+                listState,
+                state.list,
+                state.bookTypeList,
+                state.sourceState,
+                state.currentSource?.sourceUrl.orEmpty(),
+            )
         }
     }
 }

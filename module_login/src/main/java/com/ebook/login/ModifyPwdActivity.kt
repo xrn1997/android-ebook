@@ -1,5 +1,6 @@
 package com.ebook.login
 
+import android.os.Bundle
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -29,9 +30,13 @@ import androidx.compose.ui.tooling.preview.PreviewParameterProvider
 import androidx.compose.ui.unit.dp
 import com.ebook.common.event.KeyCode
 import com.ebook.common.ui.preview.AppPreview
+import com.ebook.login.mvvm.viewmodel.ModifyPwdEffect
+import com.ebook.login.mvvm.viewmodel.ModifyPwdIntent
+import com.ebook.login.mvvm.viewmodel.ModifyPwdState
 import com.ebook.login.mvvm.viewmodel.ModifyPwdViewModel
+import com.therouter.TheRouter
 import com.therouter.router.Route
-import com.xrn1997.common.mvvm.compose.BaseMvvmActivity
+import com.xrn1997.common.mvi.compose.BaseMviComposeActivity
 import dagger.hilt.android.AndroidEntryPoint
 
 /**
@@ -45,20 +50,22 @@ import dagger.hilt.android.AndroidEntryPoint
  * 路由：本页持有 [KeyCode.Login.MODIFY_PWD_PATH]，由 [VerifyUserActivity]（MODIFY_PATH）
  * 经 TheRouter 直跳而来；「我的-设置」入口进入时不带 mode extra，即默认已登录改密。
  *
- * 必须继承 [BaseMvvmActivity]：[ModifyPwdViewModel] 改密/重置成功后靠 `sendToast` + `sendFinish`
- * 收尾（这页 finish 不掉就会在登录成功后被回退 expose），而这些命令只由基类的
- * `MvvmBinder` 消费，裸 `BaseActivity` 下静默失效（同 [RegisterActivity]）。
+ * 继承 [BaseMviComposeActivity]：由基类统一提供 Toolbar、覆盖层容器以及副作用监听
+ * （[ModifyPwdViewModel] 改密/重置成功后发出 [ModifyPwdEffect]，经 [handleEffect]
+ * 弹提示并关闭当前页面，避免页面残留在返回栈内）。
  */
 @AndroidEntryPoint
 @Route(path = KeyCode.Login.MODIFY_PWD_PATH)
-class ModifyPwdActivity : BaseMvvmActivity<ModifyPwdViewModel>() {
+class ModifyPwdActivity :
+    BaseMviComposeActivity<ModifyPwdState, ModifyPwdIntent, ModifyPwdEffect, ModifyPwdViewModel>() {
     override val viewModel: ModifyPwdViewModel by viewModels()
 
     /**
      * RESET 模式下用「重置密码」覆写 Toolbar 标题：
      * 基类默认回退 manifest label（修改密码），而该 label 无法感知路由携带的模式。
      */
-    override fun initPage() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
         if (intent.getStringExtra(EXTRA_MODE) == MODE_RESET) {
             toolbarTitle.value = getString(R.string.title_reset_pwd)
         }
@@ -70,7 +77,7 @@ class ModifyPwdActivity : BaseMvvmActivity<ModifyPwdViewModel>() {
      * 无状态根因此不需要知道它们存在。
      */
     @Composable
-    override fun PageContent() {
+    override fun PageContent(state: ModifyPwdState) {
         // RESET 模式所需的 email/验证码由上一步经路由参数携带
         val isResetMode = intent.getStringExtra(EXTRA_MODE) == MODE_RESET
         val email = intent.getStringExtra(EXTRA_EMAIL).orEmpty()
@@ -78,12 +85,25 @@ class ModifyPwdActivity : BaseMvvmActivity<ModifyPwdViewModel>() {
         ModifyPwdScreen(
             isResetMode = isResetMode,
             onModifyLogged = { oldPwd, newPwd1, newPwd2 ->
-                viewModel.modify(oldPwd, newPwd1, newPwd2)
+                viewModel.dispatch(ModifyPwdIntent.Modify(oldPwd, newPwd1, newPwd2))
             },
             onReset = { newPwd1, newPwd2 ->
-                viewModel.reset(email, code, newPwd1, newPwd2)
+                viewModel.dispatch(ModifyPwdIntent.Reset(email, code, newPwd1, newPwd2))
             }
         )
+    }
+
+    override suspend fun handleEffect(effect: ModifyPwdEffect) {
+        when (effect) {
+            is ModifyPwdEffect.ShowToast -> showToast(effect.text)
+            is ModifyPwdEffect.NavigateToLogin -> {
+                val builder = TheRouter.build(KeyCode.Login.LOGIN_PATH)
+                effect.email?.let { builder.withString("email", it) }
+                builder.navigation(this)
+            }
+            is ModifyPwdEffect.NavigateToReset -> Unit
+            ModifyPwdEffect.Finish -> finish()
+        }
     }
 
     companion object {
@@ -110,7 +130,7 @@ class ModifyPwdActivity : BaseMvvmActivity<ModifyPwdViewModel>() {
  * 形参只有值与回调，故可预览（约定见 docs/architecture.md「无状态根与预览」）。三个密码框是本页自己的
  * `remember` 编辑态，不下传：模式（[isResetMode]）才是这一页唯一由外部驱动的状态——
  * 它由路由参数决定并在整个会话里不变，而密码输入没有任何外部写入点。
- * 「未填完整 / 两次不一致」由 [ModifyPwdViewModel] 判定后经 `sendToast` 提示，页面上没有错误文本入参。
+ * 「未填完整 / 两次不一致」由 [ModifyPwdViewModel] 判定后经 `ModifyPwdEffect.ShowToast` 提示，页面上没有错误文本入参。
  */
 @Composable
 fun ModifyPwdScreen(

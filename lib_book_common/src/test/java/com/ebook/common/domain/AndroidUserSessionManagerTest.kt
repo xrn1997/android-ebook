@@ -8,7 +8,6 @@ import com.ebook.api.testfixture.FakeSharedPreferences
 import com.ebook.common.event.KeyCode
 import com.ebook.common.repository.ProfileRepository
 import com.ebook.common.util.SPUtil
-import com.xrn1997.common.BaseApplication
 import com.xrn1997.common.di.TokenHolder
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancelAndJoin
@@ -57,9 +56,8 @@ class AndroidUserSessionManagerTest {
     @Before
     fun setUp() {
         application = ApplicationProvider.getApplicationContext()
-        // SPUtil 走 lib_common 的静态 BaseApplication.context（生产由 BaseApplication.onCreate
-        // 赋值）。Robolectric 装的是裸 Application，这里手动补齐，等价于「Application 已启动完成」。
-        BaseApplication.context = application
+        // SPUtil 在生产由 BookApplication.onCreate 初始化；Robolectric 里手动注入 Application 上下文
+        SPUtil.init(application)
 
         sessionSp = application.getSharedPreferences(PREFS_USER_SESSION, Context.MODE_PRIVATE)
         // Robolectric 的 sandbox ClassLoader 在同一 @Config 下被复用，SPUtil 是 Kotlin object、

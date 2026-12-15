@@ -27,11 +27,18 @@ internal class FakeShelfDao : BookShelfDao {
         books[bookShelf.noteUrl] = bookShelf
     }
     override suspend fun insertAll(books: List<BookShelfEntity>) = books.forEach { insert(it) }
-    override suspend fun update(bookShelf: BookShelfEntity): Int {
-        if (bookShelf.noteUrl !in books) return 0
-        books[bookShelf.noteUrl] = bookShelf
+    override suspend fun updateProgress(noteUrl: String, chapter: Int, page: Int, finalDate: Long): Int {
+        val row = books[noteUrl] ?: return 0
+        books[noteUrl] = row.copy(durChapter = chapter, durChapterPage = page, finalDate = finalDate)
         return 1
     }
+
+    override suspend fun updateMatchMeta(noteUrl: String, name: String, author: String): Int {
+        val row = books[noteUrl] ?: return 0
+        books[noteUrl] = row.copy(matchName = name, matchAuthor = author)
+        return 1
+    }
+
     override suspend fun delete(bookShelf: BookShelfEntity) {
         books.remove(bookShelf.noteUrl)
     }

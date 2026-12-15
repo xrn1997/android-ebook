@@ -1,7 +1,5 @@
 package com.ebook.me.mvvm.viewmodel
 
-import android.app.Application
-import androidx.test.core.app.ApplicationProvider
 import com.ebook.common.store.BookStore
 import com.ebook.me.repository.CacheModel
 import java.io.File
@@ -20,9 +18,6 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
-import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
-import org.robolectric.annotation.Config
 
 /**
  * [CacheManageViewModel] 的「书籍内容」呈现测试。
@@ -31,12 +26,7 @@ import org.robolectric.annotation.Config
  * （`filesDir/books` 的章文件）**单列一行**呈现——它占的往往比缓存多一个量级，
  * 不显示就会让用户以为「缓存才几十 MB，手机报的占用错了」；而把它算进可清理总量，
  * 又会诱使用户一键清掉自己下载的藏书。两条都得钉住。
- *
- * 接缝都是临时的（`CacheModel(cacheRoot)`、`BookStore(booksRoot)`），所以整页编排在
- * 纯 JVM 下可断言——这是 C4 把 `CacheModel` 从 `Application` 换成目录参数之后才有的余地。
  */
-@RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
 class CacheManageViewModelTest {
 
     private val mainDispatcher = StandardTestDispatcher()
@@ -80,14 +70,11 @@ class CacheManageViewModelTest {
     private fun File.put(name: String, size: Int): File =
         File(this, name).apply { parentFile?.mkdirs(); writeText("x".repeat(size)) }
 
-    private fun newViewModel(): CacheManageViewModel {
-        val app = ApplicationProvider.getApplicationContext<Application>()
-        return CacheManageViewModel(
-            context = app,
+    private fun newViewModel(): CacheManageViewModel =
+        CacheManageViewModel(
             cacheModel = CacheModel(cacheRoot),
             bookStore = BookStore(booksRoot),
         )
-    }
 
     @Test
     fun `书籍内容单列呈现且不计入可清理总量`() = runTest(mainDispatcher) {
@@ -96,9 +83,9 @@ class CacheManageViewModelTest {
         File(booksRoot, "book-b").put("c00001.txt", 2_000)
 
         val viewModel = newViewModel()
-        awaitUntil("书籍占用应出现在页面上") { viewModel.cacheState.value.booksSizeText.isNotEmpty() }
+        awaitUntil("书籍占用应出现在页面上") { viewModel.uiState.value.cacheState.booksSizeText.isNotEmpty() }
 
-        val state = viewModel.cacheState.value
+        val state = viewModel.uiState.value.cacheState
         assertEquals("藏书占用的数字要看得见", "6.8 KB", state.booksSizeText)
         assertEquals("同一行还要报出藏了几本", 2, state.bookCount)
         assertEquals("可清理总量仍只算 cacheDir", "1000 B", state.totalText)
@@ -110,12 +97,12 @@ class CacheManageViewModelTest {
         File(cacheRoot, "image_cache").put("cover.bin", 1_000)
         val bookFile = File(booksRoot, "book-a").put("c00001.txt", 5_000)
         val viewModel = newViewModel()
-        awaitUntil("初始占用应算完") { viewModel.cacheState.value.booksSizeText == "4.9 KB" }
+        awaitUntil("初始占用应算完") { viewModel.uiState.value.cacheState.booksSizeText == "4.9 KB" }
 
-        viewModel.clearAll()
-        awaitUntil("缓存应被清空") { viewModel.cacheState.value.totalText == "0 B" }
+        viewModel.dispatch(CacheManageIntent.ClearAll)
+        awaitUntil("缓存应被清空") { viewModel.uiState.value.cacheState.totalText == "0 B" }
 
-        val state = viewModel.cacheState.value
+        val state = viewModel.uiState.value.cacheState
         assertEquals("书籍内容一字不动", "4.9 KB", state.booksSizeText)
         assertEquals(5_000L, bookFile.length())
     }
@@ -123,8 +110,8 @@ class CacheManageViewModelTest {
     @Test
     fun `还没有任何藏书时书籍行显示零而不是空`() = runTest(mainDispatcher) {
         val viewModel = newViewModel()
-        awaitUntil("空仓库也应给出明确的零") { viewModel.cacheState.value.booksSizeText == "0 B" }
+        awaitUntil("空仓库也应给出明确的零") { viewModel.uiState.value.cacheState.booksSizeText == "0 B" }
 
-        assertEquals("0 B", viewModel.cacheState.value.booksSizeText)
+        assertEquals("0 B", viewModel.uiState.value.cacheState.booksSizeText)
     }
 }

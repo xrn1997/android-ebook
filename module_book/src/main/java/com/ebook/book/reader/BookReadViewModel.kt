@@ -4,54 +4,137 @@ import androidx.lifecycle.viewModelScope
 import com.ebook.common.repository.ChapterTocSync
 import com.ebook.common.repository.ContentReader
 import com.ebook.common.repository.ShelfRepository
-import com.xrn1997.common.mvvm.viewmodel.BaseViewModel
+import com.ebook.db.entity.BookShelfEntity
+import com.ebook.db.entity.ChapterListEntity
+import com.ebook.db.event.DBCode
+import com.xrn1997.common.mvi.MviViewModel
+import com.xrn1997.common.mvi.UiEffect
+import com.xrn1997.common.mvi.UiIntent
+import com.xrn1997.common.mvi.UiState
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 /**
- * 阅读页 ViewModel：只持有一个 [ReaderSession]，本身不再存书架副本或阅读位置。
+ * 阅读页 MVI 状态：会话对外只暴露这一份不可变快照。
  *
- * 位置、目录、在架状态与追更都归会话所有；页面经 [readerState] 读，经 [session] 写。
- * 本类只剩三个生命周期动作：进入/离开时落进度、打开后查在架、下载入口前确保在架。
- * 仓库能力经三个窄面（[ShelfRepository] / [ContentReader] / [ChapterTocSync]）注入，
- * 原样转交给 [RepositoryReaderSessionGateway]，自身不直接调用。
+ * [shelf] 只是打开时的快照；[chapterIndex]/[pageIndex] 才是实时位置。
+ * `shelf.durChapter`/`durChapterPage` 是持久化字段，不参与实时定位，只在保存进度时合并：
+ * `BookShelfEntity.copy()` 是浅拷贝、不复制目录，但每翻一页都合并仍要多分配一份实体与状态。
+ */
+data class BookReadState(
+    val shelf: BookShelfEntity? = null,
+    val chapterIndex: Int = 0,
+    val pageIndex: Int = DBCode.BookContentView.DUR_PAGE_INDEX_BEGIN,
+    val inShelf: Boolean = false,
+    /** 书架归属查询是否已落定；宿主据此放行首屏，不再另设事件。 */
+    val shelfChecked: Boolean = false,
+) : UiState {
+    val chapterCount: Int get() = shelf?.chapterList?.size ?: 0
+    val chapterTitle: String? get() = shelf?.chapterList?.getOrNull(chapterIndex)?.durChapterName
+
+    /** 滑条位置以章数封顶：越界的实时章不应把滑条拖出轨道。 */
+    val sliderValue: Float
+        get() = (chapterIndex + 1).coerceIn(1, chapterCount.coerceAtLeast(1)).toFloat()
+}
+
+/** 阅读页用户意图。 */
+sealed interface BookReadIntent : UiIntent {
+    data class AdoptBook(val shelf: BookShelfEntity) : BookReadIntent
+    data class OpenFromStore(val noteUrl: String) : BookReadIntent
+    data class AdoptAfterSourceSwitch(val shelf: BookShelfEntity) : BookReadIntent
+    data class UpdateProgress(val chapterIndex: Int, val pageIndex: Int) : BookReadIntent
+    data object SaveProgress : BookReadIntent
+    data object CheckInShelf : BookReadIntent
+    data class AddToShelf(val onSuccess: () -> Unit = {}) : BookReadIntent
+    data object RefreshCurrentChapter : BookReadIntent
+}
+
+/** 阅读页一次性副作用：需要导航/关页的异步结果由宿主统一消费。 */
+sealed interface BookReadEffect : UiEffect {
+    data class OpenFromStoreFailed(val noteUrl: String) : BookReadEffect
+    data class PageRefreshed(val chapterIndex: Int, val pageIndex: Int) : BookReadEffect
+}
+
+/**
+ * 阅读页 ViewModel：持有唯一的 [session] 并对 MVI 界面发布 [BookReadState]。
+ *
+ * 页面只读 `uiState`、只发 [BookReadIntent]；会话的内部写入完成后同步 `uiState`，
+ * 不让 Compose 再走一条旁路状态流。`session` 仅保留 `internal` 供同模块测试直接锁会话语义。
  */
 @HiltViewModel
 class BookReadViewModel @Inject constructor(
     bookShelfRepository: ShelfRepository,
     contentReader: ContentReader,
     chapterTocSync: ChapterTocSync,
-) : BaseViewModel<ShelfRepository>(bookShelfRepository) {
+) : MviViewModel<BookReadState, BookReadIntent, BookReadEffect>(BookReadState()) {
 
-    /** 阅读位置的单一所有者；页面只经它读写，不再持第二份 `(章, 页)`。 */
+    /** 阅读位置的单一所有者；页面不直接访问，测试仍可经它锁会话协议。 */
     internal val session = ReaderSession(
         RepositoryReaderSessionGateway(bookShelfRepository, contentReader, chapterTocSync),
     )
 
-    /** 页面渲染状态（书架快照、实时章页、在架结论及其派生标题/章数/滑条值）。 */
-    internal val readerState = session.state
-
-    /** 进入与离开时落一次进度；落库值是会话里的实时位置，不是打开时的快照。 */
-    fun saveProgress() {
-        viewModelScope.launch { session.saveProgress() }
+    override fun handleIntent(intent: BookReadIntent) {
+        when (intent) {
+            is BookReadIntent.AdoptBook -> {
+                session.adopt(intent.shelf)
+                publishSessionState()
+            }
+            is BookReadIntent.OpenFromStore -> openFromStore(intent.noteUrl)
+            is BookReadIntent.AdoptAfterSourceSwitch -> {
+                session.adoptAfterSourceSwitch(intent.shelf)
+                publishSessionState()
+            }
+            is BookReadIntent.UpdateProgress -> {
+                session.updateProgress(intent.chapterIndex, intent.pageIndex)
+                publishSessionState()
+            }
+            BookReadIntent.SaveProgress -> viewModelScope.launch { session.saveProgress() }
+            BookReadIntent.CheckInShelf -> viewModelScope.launch {
+                session.checkInShelf()
+                publishSessionState()
+            }
+            is BookReadIntent.AddToShelf -> viewModelScope.launch {
+                val added = session.addToShelf()
+                publishSessionState()
+                if (added) intent.onSuccess()
+            }
+            BookReadIntent.RefreshCurrentChapter -> viewModelScope.launch {
+                session.refreshCurrentChapter()?.let { (chapterIndex, pageIndex) ->
+                    sendEffect(BookReadEffect.PageRefreshed(chapterIndex, pageIndex))
+                }
+            }
+        }
     }
 
-    /** 查询书架归属；结论由会话落定到 `readerState.shelfChecked`，不再另发事件。 */
-    fun checkInShelf() {
-        viewModelScope.launch { session.checkInShelf() }
+    private fun openFromStore(noteUrl: String) {
+        viewModelScope.launch {
+            if (!session.openFromStore(noteUrl)) {
+                sendEffect(BookReadEffect.OpenFromStoreFailed(noteUrl))
+            }
+            publishSessionState()
+        }
     }
+
+    /** 把会话的最新快照投影进 MVI 状态；会话写入在主线程完成，调用后可立即读到新值。 */
+    private fun publishSessionState() {
+        val next = session.state.value
+        setState { next }
+    }
+
+    /** 正文读取是只读数据动作，不改变页面状态；页面经它取章不接触会话对象。 */
+    internal suspend fun loadChapter(index: Int): ReaderChapterText? = session.loadChapter(index)
+
+    /** 取某章目录项（只读），供控件显示标题与导航区使用。 */
+    internal fun chapterAt(index: Int): ChapterListEntity? = session.chapterAt(index)
 
     /**
-     * 加入书架，写入的是会话里的实时位置。
-     *
-     * 只有当前会话确实因这次写入而在架才回调：会话在写库期间换了书时返回 false，
-     * 不为另一本书打开下载中心。
+     * 追更是后台自动动作，结局由页面决定怎么提示；状态仍由 ViewModel 同步进 [BookReadState]。
      */
-    fun addToShelf(onSuccess: () -> Unit) {
-        viewModelScope.launch {
-            if (session.addToShelf()) onSuccess()
-        }
+    internal suspend fun appendIfAtTail(): ReaderAppendResult {
+        val result = session.appendIfAtTail()
+        publishSessionState()
+        return result
     }
 
     companion object {

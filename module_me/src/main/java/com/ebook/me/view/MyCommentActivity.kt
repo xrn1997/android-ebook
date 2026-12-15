@@ -21,7 +21,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,9 +45,12 @@ import com.ebook.common.ui.preview.AppPreview
 import com.ebook.common.ui.preview.sampleComments
 import com.ebook.me.R
 import com.ebook.me.mvvm.viewmodel.CommentViewModel
+import com.ebook.me.mvvm.viewmodel.MyCommentEffect
+import com.ebook.me.mvvm.viewmodel.MyCommentIntent
+import com.ebook.me.mvvm.viewmodel.MyCommentState
 import com.therouter.TheRouter.build
 import com.therouter.router.Route
-import com.xrn1997.common.mvvm.compose.BaseMvvmActivity
+import com.xrn1997.common.mvi.compose.BaseMviComposeActivity
 import dagger.hilt.android.AndroidEntryPoint
 
 /**
@@ -60,7 +62,8 @@ import dagger.hilt.android.AndroidEntryPoint
  */
 @AndroidEntryPoint
 @Route(path = KeyCode.Me.COMMENT_PATH, params = ["needLogin", "true"])
-class MyCommentActivity : BaseMvvmActivity<CommentViewModel>() {
+class MyCommentActivity :
+    BaseMviComposeActivity<MyCommentState, MyCommentIntent, MyCommentEffect, CommentViewModel>() {
     override val viewModel: CommentViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -68,17 +71,14 @@ class MyCommentActivity : BaseMvvmActivity<CommentViewModel>() {
         toolbarTitle.value = getString(R.string.my_comment_title)
     }
 
-    override fun initData() {
-        // 首开才拉（转屏不重发全量）；错误页重试钩子 onNetworkErrorRetry 也走这里，
-        // 失败后列表仍空，loadData 守卫放行、重试照常生效（双职责说明见 CommentViewModel.loadData）
-        viewModel.loadData()
+    override fun onOverlayRetry() {
+        viewModel.dispatch(MyCommentIntent.Refresh)
     }
 
     @Composable
-    override fun PageContent() {
-        val comments by viewModel.list.collectAsState()
+    override fun PageContent(state: MyCommentState) {
         MyCommentScreen(
-            comments = comments,
+            comments = state.comments,
             onCommentClick = { comment ->
                 val bundle = Bundle().apply {
                     putString(RouteArgs.COMMENT_KEY, comment.commentKey)
@@ -90,8 +90,14 @@ class MyCommentActivity : BaseMvvmActivity<CommentViewModel>() {
                     .with(bundle)
                     .navigation(this@MyCommentActivity)
             },
-            onDelete = { comment -> viewModel.deleteComment(comment.id) }
+            onDelete = { comment -> viewModel.dispatch(MyCommentIntent.DeleteComment(comment.id)) }
         )
+    }
+
+    override suspend fun handleEffect(effect: MyCommentEffect) {
+        when (effect) {
+            is MyCommentEffect.ShowToast -> showToast(effect.text)
+        }
     }
 }
 

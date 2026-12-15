@@ -57,10 +57,15 @@ class FakeBookShelfDao : BookShelfDao {
 
     override suspend fun insertAll(books: List<BookShelfEntity>) = books.forEach { insert(it) }
 
-    /** 与真 DAO 的 `@Update` 同语义：行不存在时静默不写并返回 0；upsert 只归 [insert]/[insertAll] */
-    override suspend fun update(bookShelf: BookShelfEntity): Int {
-        if (bookShelf.noteUrl !in shelfByNoteUrl) return 0
-        shelfByNoteUrl[bookShelf.noteUrl] = bookShelf
+    override suspend fun updateProgress(noteUrl: String, chapter: Int, page: Int, finalDate: Long): Int {
+        val row = shelfByNoteUrl[noteUrl] ?: return 0
+        shelfByNoteUrl[noteUrl] = row.copy(durChapter = chapter, durChapterPage = page, finalDate = finalDate)
+        return 1
+    }
+
+    override suspend fun updateMatchMeta(noteUrl: String, name: String, author: String): Int {
+        val row = shelfByNoteUrl[noteUrl] ?: return 0
+        shelfByNoteUrl[noteUrl] = row.copy(matchName = name, matchAuthor = author)
         return 1
     }
 

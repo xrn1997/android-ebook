@@ -12,7 +12,6 @@ import com.ebook.db.entity.DownloadChapterEntity
 import com.ebook.common.analyze.local.BookLocation
 import com.ebook.common.analyze.local.BookFormat
 import com.ebook.common.store.BookStore
-import com.xrn1997.common.mvvm.model.BaseModel
 import com.xrn1997.common.util.ToastUtil
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
@@ -25,7 +24,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * 下载仓库 - 管理下载任务数据和事件（兼作下载管理页 ViewModel 的 Model，见 BaseModel）。
+ * 下载仓库 - 管理下载任务数据和事件。
  *
  * 职责：
  * - 下载任务的 CRUD 操作
@@ -35,8 +34,7 @@ import javax.inject.Singleton
  * SharedFlow，唯一订阅者 DownloadService 不存活时命令直接丢失（按钮"点了没反应"），
  * 现统一由 [com.ebook.book.download.DownloadService] 的 Intent 直达。
  *
- * 注意本类是 @Singleton 且被 DownloadService 与多个 ViewModel 共享：继承的 [BaseModel.release]
- * 为默认空实现，VM 清理时的 releaseAsync 不会破坏共享状态。
+ * 本类是 @Singleton 且被 DownloadService 与多个 ViewModel 共享。
  */
 @Singleton
 class DownloadRepository @Inject constructor(
@@ -46,7 +44,7 @@ class DownloadRepository @Inject constructor(
     private val bookShelfDao: BookShelfDao,
     private val chapterListDao: ChapterListDao,
     private val bookStore: BookStore,
-) : BaseModel() {
+) {
     // ===== 事件通道 =====
 
     // replay=1：下载管理页是晚开的（用户在阅读器发起下载后才打开管理页），

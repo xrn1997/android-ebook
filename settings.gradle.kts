@@ -43,14 +43,15 @@ dependencyResolutionManagement {
 }
 
 
-// 需要本地联调 lib_common（改动即时生效）时取消下方注释；源码位置见 lib-common-build/settings.gradle.kts。
-// common 新版本发布并升级 libs.versions.toml 后注释掉本块、改回中央坐标解析；联动态不提交。
-// includeBuild("lib-common-build") {
-//     dependencySubstitution {
-//         substitute(module("io.github.xrn1997:common"))
-//             .using(project(":lib_common"))
-//     }
-// }
+// 本地联调使用 -PlocalCommon=true，源码位置见 lib-common-build/settings.gradle.kts。
+if (providers.gradleProperty("localCommon").orNull.toBoolean()) {
+    includeBuild("lib-common-build") {
+        dependencySubstitution {
+            substitute(module("io.github.xrn1997:common"))
+                .using(project(":lib_common"))
+        }
+    }
+}
 
 rootProject.name = "android-ebook"
 include(":module_app")

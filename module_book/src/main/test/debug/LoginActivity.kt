@@ -1,6 +1,8 @@
 package debug
 
 import android.content.Intent
+import androidx.compose.material3.Button
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.lifecycle.lifecycleScope
 import com.ebook.api.entity.User
@@ -9,8 +11,7 @@ import com.ebook.common.domain.UserSessionManager
 import com.ebook.common.event.KeyCode
 import com.ebook.common.repository.ProfileRepository
 import com.therouter.router.Route
-import com.xrn1997.common.mvvm.compose.BaseActivity
-import com.xrn1997.common.ui.TextInButton
+import com.xrn1997.common.mvi.compose.BaseComposeActivity
 import com.xrn1997.common.util.ToastUtil
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -27,15 +28,17 @@ import dagger.hilt.android.AndroidEntryPoint
  */
 @AndroidEntryPoint
 @Route(path = KeyCode.Book.TEST_LOGIN_PATH)
-class LoginActivity : BaseActivity() {
+class LoginActivity : BaseComposeActivity() {
     @Inject lateinit var profileRepository: ProfileRepository
     @Inject lateinit var userSessionManager: UserSessionManager
 
     @Composable
     override fun PageContent() {
-        TextInButton(onClick = {
+        Button(onClick = {
             loginOnNext(TEST_USER)
-        })
+        }) {
+            Text("登录")
+        }
     }
 
     /**
@@ -65,9 +68,6 @@ class LoginActivity : BaseActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-    }
-
-    override fun initData() {
     }
 
     companion object {

@@ -13,7 +13,7 @@ import com.ebook.db.entity.SearchBookEntity
 import com.therouter.TheRouter
 import com.therouter.router.Autowired
 import com.therouter.router.Route
-import com.xrn1997.common.mvvm.compose.BaseActivity
+import com.xrn1997.common.mvi.compose.BaseComposeActivity
 
 /**
  * 模块独立运行时的书籍详情桩页：仅展示来源标记与书籍基本信息，
@@ -23,7 +23,7 @@ import com.xrn1997.common.mvvm.compose.BaseActivity
  * 重定向到 [KeyCode.Find.TEST_DETAIL_PATH]。
  */
 @Route(path = KeyCode.Find.TEST_DETAIL_PATH)
-class TestDetailActivity : BaseActivity() {
+class TestDetailActivity : BaseComposeActivity() {
     @Autowired(name = "from")
     var openFrom = -1
 
@@ -52,7 +52,4 @@ class TestDetailActivity : BaseActivity() {
         }
     }
 
-    override fun initData() {
-
-    }
 }

@@ -28,7 +28,7 @@ import com.ebook.common.ui.CommonUiTokens
 import com.ebook.common.ui.preview.AppPreview
 import com.ebook.me.R
 import com.therouter.router.Route
-import com.xrn1997.common.mvvm.compose.BaseActivity
+import com.xrn1997.common.mvi.compose.BaseComposeActivity
 
 /**
  * 协议文本页：用户协议 / 隐私政策共用一个纯静态展示页。
@@ -38,7 +38,7 @@ import com.xrn1997.common.mvvm.compose.BaseActivity
  * 避免为两份同类文本各建一个页面。
  */
 @Route(path = KeyCode.Me.DOC_PATH)
-class DocActivity : BaseActivity() {
+class DocActivity : BaseComposeActivity() {
 
     /** 文档类型（intent extra），只读取一次供标题与内容共用 */
     private val docType: Int by lazy {

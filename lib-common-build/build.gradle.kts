@@ -19,5 +19,6 @@ plugins {
     alias(libs.plugins.kotlin.serialization) apply false
     alias(libs.plugins.ksp) apply false
     alias(libs.plugins.hilt) apply false
+    alias(libs.plugins.vanniktech.maven.publish) apply false
     id("cn.therouter") version "1.4.0-rc1" apply false
 }

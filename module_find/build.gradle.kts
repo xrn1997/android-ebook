@@ -71,6 +71,7 @@ dependencies {
     implementation(libs.androidx.hilt.navigation.compose)
 
     testImplementation(libs.junit)
+    testImplementation(libs.turbine)
     // SearchViewModelTest 驱动 viewModelScope（其协程挂在 Dispatchers.Main），
     // setMain + 虚拟时钟是仓内 ViewModel 用例的统一跑法（同 module_book / module_me）
     testImplementation(libs.kotlinx.coroutines.test)

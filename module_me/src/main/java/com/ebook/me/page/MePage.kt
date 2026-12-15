@@ -28,8 +28,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -80,15 +80,11 @@ import com.xrn1997.common.util.setStatusBarColor
 @Composable
 fun MePage(viewModel: MePageViewModel = hiltViewModel()) {
     val context = LocalContext.current
-    val uiState by viewModel.meState.collectAsState()
-    val readingStats by viewModel.readingStats.collectAsState()
-    // 主题模式经 VM 读取（单源，见 MePageViewModel.themeMode）：不在页面里再走
-    // ThemeModeManager.instance 那条伴生对象路径
-    val themeMode by viewModel.themeMode.collectAsState()
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
     MainMeScreen(
-        uiState = uiState,
-        readingStats = readingStats,
-        themeMode = themeMode,
+        uiState = state.meState,
+        readingStats = state.readingStats,
+        themeMode = state.themeMode,
         onLoginClick = { build(KeyCode.Login.LOGIN_PATH).navigation(context) },
         onMyCommentClick = { build(KeyCode.Me.COMMENT_PATH).navigation(context) },
         onMyInfoClick = { build(KeyCode.Me.MODIFY_PATH).navigation(context) },
@@ -286,7 +282,7 @@ private fun MeHeader(
 /**
  * 状态栏图标深浅跟随头部渐变起始色：渐变延伸到状态栏后，时钟/电量图标直接落在渐变上。
  *
- * 宿主（module_main 的 MainActivity 经 BaseActivity）只在 onCreate 按系统深浅色给一次默认值：
+ * 宿主（module_main 的 MainActivity 经 BaseComposeActivity）只在 onCreate 按系统深浅色给一次默认值：
  * 浅色模式下是深色图标，而头部渐变起始色（primary / 深色下的 primaryContainer）明度都低于 0.5，
  * 深字压深底几乎看不清，故按起始色亮度重给（亮度 < 0.5 → 白色图标）。
  *

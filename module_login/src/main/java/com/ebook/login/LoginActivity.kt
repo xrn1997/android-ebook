@@ -36,9 +36,13 @@ import androidx.compose.ui.tooling.preview.PreviewParameterProvider
 import androidx.compose.ui.unit.dp
 import com.ebook.common.event.KeyCode
 import com.ebook.common.ui.preview.AppPreview
+import com.ebook.login.mvvm.viewmodel.LoginEffect
+import com.ebook.login.mvvm.viewmodel.LoginIntent
+import com.ebook.login.mvvm.viewmodel.LoginState
 import com.ebook.login.mvvm.viewmodel.LoginViewModel
+import com.therouter.TheRouter
 import com.therouter.router.Route
-import com.xrn1997.common.mvvm.compose.BaseMvvmActivity
+import com.xrn1997.common.mvi.compose.BaseMviComposeActivity
 import dagger.hilt.android.AndroidEntryPoint
 
 /**
@@ -57,7 +61,7 @@ import dagger.hilt.android.AndroidEntryPoint
  */
 @AndroidEntryPoint
 @Route(path = KeyCode.Login.LOGIN_PATH)
-class LoginActivity : BaseMvvmActivity<LoginViewModel>() {
+class LoginActivity : BaseMviComposeActivity<LoginState, LoginIntent, LoginEffect, LoginViewModel>() {
     override val viewModel: LoginViewModel by viewModels()
 
     /**
@@ -76,23 +80,20 @@ class LoginActivity : BaseMvvmActivity<LoginViewModel>() {
 
     /**
      * 外壳：`email`/`password` 仍是本页的 `remember` 编辑态，两个 [LaunchedEffect] 的写入点
-     * 也留在这里（`viewModel.bundle = intent.extras` 这一句必须和预填同一个时机发生，
-     * 挪进无状态根就等于让排版层去读 Activity）。值与回调整体下传 [LoginScreen]。
+     * 也留在这里。值与回调整体下传 [LoginScreen]。
      */
     @Composable
-    override fun PageContent() {
+    override fun PageContent(state: LoginState) {
         // 状态管理
         var email by remember { mutableStateOf("") }
         var password by remember { mutableStateOf("") }
         LaunchedEffect(Unit) {
             email = intent.getStringExtra("email").orEmpty()
-            viewModel.bundle = intent.extras
         }
         // singleTask 复用实例时的预填通道（见 prefillEmail 注释）
         LaunchedEffect(prefillEmail) {
             if (prefillEmail.isNotEmpty()) {
                 email = prefillEmail
-                viewModel.bundle = intent.extras
             }
         }
         LoginScreen(
@@ -100,10 +101,27 @@ class LoginActivity : BaseMvvmActivity<LoginViewModel>() {
             password = password,
             onEmailChange = { email = it },
             onPasswordChange = { password = it },
-            onLogin = { viewModel.login(email, password) },
+            onLogin = { viewModel.dispatch(LoginIntent.Login(email, password, intent.extras)) },
             onRegisterClick = { toRegisterActivity() },
             onForgetPwdClick = { toForgetPwdActivity() },
         )
+    }
+
+    override suspend fun handleEffect(effect: LoginEffect) {
+        when (effect) {
+            is LoginEffect.ShowToast -> showToast(effect.text)
+            is LoginEffect.NavigateToTarget -> {
+                val interceptTarget = effect.interceptPath
+                if (interceptTarget != null) {
+                    TheRouter.build(interceptTarget).navigation(this)
+                } else {
+                    TheRouter.build(KeyCode.Main.MAIN_PATH)
+                        .withFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        .navigation(this)
+                }
+            }
+            LoginEffect.Finish -> finish()
+        }
     }
 
     override fun enableFitsSystemWindows(): Boolean {
@@ -133,8 +151,8 @@ class LoginActivity : BaseMvvmActivity<LoginViewModel>() {
  * Composable、设计期不经 Hilt，因此屏幕必须收成这一层才能被预览（约定见 docs/architecture.md「无状态根与预览」）。
  *
  * 没有「校验错误文本 / 提交中禁用」这类入参可传，是本页的事实而不是遗漏：非空校验、
- * 账号密码正确性都由 ViewModel 判定后经 `sendToast` 提示（客户端不做假语义校验），
- * 提交在途走基类消费 `BaseViewModel.uiState` 的 loading 覆盖层。把 `isSubmitting` 传进来
+ * 账号密码正确性都由 ViewModel 判定后经 `LoginEffect.ShowToast` 提示（客户端不做假语义校验），
+ * 提交在途由页面消费 `LoginState.overlay` 的 loading 覆盖层。把 `isSubmitting` 传进来
  * 去禁用按钮会改行为（原本靠 VM 的 `isLoggingIn` 防重复点击），故不传。
  *
  * @param email 邮箱输入值（登录主标识；注册/重置成功跳回本页时由路由参数预填）

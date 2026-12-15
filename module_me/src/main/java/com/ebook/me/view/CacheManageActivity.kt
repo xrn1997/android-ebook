@@ -33,7 +33,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,6 +56,9 @@ import com.ebook.common.ui.CommonUiTokens
 import com.ebook.common.ui.SectionLabel
 import com.ebook.common.ui.preview.AppPreview
 import com.ebook.me.R
+import com.ebook.me.mvvm.viewmodel.CacheManageEffect
+import com.ebook.me.mvvm.viewmodel.CacheManageIntent
+import com.ebook.me.mvvm.viewmodel.CacheManageState
 import com.ebook.me.mvvm.viewmodel.CacheManageViewModel
 import com.ebook.me.mvvm.viewmodel.categoryTitleRes
 import com.ebook.me.repository.CacheType
@@ -64,7 +66,7 @@ import com.ebook.common.util.formatSize
 import com.therouter.TheRouter
 import com.therouter.router.Route
 import com.therouter.router.matchRouteMap
-import com.xrn1997.common.mvvm.compose.BaseMvvmActivity
+import com.xrn1997.common.mvi.compose.BaseMviComposeActivity
 import dagger.hilt.android.AndroidEntryPoint
 
 /**
@@ -75,12 +77,13 @@ import dagger.hilt.android.AndroidEntryPoint
  *   再通过 Sheet 内「清理」按钮显式触发——带箭头的行必须是「点进去」而非直接执行
  * - 「清理全部缓存」保留二次确认（影响面大，防误触）
  *
- * 清理成功提示由 ViewModel 经 [com.xrn1997.common.mvvm.viewmodel.BaseViewModel.sendToast] 下发
- * （VM 注入 Application Context 后自行解析文案资源，页面不再收集事件流）。
+ * 清理成功提示由 ViewModel 发出 [CacheManageEffect.ShowToast]（携带 [com.xrn1997.common.mvi.UiText]），
+ * 由页面在 [handleEffect] 中解析并展示。
  */
 @AndroidEntryPoint
 @Route(path = KeyCode.Me.CACHE_PATH)
-class CacheManageActivity : BaseMvvmActivity<CacheManageViewModel>() {
+class CacheManageActivity :
+    BaseMviComposeActivity<CacheManageState, CacheManageIntent, CacheManageEffect, CacheManageViewModel>() {
     override val viewModel: CacheManageViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
@@ -89,22 +92,18 @@ class CacheManageActivity : BaseMvvmActivity<CacheManageViewModel>() {
     }
 
     @Composable
-    override fun PageContent() {
-        val cacheState by viewModel.cacheState.collectAsState()
-        val detailState by viewModel.detailState.collectAsState()
-
+    override fun PageContent(state: CacheManageState) {
         // 书架在 module_main，独立运行时该路由不存在（TheRouter 找不到路由只记一行日志、不报错），
         // 所以先探测：取不到就把书籍行留成纯展示，不摆一个点了没反应的箭头
         val canOpenShelf = matchRouteMap(KeyCode.Main.MAIN_PATH) != null
 
-        // 清理成功提示由 ViewModel 经 sendToast 下发（文案在 VM 侧走资源解析，见 CacheManageViewModel）
         CacheManageScreen(
-            uiState = cacheState,
-            detailState = detailState,
-            onOpenDetail = { viewModel.openDetail(it) },
-            onDismissDetail = { viewModel.dismissDetail() },
-            onClearCategory = { type -> viewModel.clearCategory(type) },
-            onClearAll = { viewModel.clearAll() },
+            uiState = state.cacheState,
+            detailState = state.detailState,
+            onOpenDetail = { viewModel.dispatch(CacheManageIntent.OpenDetail(it)) },
+            onDismissDetail = { viewModel.dispatch(CacheManageIntent.DismissDetail) },
+            onClearCategory = { type -> viewModel.dispatch(CacheManageIntent.ClearCategory(type)) },
+            onClearAll = { viewModel.dispatch(CacheManageIntent.ClearAll) },
             canOpenShelf = canOpenShelf,
             // 本页不删书，只把人送去做这件事：MainActivity 未声明 launchMode，CLEAR_TOP 会重建它
             // 并落回 startDestination（正是书架），所以不需要「选哪个 Tab」的跨模块约定。
@@ -115,6 +114,15 @@ class CacheManageActivity : BaseMvvmActivity<CacheManageViewModel>() {
                     .navigation()
             }
         )
+    }
+
+    override suspend fun handleEffect(effect: CacheManageEffect) {
+        when (effect) {
+            is CacheManageEffect.ShowCategoryCleared -> {
+                showToast(getString(R.string.cache_cleared_category, getString(categoryTitleRes(effect.type))))
+            }
+            is CacheManageEffect.ShowToast -> showToast(effect.text)
+        }
     }
 }
 

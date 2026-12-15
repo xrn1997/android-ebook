@@ -46,7 +46,7 @@ bash scripts/check-docs.sh
 
 ### lib_common 的本地联调
 
-需要在本地改 common 时，启用根 `settings.gradle.kts` 里的 `includeBuild("lib-common-build")` 迷你独立构建（依赖方式与机制见 [`docs/architecture.md`](architecture.md)「模块与依赖方向」）：`lib-common-build/settings.gradle.kts` 以相对路径定位 android-foundation 源码，开发者需把 android-foundation 克隆到匹配位置（事实源以该 settings 脚本为准）。切换是双向的：本地改完 common 即切回 Maven 坐标，**联动态不提交**。
+默认按版本目录从 Maven Central 解析 `io.github.xrn1997:common`。本地联调时，将 `android-foundation` 与本仓放在同一父目录（具体路径见 `lib-common-build/settings.gradle.kts`），在本次 Gradle 命令加 `-PlocalCommon=true`，例如 `./gradlew -PlocalCommon=true :module_app:assembleMockDebug`。省略参数即恢复中央坐标，无需改动构建脚本。上游版本发布前需使用对应版本的本地源码。
 
 ## 3. 模块独立运行与 mock
 
@@ -89,7 +89,7 @@ release 混淆已开启：`module_app` release 恒开；功能模块 `isMinifyEn
 - 新写的 ViewModel 与纯控制器测试只断言语义结论与状态，不取字符串资源；页面映射由页面里不带 `else` 的 `when` 在编译期兜住。Robolectric 保留给 Compose 渲染冒烟（组合 + 资源解析）、真 Room 端到端与仍需真实 Android Context 的存量接线测试；约定前向生效、不追溯。
 - 行为变更时同步更新已有测试，保持测试与实现一致。
 - 测试覆盖待办见 [`docs/test-coverage-todo.md`](test-coverage-todo.md)。
-- `ReadBookControl` 是 `object`，类初始化即读 `BaseApplication.context` 并调 `DisplayUtil.dp2px`；JVM/Robolectric 下拿不到应用图，单测会卡在单例初始化。它的纯逻辑（如 `fitLines`、落点换算）应抽成可测函数；不要为这个 object 强行造测试。
+- `ReadBookControl` 是 `object`，基于 `SPUtil` 持久化；字号以 sp、段距以 dp 保存，由阅读页按当前 Compose `density` 换算为像素。单测使用前需在 `@Before` 显式调用 `SPUtil.init(applicationContext)`（不再隐式读取 `BaseApplication.context`）。它的纯逻辑（如 `fitLines`、落点换算）应尽量抽成独立可测函数。
 
 ## 7. 文档与提交
 

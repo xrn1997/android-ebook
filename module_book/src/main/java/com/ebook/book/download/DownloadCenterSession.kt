@@ -11,8 +11,8 @@ import com.ebook.db.entity.DownloadChapterEntity
  *   `if (isDownloading) tasks.firstOrNull { … }?.durChapterIndex`，其 KDoc 自陈「与一级卡片同口径」
  *   靠注释与记性维持——改一处必须记得改另一处，正是抽离宿主收进会话的理由
  *   （同 [ADR-0057] 的分页会话、[ADR-0048] 的派生口径单主一族）。
- * - **结局→该刷哪面**：`when (DownloadState)` 编排在 `DownloadCenterScreen` 的 `LaunchedEffect` 里
- *   （Compose 层），而它推进的 `isDownloading`/`activeChapterUrl` 又住在 ViewModel 的裸字段上。
+ * - **结局→该刷哪面**：`when (DownloadState)` 原编排在下载中心 Compose 页的 `LaunchedEffect` 里
+ *   （该页现已并入 `DownloadManageActivity`），而它推进的 `isDownloading`/`activeChapterUrl` 又住在 ViewModel 的裸字段上。
  * - **乐观回显**：`confirmDownload` 直接在页面状态上做 `paused=false` + 并入排队索引。
  *
  * 会话把这三件事收成一处：[onDownloadState] 吃服务结局、推进下载态并返回该刷新的页面集，

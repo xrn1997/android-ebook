@@ -2,7 +2,7 @@
 
 androidDesugarJdkLibs = "2.1.5"
 # AGP and tools should be updated together
-androidGradlePlugin = "9.5.0"
+androidGradlePlugin = "9.5.2"
 # NDK 钉死而非用 AGP 默认：默认值随 AGP 小版本漂移，会让同一份 C++ 在不同机器上编出不同 .so。
 # 升级它是一次显式改动（需重跑 lib_book_source 的设备用例），口径见 AndroidNativeConventionPlugin
 androidNdk = "28.2.13676358"
@@ -34,7 +34,7 @@ annotation = "1.9.1"
 annotations = "26.0.2-1"
 coil = "2.7.0"
 cmake = "3.22.1"
-common = "0.3.2"
+common = "0.5.0"
 constraintlayout = "2.2.1"
 dagger = "2.60.1"
 fragmentKtx = "1.8.9"
@@ -53,9 +53,9 @@ ksp = "2.3.10"
 leakcanaryAndroid = "2.14"
 legacySupportV4 = "1.0.0"
 
-material = "1.13.0"
+material = "1.14.0"
 moduleGraph = "2.9.0"
-okhttp = "5.3.0"
+okhttp = "5.5.0"
 paletteVersion = "1.0.0"
 permissionx = "1.8.1"
 router = "1.4.0-rc1"

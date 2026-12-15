@@ -39,7 +39,7 @@ import com.ebook.common.ui.CommonListItem
 import com.ebook.common.ui.preview.AppPreview
 import com.ebook.me.R
 import com.therouter.router.Route
-import com.xrn1997.common.mvvm.compose.BaseActivity
+import com.xrn1997.common.mvi.compose.BaseComposeActivity
 import com.xrn1997.common.util.ToastUtil
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.launch
@@ -58,7 +58,7 @@ import javax.inject.Inject
  */
 @AndroidEntryPoint
 @Route(path = KeyCode.Me.TEST_LOGIN_PATH)
-class LoginActivity : BaseActivity() {
+class LoginActivity : BaseComposeActivity() {
     @Inject lateinit var profileRepository: ProfileRepository
     @Inject lateinit var userSessionManager: UserSessionManager
 

@@ -16,7 +16,7 @@ import kotlin.system.exitProcess
  *
  * 四个有调试入口的模块原本各抄一份 `MainActivity` 的主题装配、edge-to-edge、状态栏图标与
  * 双击退出；这里收成一处，各模块只覆写 [DebugHostContent] 给出本模块的首页 Provider。
- * 与集成宿主的 `BaseActivity` 对齐：必须包 [MyApplicationTheme]（裸 MaterialTheme 会在
+ * 与集成宿主的 `BaseComposeActivity` 对齐：必须包 [MyApplicationTheme]（裸 MaterialTheme 会在
  * 深色模式下固定浅色 baseline），必须开启 edge-to-edge，状态栏图标默认跟随深浅色。
  */
 abstract class DebugHostActivity : ComponentActivity() {
@@ -25,7 +25,7 @@ abstract class DebugHostActivity : ComponentActivity() {
      * 是否强制状态栏图标为浅色；null = 跟随系统深浅色（默认）。
      *
      * 只在页头固定是深色调时才覆盖（module_me 的渐变头部）；其余模块与集成宿主
-     * `BaseActivity` 对齐——浅色模式用深色图标、深色模式用浅色图标。
+     * `BaseComposeActivity` 对齐——浅色模式用深色图标、深色模式用浅色图标。
      */
     protected open val forceLightStatusBarIcons: Boolean? = null
 

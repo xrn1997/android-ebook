@@ -1,5 +1,6 @@
 package com.ebook.login
 
+import android.os.Bundle
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -32,12 +33,15 @@ import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.tooling.preview.PreviewParameter
 import androidx.compose.ui.tooling.preview.PreviewParameterProvider
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ebook.common.event.KeyCode
 import com.ebook.common.ui.preview.AppPreview
+import com.ebook.login.mvvm.viewmodel.RegisterEffect
+import com.ebook.login.mvvm.viewmodel.RegisterIntent
+import com.ebook.login.mvvm.viewmodel.RegisterState
 import com.ebook.login.mvvm.viewmodel.RegisterViewModel
+import com.therouter.TheRouter
 import com.therouter.router.Route
-import com.xrn1997.common.mvvm.compose.BaseMvvmActivity
+import com.xrn1997.common.mvi.compose.BaseMviComposeActivity
 import dagger.hilt.android.AndroidEntryPoint
 
 /** 认证域表单主操作按钮高度（登录/注册/验证/改密统一） */
@@ -50,32 +54,44 @@ internal val AuthPagePadding = 24.dp
  * 注册页：三步注册
  * （邮箱 → 获取验证码 → 验证码 + 密码）。注册不发 token，成功后跳登录页。
  *
- * 必须继承 [BaseMvvmActivity] 而非裸 `BaseActivity`：ViewModel 的一次性命令通道
- * （`sendFinish`/`sendToast`）与 loading 覆盖层只由基类的 `MvvmBinder` 消费，
- * 换成裸基类不会编译报错、只会静默失效——注册成功后 `sendFinish()` 不生效，
- * 注册页残留在返回栈里，登录成功后回退又会看到它（同时表单校验提示 Toast 全部丢失）。
+ * 继承 [BaseMviComposeActivity]：由基类统一提供 Toolbar、覆盖层容器以及副作用监听
+ * （[RegisterViewModel] 通过 [RegisterEffect] 发出提示与关页副作用，经 [handleEffect]
+ * 消费，避免注册成功后页面残留在返回栈内）。
  */
 @AndroidEntryPoint
 @Route(path = KeyCode.Login.REGISTER_PATH)
-class RegisterActivity : BaseMvvmActivity<RegisterViewModel>() {
+class RegisterActivity :
+    BaseMviComposeActivity<RegisterState, RegisterIntent, RegisterEffect, RegisterViewModel>() {
     override val viewModel: RegisterViewModel by viewModels()
 
     /**
-     * 外壳：只 collect 倒计时并把值与回调下传 [RegisterScreen]（无状态根本身不接 ViewModel）。
+     * 外壳：把 state 中的倒计时与意图派发下传 [RegisterScreen]（无状态根本身不接 ViewModel）。
      */
     @Composable
-    override fun PageContent() {
-        // 发码倒计时驻留 ViewModel：横竖屏切换不丢进度（与服务端 60 秒频控对齐）
-        val countdown by viewModel.codeCountdown.collectAsStateWithLifecycle()
+    override fun PageContent(state: RegisterState) {
         RegisterScreen(
-            countdownSeconds = countdown,
+            countdownSeconds = state.codeCountdown,
             onSendCode = { email ->
-                viewModel.sendCode(email)
+                viewModel.dispatch(RegisterIntent.SendCode(email))
             },
             onRegister = { email, code, password1, password2 ->
-                viewModel.register(email, code, password1, password2)
+                viewModel.dispatch(RegisterIntent.Register(email, code, password1, password2))
             }
         )
+    }
+
+    override suspend fun handleEffect(effect: RegisterEffect) {
+        when (effect) {
+            is RegisterEffect.ShowToast -> showToast(effect.text)
+            is RegisterEffect.NavigateToLogin -> {
+                // 注册不发 token：跳登录页并预填邮箱，由用户主动登录
+                val bundle = Bundle().apply { putString("email", effect.email) }
+                TheRouter.build(KeyCode.Login.LOGIN_PATH)
+                    .with(bundle)
+                    .navigation(this)
+            }
+            RegisterEffect.Finish -> finish()
+        }
     }
 }
 
@@ -88,7 +104,7 @@ class RegisterActivity : BaseMvvmActivity<RegisterViewModel>() {
  * `remember` 编辑态，**刻意不下传**：VM 只在点击那一刻收整份表单，把编辑态搬到
  * [RegisterActivity.PageContent] 只会让参数表变长而换不到任何东西（登录页必须搬是因为
  * 那里有 intent 预填这个外部写入点，这里没有）。校验与结果提示同样不在这一层——
- * 非空/6 位/两次一致由 [RegisterViewModel] 判定后经 `sendToast` 给出，页面上没有
+ * 非空/6 位/两次一致由 [RegisterViewModel] 判定后经 `RegisterEffect.ShowToast` 给出，页面上没有
  * 「错误文本」入参可传。
  *
  * @param countdownSeconds 发码倒计时剩余秒数，0 = 可发码（由 ViewModel 在发码成功后驱动）

@@ -37,7 +37,7 @@ import com.ebook.common.event.KeyCode
 import com.ebook.common.ui.preview.AppPreview
 import com.therouter.TheRouter
 import com.therouter.router.Route
-import com.xrn1997.common.mvvm.compose.BaseActivity
+import com.xrn1997.common.mvi.compose.BaseComposeActivity
 import com.xrn1997.common.util.ToastUtil
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
@@ -58,7 +58,7 @@ import kotlinx.coroutines.launch
  */
 @AndroidEntryPoint
 @Route(path = KeyCode.Main.MAIN_PATH)
-class MainActivity : BaseActivity() {
+class MainActivity : BaseComposeActivity() {
     private var exitTime: Long = 0
 
     @Inject

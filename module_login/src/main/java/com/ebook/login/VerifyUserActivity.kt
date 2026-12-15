@@ -28,12 +28,15 @@ import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.tooling.preview.PreviewParameter
 import androidx.compose.ui.tooling.preview.PreviewParameterProvider
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ebook.common.event.KeyCode
 import com.ebook.common.ui.preview.AppPreview
+import com.ebook.login.mvvm.viewmodel.ModifyPwdEffect
+import com.ebook.login.mvvm.viewmodel.ModifyPwdIntent
+import com.ebook.login.mvvm.viewmodel.ModifyPwdState
 import com.ebook.login.mvvm.viewmodel.ModifyPwdViewModel
+import com.therouter.TheRouter
 import com.therouter.router.Route
-import com.xrn1997.common.mvvm.compose.BaseMvvmActivity
+import com.xrn1997.common.mvi.compose.BaseMviComposeActivity
 import dagger.hilt.android.AndroidEntryPoint
 
 /**
@@ -45,30 +48,45 @@ import dagger.hilt.android.AndroidEntryPoint
  * 本页持有 [KeyCode.Login.MODIFY_PATH]（验证身份的根入口）；[ModifyPwdActivity] 持有
  * [KeyCode.Login.MODIFY_PWD_PATH]，两页路由不得重复。
  *
- * 必须继承 [BaseMvvmActivity]：[ModifyPwdViewModel] 发出的 `sendToast`/`sendFinish` 与 loading
- * 覆盖层只由基类的 `MvvmBinder` 消费，裸 `BaseActivity` 下会静默失效（同 [RegisterActivity]）。
+ * 继承 [BaseMviComposeActivity]：由基类统一提供 Toolbar、覆盖层容器以及副作用监听
+ * （[ModifyPwdViewModel] 通过 [ModifyPwdEffect] 发出提示与关页副作用，经 [handleEffect]
+ * 消费，同 [RegisterActivity]）。
  */
 @AndroidEntryPoint
 @Route(path = KeyCode.Login.MODIFY_PATH)
-class VerifyUserActivity : BaseMvvmActivity<ModifyPwdViewModel>() {
+class VerifyUserActivity :
+    BaseMviComposeActivity<ModifyPwdState, ModifyPwdIntent, ModifyPwdEffect, ModifyPwdViewModel>() {
     override val viewModel: ModifyPwdViewModel by viewModels()
 
     /**
-     * 外壳：只 collect 倒计时并把值与回调下传 [VerifyUserScreen]（无状态根本身不接 ViewModel）。
+     * 外壳：把倒计时状态与意图派发下传 [VerifyUserScreen]（无状态根本身不接 ViewModel）。
      */
     @Composable
-    override fun PageContent() {
-        // 发码倒计时驻留 ViewModel：横竖屏切换不丢进度（与服务端 60 秒频控对齐）
-        val countdown by viewModel.codeCountdown.collectAsStateWithLifecycle()
+    override fun PageContent(state: ModifyPwdState) {
         VerifyUserScreen(
-            countdownSeconds = countdown,
+            countdownSeconds = state.codeCountdown,
             onSendCode = { email ->
-                viewModel.sendForgotCode(email)
+                viewModel.dispatch(ModifyPwdIntent.SendForgotCode(email))
             },
             onNext = { email, code ->
-                viewModel.toResetPage(email, code)
+                viewModel.dispatch(ModifyPwdIntent.ToResetPage(email, code))
             }
         )
+    }
+
+    override suspend fun handleEffect(effect: ModifyPwdEffect) {
+        when (effect) {
+            is ModifyPwdEffect.ShowToast -> showToast(effect.text)
+            is ModifyPwdEffect.NavigateToReset -> {
+                TheRouter.build(KeyCode.Login.MODIFY_PWD_PATH)
+                    .withString(ModifyPwdActivity.EXTRA_MODE, ModifyPwdActivity.MODE_RESET)
+                    .withString(ModifyPwdActivity.EXTRA_EMAIL, effect.email)
+                    .withString(ModifyPwdActivity.EXTRA_CODE, effect.code)
+                    .navigation(this)
+            }
+            is ModifyPwdEffect.NavigateToLogin -> Unit
+            ModifyPwdEffect.Finish -> finish()
+        }
     }
 }
 
@@ -78,7 +96,7 @@ class VerifyUserActivity : BaseMvvmActivity<ModifyPwdViewModel>() {
  * 形参只有值与回调，故可预览（约定见 docs/architecture.md「无状态根与预览」）。邮箱与验证码两个输入框
  * 是本页自己的 `remember` 编辑态，不下传——本页没有外部写入点（下一步的 email+验证码
  * 是**出参**，经 [onNext] 交给 ViewModel 再走路由），把编辑态搬到外壳换不到任何东西。
- * 验证码位数/非空校验由 [ModifyPwdViewModel] 判定后经 `sendToast` 提示，页面上没有错误文本入参。
+ * 验证码位数/非空校验由 [ModifyPwdViewModel] 判定后经 `ModifyPwdEffect.ShowToast` 提示，页面上没有错误文本入参。
  *
  * @param countdownSeconds 发码倒计时剩余秒数，0 = 可发码（由 ViewModel 在发码成功后驱动）
  */

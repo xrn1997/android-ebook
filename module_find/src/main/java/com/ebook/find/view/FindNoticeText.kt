@@ -1,7 +1,6 @@
 package com.ebook.find.view
 
-import androidx.compose.runtime.Composable
-import androidx.compose.ui.res.stringResource
+import android.content.Context
 import com.ebook.find.R
 import com.ebook.find.mvvm.viewmodel.FindNotice
 
@@ -16,12 +15,11 @@ import com.ebook.find.mvvm.viewmodel.FindNotice
  * 两个页面共用这一处而不是各写一份：它们走的是同一条加书架链路，
  * 同一个失败必须说同一句话（口径分列过一次就是这段分支原先在两个 VM 里逐字重复的老病根）。
  */
-@Composable
-internal fun findNoticeText(notice: FindNotice): String = when (notice) {
+internal fun findNoticeText(context: Context, notice: FindNotice): String = when (notice) {
     // 书源失效的异常消息形如「书源已失效：<URL>」，直接把 message 上屏等于甩内部标识给用户
-    is FindNotice.SourceInvalid -> stringResource(R.string.book_source_invalid)
+    is FindNotice.SourceInvalid -> context.getString(R.string.book_source_invalid)
 
     // 其余失败沿用异常自身消息（多为服务端/解析层的人话），取不到才兜底超时那句
     is FindNotice.AddBookFailed ->
-        notice.cause.message ?: stringResource(R.string.network_request_timeout)
+        notice.cause.message ?: context.getString(R.string.network_request_timeout)
 }

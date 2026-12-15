@@ -26,7 +26,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -77,8 +77,8 @@ class LibraryViewModelTest {
     /**
      * 用例造出的 ViewModel，逐个记下来供收尾时取消（正常路径在 [runVmTest] 里收，`@After` 只兜底）。
      *
-     * 为什么非收不可：[LibraryViewModel] 的三条 `stateIn(viewModelScope, Eagerly)` 在构造那一刻就
-     * 启动收集，默认源那一路的上游是 `MutableStateFlow`——**永不完成**，于是收集协程（以及它派生出的
+     * 为什么非收不可：[LibraryViewModel] 的三条常驻收集在 `init` 那一刻就启动，默认源那一路的上游是
+     * `MutableSharedFlow`——**永不完成**，于是收集协程（以及它派生出的
      * `Dispatchers.IO` 取数）到用例结束时还活着，而它们最后都要回到 Main 收尾。`Dispatchers.Main`
      * 是 kotlinx-coroutines-test 那个全局 `TestMainDispatcher`，它的 delegate 由
      * `setMain`/`resetMain` 反复改写，因此两种现场都会出现，红的**总是别的用例**：
@@ -182,7 +182,9 @@ class LibraryViewModelTest {
          */
         var failExploreOnce: String? = null
 
-        private val defaultSource = MutableStateFlow(items.defaultDefinition(defaultUrl))
+        private val defaultSource = MutableSharedFlow<SourceDefinition?>(replay = 1).apply {
+            tryEmit(items.defaultDefinition(defaultUrl))
+        }
 
         /** 条目 → 载体：Native 用真规则；脚本行的壳没有原文，造一个空 rawJson 的 Script（本页只读展示位） */
         private fun List<BookSourceItem>.defaultDefinition(url: String?): SourceDefinition? {
@@ -204,7 +206,7 @@ class LibraryViewModelTest {
         override suspend fun setDefaultSource(url: String) {
             setDefaultCalls += url
             // 真实现会顺带启用禁用中的目标源；defaultDefinition 不带 enabled，VM 也不读它，沿用即可
-            defaultSource.value = items.defaultDefinition(url)
+            defaultSource.emit(items.defaultDefinition(url))
         }
 
         override suspend fun resolveSource(sourceUrl: String): SourceBinding {
@@ -403,19 +405,19 @@ class LibraryViewModelTest {
     fun `初始默认源到位后分类入口与书库都按该源给出`(): Unit = runVmTest {
         val f = fixture(listOf(item(ruleA())), defaultUrl = URL_A)
 
-        awaitUntil("A 源的书库已到手") { f.viewModel.list.value.isNotEmpty() }
+        awaitUntil("A 源的书库已到手") { f.viewModel.uiState.value.list.isNotEmpty() }
 
         assertEquals(
             "分类入口来自默认源的 ruleFind.kinds",
             listOf(BookType("玄幻", "/xuanhuan"), BookType("都市", "/dushi")),
-            f.viewModel.bookTypeList.value,
+            f.viewModel.uiState.value.bookTypeList,
         )
         assertEquals(
             listOf("分类@$URL_A"),
-            f.viewModel.list.value.map { it.kindName },
+            f.viewModel.uiState.value.list.map { it.kindName },
         )
         assertEquals("书库由 A 源的 parser 解析", listOf(URL_A), f.parsers.getValue(URL_A).libraryCalls)
-        assertEquals(URL_A, f.viewModel.currentSource.value?.sourceUrl)
+        assertEquals(URL_A, f.viewModel.uiState.value.currentSource?.sourceUrl)
     }
 
     @Test
@@ -426,17 +428,17 @@ class LibraryViewModelTest {
             defaultUrl = URL_A,
         )
 
-        awaitUntil("清单已就位") { f.viewModel.sources.value.isNotEmpty() }
+        awaitUntil("清单已就位") { f.viewModel.uiState.value.sources.isNotEmpty() }
 
         assertEquals(
             "禁用中的 B 站不进候选：切换器回答的是「我能切到哪个源」",
             listOf(URL_A, URL_C),
-            f.viewModel.sources.value.map { it.url },
+            f.viewModel.uiState.value.sources.map { it.url },
         )
         assertEquals(
             "切换器拿到的是纯规则，没有 format 那类管理面元数据（接口 KDoc 的分工）",
             listOf("A 站", "C 站"),
-            f.viewModel.sources.value.map { it.name },
+            f.viewModel.uiState.value.sources.map { it.name },
         )
     }
 
@@ -450,21 +452,21 @@ class LibraryViewModelTest {
             items = listOf(item(ruleA()), scriptItem(), item(ruleC())),
             defaultUrl = URL_A,
         )
-        awaitUntil("清单已就位") { f.viewModel.sources.value.isNotEmpty() }
+        awaitUntil("清单已就位") { f.viewModel.uiState.value.sources.isNotEmpty() }
 
         assertEquals(
             "脚本行是合法候选：enabled 即进清单",
             listOf(URL_A, URL_SCRIPT, URL_C),
-            f.viewModel.sources.value.map { it.url },
+            f.viewModel.uiState.value.sources.map { it.url },
         )
 
-        f.viewModel.switchSource(URL_SCRIPT)
+        f.viewModel.dispatch(LibraryIntent.SwitchSource(URL_SCRIPT))
         // 等的是**列表终态**，不是「currentSource 翻转」或「parser 被调过」：那行记账发生在仓库切到
         // Dispatchers.IO 的当刻，只等 currentSource 会抢在 IO 回填之前读到空 libraryCalls
         // （约定见 awaitUntil 的 KDoc 与 `切换书源即设为默认并按新源重拉书库`）
-        awaitUntil("脚本源的书库已回填") { f.viewModel.list.value.map { it.kindName } == listOf("分类@$URL_SCRIPT") }
+        awaitUntil("脚本源的书库已回填") { f.viewModel.uiState.value.list.map { it.kindName } == listOf("分类@$URL_SCRIPT") }
 
-        assertEquals("页面档位是 Ready：脚本源坏了才进 BrokenSource", LibrarySourceState.Ready, f.viewModel.sourceState.value)
+        assertEquals("页面档位是 Ready：脚本源坏了才进 BrokenSource", LibrarySourceState.Ready, f.viewModel.uiState.value.sourceState)
         assertEquals("换源即重拉：脚本源的 parser 被调", listOf(URL_SCRIPT), f.parsers.getValue(URL_SCRIPT).libraryCalls)
     }
 
@@ -472,35 +474,35 @@ class LibraryViewModelTest {
     fun `脚本源作默认源时页面 Ready 分类入口为空`(): Unit = runVmTest {
         val f = fixture(items = listOf(scriptItem()), defaultUrl = URL_SCRIPT)
         // 等终态而不是「不等于 NoSource」：首帧初值是 Unknown，后者在起点就成立、等不到任何东西
-        awaitUntil("档位就位") { f.viewModel.sourceState.value == LibrarySourceState.Ready }
+        awaitUntil("档位就位") { f.viewModel.uiState.value.sourceState == LibrarySourceState.Ready }
 
-        assertEquals(LibrarySourceState.Ready, f.viewModel.sourceState.value)
+        assertEquals(LibrarySourceState.Ready, f.viewModel.uiState.value.sourceState)
         assertTrue("脚本壳规则没有 kinds：分类入口空（该源若配 exploreUrl 由真实现经 getExploreEntries 给出）",
-            f.viewModel.bookTypeList.value.isEmpty())
+            f.viewModel.uiState.value.bookTypeList.isEmpty())
     }
 
     @Test
     fun `切换书源即设为默认并按新源重拉书库`(): Unit = runVmTest {
         val f = fixture(listOf(item(ruleA()), item(ruleB())), defaultUrl = URL_A)
-        awaitUntil("A 源的书库已到手") { f.viewModel.list.value.isNotEmpty() }
+        awaitUntil("A 源的书库已到手") { f.viewModel.uiState.value.list.isNotEmpty() }
 
-        f.viewModel.switchSource(URL_B)
+        f.viewModel.dispatch(LibraryIntent.SwitchSource(URL_B))
         // 等的是**列表终态**，不是「B 源的 parser 被调过」：那行记账发生在仓库切到 Dispatchers.IO 的
         // 当刻，回填排在它之后，只等请求就会偶发抢在数据之前读到空列表（awaitUntil 的约定见其 KDoc）
-        awaitUntil("B 源的书库已回填") { f.viewModel.list.value.map { it.kindName } == listOf("分类@$URL_B") }
+        awaitUntil("B 源的书库已回填") { f.viewModel.uiState.value.list.map { it.kindName } == listOf("分类@$URL_B") }
 
         assertEquals("切换只做一件事：设默认源", listOf(URL_B), f.manager.setDefaultCalls)
         assertEquals(
             "换源后列表里是 B 源的书目（清空 + 重拉，不留上一源的残留）",
             listOf("分类@$URL_B"),
-            f.viewModel.list.value.map { it.kindName },
+            f.viewModel.uiState.value.list.map { it.kindName },
         )
         assertEquals(
             "A 源的 parser 只被首屏那一次用到",
             listOf(URL_A),
             f.parsers.getValue(URL_A).libraryCalls,
         )
-        assertEquals(URL_B, f.viewModel.currentSource.value?.sourceUrl)
+        assertEquals(URL_B, f.viewModel.uiState.value.currentSource?.sourceUrl)
     }
 
     @Test
@@ -513,13 +515,13 @@ class LibraryViewModelTest {
 
         advanceUntilIdle()
 
-        assertTrue("无源时没有书库数据", f.viewModel.list.value.isEmpty())
-        assertTrue("无源时没有分类入口", f.viewModel.bookTypeList.value.isEmpty())
-        assertEquals("无源不是错误：currentSource 为 null，页面据此画引导态", null, f.viewModel.currentSource.value)
+        assertTrue("无源时没有书库数据", f.viewModel.uiState.value.list.isEmpty())
+        assertTrue("无源时没有分类入口", f.viewModel.uiState.value.bookTypeList.isEmpty())
+        assertEquals("无源不是错误：currentSource 为 null，页面据此画引导态", null, f.viewModel.uiState.value.currentSource)
         assertEquals(
             "一条源都没有 = NoSource（页面那句是「请先启用或导入书源」）",
             LibrarySourceState.NoSource,
-            f.viewModel.sourceState.value,
+            f.viewModel.uiState.value.sourceState,
         )
         assertTrue(
             "一条请求都不该发：没有源可解析，发出去就是拿不相干的站去填页面",
@@ -528,10 +530,10 @@ class LibraryViewModelTest {
 
         // 用户在这个状态下手动下拉刷新：仍然不该有任何源被解析（引导态由 currentSource 决定，
         // 不由「加载失败」推断，所以刷新也不会长出请求来）
-        f.viewModel.refreshData()
+        f.viewModel.dispatch(LibraryIntent.Refresh)
         advanceUntilIdle()
         assertTrue(f.manager.parserForCalls.isEmpty())
-        assertTrue(f.viewModel.list.value.isEmpty())
+        assertTrue(f.viewModel.uiState.value.list.isEmpty())
     }
 
     /**
@@ -553,25 +555,25 @@ class LibraryViewModelTest {
             brokenUrls = setOf(URL_A),
         )
 
-        awaitUntil("A 源已被试过并判为失效") { f.viewModel.sourceState.value == LibrarySourceState.BrokenSource }
+        awaitUntil("A 源已被试过并判为失效") { f.viewModel.uiState.value.sourceState == LibrarySourceState.BrokenSource }
 
         assertEquals(
             "有源且源坏了 ≠ 没源：两句话不同，动作也不同（换源/重导 vs 启用/导入）",
             LibrarySourceState.BrokenSource,
-            f.viewModel.sourceState.value,
+            f.viewModel.uiState.value.sourceState,
         )
-        assertNotNull("默认源依然存在，这是 BrokenSource 与 NoSource 的分界", f.viewModel.currentSource.value)
+        assertNotNull("默认源依然存在，这是 BrokenSource 与 NoSource 的分界", f.viewModel.uiState.value.currentSource)
         assertEquals(URL_A, f.manager.parserForCalls.last())
-        assertTrue("该源解析不出，页面自然没有书目", f.viewModel.list.value.isEmpty())
+        assertTrue("该源解析不出，页面自然没有书目", f.viewModel.uiState.value.list.isEmpty())
 
-        f.viewModel.switchSource(URL_B)
-        awaitUntil("换到健康的 B 源后回到 Ready") { f.viewModel.sourceState.value == LibrarySourceState.Ready }
+        f.viewModel.dispatch(LibraryIntent.SwitchSource(URL_B))
+        awaitUntil("换到健康的 B 源后回到 Ready") { f.viewModel.uiState.value.sourceState == LibrarySourceState.Ready }
         // Ready 只代表「换了源且没被判坏」，B 源那一屏还要等一次加载回来
-        awaitUntil("B 源的书库已到手") { f.viewModel.list.value.isNotEmpty() }
+        awaitUntil("B 源的书库已到手") { f.viewModel.uiState.value.list.isNotEmpty() }
         assertEquals(
             "B 源的数据照常渲染：A 源「已失效」这个结论不许带进新源那一屏",
             listOf("分类@$URL_B"),
-            f.viewModel.list.value.map { it.kindName },
+            f.viewModel.uiState.value.list.map { it.kindName },
         )
     }
 
@@ -605,29 +607,29 @@ class LibraryViewModelTest {
         assertEquals(
             "Room 还没答复，此刻只能说「还不知道」，不能说「没有源」",
             LibrarySourceState.Unknown,
-            f.viewModel.sourceState.value,
+            f.viewModel.uiState.value.sourceState,
         )
 
         // 答复落地后必须离开 Unknown：它只是首帧占位，不是一种会停住的状态
-        awaitUntil("Room 的答复已落定") { f.viewModel.sourceState.value == LibrarySourceState.Ready }
+        awaitUntil("Room 的答复已落定") { f.viewModel.uiState.value.sourceState == LibrarySourceState.Ready }
     }
 
     @Test
     fun `换源后分类入口跟着换成新源的那一套`(): Unit = runVmTest {
         val f = fixture(listOf(item(ruleA()), item(ruleB())), defaultUrl = URL_A)
-        awaitUntil("A 源的分类入口已就位") { f.viewModel.bookTypeList.value.isNotEmpty() }
+        awaitUntil("A 源的分类入口已就位") { f.viewModel.uiState.value.bookTypeList.isNotEmpty() }
         assertEquals(
             listOf(BookType("玄幻", "/xuanhuan"), BookType("都市", "/dushi")),
-            f.viewModel.bookTypeList.value,
+            f.viewModel.uiState.value.bookTypeList,
         )
 
-        f.viewModel.switchSource(URL_B)
-        awaitUntil("分类入口已换成 B 源那套") { f.viewModel.bookTypeList.value.size == 1 }
+        f.viewModel.dispatch(LibraryIntent.SwitchSource(URL_B))
+        awaitUntil("分类入口已换成 B 源那套") { f.viewModel.uiState.value.bookTypeList.size == 1 }
 
         assertEquals(
             "分类胶囊与书库同源：A 源的分类 url 交给 B 源解析会拉回不相干的书目",
             listOf(BookType("科幻", "/kehuan")),
-            f.viewModel.bookTypeList.value,
+            f.viewModel.uiState.value.bookTypeList,
         )
     }
 
@@ -647,16 +649,16 @@ class LibraryViewModelTest {
         )
         advanceUntilIdle()
         assertTrue("前置条件：A 源的分类读取确实失败过一次", URL_A in f.manager.exploreCalls)
-        assertTrue("失败后列表为空", f.viewModel.bookTypeList.value.isEmpty())
+        assertTrue("失败后列表为空", f.viewModel.uiState.value.bookTypeList.isEmpty())
 
-        f.viewModel.switchSource(URL_B)
+        f.viewModel.dispatch(LibraryIntent.SwitchSource(URL_B))
         awaitUntil("切到 B 源后分类入口仍能重算") {
-            f.viewModel.bookTypeList.value == listOf(BookType("科幻", "/kehuan"))
+            f.viewModel.uiState.value.bookTypeList == listOf(BookType("科幻", "/kehuan"))
         }
 
-        f.viewModel.switchSource(URL_A)
+        f.viewModel.dispatch(LibraryIntent.SwitchSource(URL_A))
         awaitUntil("再切回 A 源时重新读取") {
-            f.viewModel.bookTypeList.value ==
+            f.viewModel.uiState.value.bookTypeList ==
                 listOf(BookType("玄幻", "/xuanhuan"), BookType("都市", "/dushi"))
         }
 
@@ -671,40 +673,58 @@ class LibraryViewModelTest {
     }
 
     @Test
+    fun `默认源定义重复发射不打断正在进行的强制刷新`(): Unit = runVmTest {
+        val f = fixture(listOf(item(ruleA())), defaultUrl = URL_A)
+        val parser = f.parsers.getValue(URL_A)
+        awaitUntil("首屏已加载") { f.viewModel.uiState.value.list.isNotEmpty() }
+        parser.blockNextCall()
+        f.viewModel.dispatch(LibraryIntent.Refresh)
+        awaitUntil("强制刷新已开始") { parser.libraryCalls.size == 2 }
+
+        f.manager.setDefaultSource(URL_A)
+        advanceUntilIdle()
+        assertTrue(f.viewModel.uiState.value.refresh.isRefreshing)
+        parser.release()
+        awaitUntil("强制刷新结束") { !f.viewModel.uiState.value.refresh.isRefreshing }
+        assertEquals(listOf(URL_A, URL_A), parser.libraryCalls)
+        assertEquals(listOf(URL_A), f.manager.exploreCalls)
+    }
+
+    @Test
     fun `同源下拉刷新保留列表而换源先清空`(): Unit = runVmTest {
         val f = fixture(listOf(item(ruleA()), item(ruleB())), defaultUrl = URL_A)
-        awaitUntil("A 源的书库已到手") { f.viewModel.list.value.isNotEmpty() }
+        awaitUntil("A 源的书库已到手") { f.viewModel.uiState.value.list.isNotEmpty() }
 
         // ── 同源下拉刷新：请求照发，但列表在新一屏回来前保持原样 ──
         f.parsers.getValue(URL_A).blockNextCall()
-        f.viewModel.refreshData()
+        f.viewModel.dispatch(LibraryIntent.Refresh)
         awaitUntil("刷新确实发出了请求") { f.parsers.getValue(URL_A).libraryCalls.size == 2 }
 
         assertEquals(
             "刷新中还是 A 源那一屏：每次下拉都闪一下空页，用户会以为书源被清空了",
             listOf("分类@$URL_A"),
-            f.viewModel.list.value.map { it.kindName },
+            f.viewModel.uiState.value.list.map { it.kindName },
         )
 
         f.parsers.getValue(URL_A).release()
-        awaitUntil("刷新的结果已回填") { f.viewModel.list.value.map { it.kindName } == listOf("分类@$URL_A") }
+        awaitUntil("刷新的结果已回填") { f.viewModel.uiState.value.list.map { it.kindName } == listOf("分类@$URL_A") }
 
         // ── 换源：新一源在途期间列表必须是空的 ──
         f.parsers.getValue(URL_B).blockNextCall()
-        f.viewModel.switchSource(URL_B)
+        f.viewModel.dispatch(LibraryIntent.SwitchSource(URL_B))
         awaitUntil("B 源的请求已发出") { f.parsers.getValue(URL_B).libraryCalls.isNotEmpty() }
 
         assertTrue(
             "换源时先清空：留着 A 源的书目配上顶部的 B 源名，是「新书源名 + 旧书目」的错配画面",
-            f.viewModel.list.value.isEmpty(),
+            f.viewModel.uiState.value.list.isEmpty(),
         )
 
         f.parsers.getValue(URL_B).release()
-        awaitUntil("B 源的书库已到手") { f.viewModel.list.value.isNotEmpty() }
+        awaitUntil("B 源的书库已到手") { f.viewModel.uiState.value.list.isNotEmpty() }
 
         assertEquals(
             listOf("分类@$URL_B"),
-            f.viewModel.list.value.map { it.kindName },
+            f.viewModel.uiState.value.list.map { it.kindName },
         )
     }
 
@@ -718,14 +738,14 @@ class LibraryViewModelTest {
     @Test
     fun `换源后再切回已缓存的书源立即显示缓存书目且不再发请求`(): Unit = runVmTest {
         val f = fixture(listOf(item(ruleA()), item(ruleB())), defaultUrl = URL_A)
-        awaitUntil("A 源的书库已到手") { f.viewModel.list.value.isNotEmpty() }
+        awaitUntil("A 源的书库已到手") { f.viewModel.uiState.value.list.isNotEmpty() }
 
-        f.viewModel.switchSource(URL_B)
-        awaitUntil("B 源的书库已到手") { f.viewModel.list.value.map { it.kindName } == listOf("分类@$URL_B") }
+        f.viewModel.dispatch(LibraryIntent.SwitchSource(URL_B))
+        awaitUntil("B 源的书库已到手") { f.viewModel.uiState.value.list.map { it.kindName } == listOf("分类@$URL_B") }
 
-        f.viewModel.switchSource(URL_A)
+        f.viewModel.dispatch(LibraryIntent.SwitchSource(URL_A))
         awaitUntil("切回 A 后缓存书目秒显") {
-            f.viewModel.list.value.map { it.kindName } == listOf("分类@$URL_A")
+            f.viewModel.uiState.value.list.map { it.kindName } == listOf("分类@$URL_A")
         }
 
         assertEquals(
@@ -747,21 +767,21 @@ class LibraryViewModelTest {
     @Test
     fun `刷新期间网络失败时列表保留旧数据且不误报源失效`(): Unit = runVmTest {
         val f = fixture(listOf(item(ruleA())), defaultUrl = URL_A)
-        awaitUntil("A 源的书库已到手") { f.viewModel.list.value.isNotEmpty() }
+        awaitUntil("A 源的书库已到手") { f.viewModel.uiState.value.list.isNotEmpty() }
 
         f.parsers.getValue(URL_A).failNextCall()
-        f.viewModel.refreshData()
+        f.viewModel.dispatch(LibraryIntent.Refresh)
         awaitUntil("强刷那次请求已失败") { f.parsers.getValue(URL_A).libraryCalls.size == 2 }
 
         assertEquals(
             "刷新失败不清列表：用户仍看着上一屏，而不是突然空白",
             listOf("分类@$URL_A"),
-            f.viewModel.list.value.map { it.kindName },
+            f.viewModel.uiState.value.list.map { it.kindName },
         )
         assertEquals(
             "网络故障不是书源失效：档位仍是 Ready，不许拿「换源/重导」吓用户",
             LibrarySourceState.Ready,
-            f.viewModel.sourceState.value,
+            f.viewModel.uiState.value.sourceState,
         )
     }
 
@@ -775,12 +795,12 @@ class LibraryViewModelTest {
     @Test
     fun `同源刷新得到空书库时清空列表`(): Unit = runVmTest {
         val f = fixture(listOf(item(ruleA())), defaultUrl = URL_A)
-        awaitUntil("A 源的书库已到手") { f.viewModel.list.value.isNotEmpty() }
+        awaitUntil("A 源的书库已到手") { f.viewModel.uiState.value.list.isNotEmpty() }
 
         f.parsers.getValue(URL_A).emptyNextCall()
-        f.viewModel.refreshData()
+        f.viewModel.dispatch(LibraryIntent.Refresh)
 
-        awaitUntil("空书库已清空列表") { f.viewModel.list.value.isEmpty() }
-        assertEquals(LibrarySourceState.Ready, f.viewModel.sourceState.value)
+        awaitUntil("空书库已清空列表") { f.viewModel.uiState.value.list.isEmpty() }
+        assertEquals(LibrarySourceState.Ready, f.viewModel.uiState.value.sourceState)
     }
 }

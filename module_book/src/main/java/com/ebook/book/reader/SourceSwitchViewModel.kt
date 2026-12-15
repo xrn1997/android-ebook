@@ -7,17 +7,39 @@ import com.ebook.common.repository.ShelfRepository
 import com.ebook.db.entity.BookShelfEntity
 import com.ebook.db.entity.SearchBookEntity
 import com.ebook.source.analyze.AggregateSearchEvent
-import com.xrn1997.common.mvvm.model.NoOpModel
-import com.xrn1997.common.mvvm.viewmodel.BaseViewModel
+import com.xrn1997.common.mvi.MviViewModel
+import com.xrn1997.common.mvi.NoEffect
+import com.xrn1997.common.mvi.UiIntent
+import com.xrn1997.common.mvi.UiState
 import com.xrn1997.common.util.Logger
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import javax.inject.Inject
+
+/** 换源候选弹层 MVI 状态。 */
+data class SourceSwitchState(
+    val candidates: List<SearchBookEntity> = emptyList(),
+    val progress: CandidateProgress = CandidateProgress(),
+    val isSearching: Boolean = false,
+    val searchFailure: Throwable? = null,
+) : UiState
+
+/** 换源候选弹层用户意图。 */
+sealed interface SourceSwitchIntent : UiIntent {
+    data class SearchCandidates(
+        val name: String,
+        val author: String,
+        val excludeSourceUrl: String,
+    ) : SourceSwitchIntent
+
+    data class SwitchSource(
+        val oldShelf: BookShelfEntity,
+        val newBook: SearchBookEntity,
+        val onResult: (Result<SourceSwitchOutcome>) -> Unit,
+    ) : SourceSwitchIntent
+}
 
 /**
  * 阅读中换源的候选页 ViewModel（ADR-0016 决策 8，P3-d）。
@@ -25,80 +47,16 @@ import javax.inject.Inject
  * 只做两件事：**找候选**（拿当前书的书名+作者跨源聚合搜索，按匹配度排序）与**执行换源**
  * （把决定交给 [ShelfRepository.switchSource] 那条事务）。界面怎么摆、点完关不关弹层都不归它管。
  *
- * Model 位用 [NoOpModel] 占位（无一次性命令门面需求，见 docs/architecture.md「Hilt 与 Application」）；
- * 状态流命名避开基类的 `uiState`（那是覆盖层专用），沿用「页面名 + State」的口径。
- *
- * ## 为什么候选不是一次拿全的数组
- * [SourceResolver.searchAcross] 是**按书源分批到达**的增量流：每个第三方站点的快慢与死活都独立，
- * 等「全部源都返回」就把一条挂掉的源变成了整页的阻塞。本 VM 于是边收边并（[mergeCandidates]），
- * 进度经 [progress] 表达「已收到 X/Y 书源结果」。
- *
- * ## 排除当前书源，而不是排除当前那本书
- * `excludeSourceUrl` 经 `skipSourceUrls` 交给 `searchAcross`：当前这本书所属的站点根本不该被请求。
- * 少传这一步，用户就会在同一页候选里看到自己正在读的那条（点了等于原地换一次源）。
- *
- * ## 失败一律经状态出，不走 `reportFailure` / `sendToast`
- * **本 VM 的命令通道没有任何 binder 在收集**：宿主 `ReadBookActivity` 是
- * `BaseMvvmActivity<BookReadViewModel>`，`MvvmBinder.bind` 只绑页面自己那一个 ViewModel；
- * 本类是换源弹层用 `hiltViewModel()` 起的**第二个** VM，它的 `sendToast` 只会堆在
- * `Channel` 里随 VM 销毁一起丢弃——不报错、不闪退，只是永远不响（docs/architecture.md「基类与页面结构」的「持有 ViewModel 的页面
- * 必须继承 `BaseMvvmActivity`」那条讲的正是这个静默失效陷阱，`DownloadManageViewModel` 也踩过）。
- * 所以这里**不得**再调 `reportFailure`/`sendToast`：失败原因经 [searchFailure] 与
- * `switchSource` 的 `Result` 交出去，由 [com.ebook.book.reader.SourceSwitchSheet] 在面板内联渲染。
- * 反过来说，若哪天真的给它接上 binder，**必须同时删掉面板里的内联提示**，否则同一件事响两遍。
+ * ## 失败一律经状态/回调出，不弹 Toast
+ * 失败原因经 [SourceSwitchState.searchFailure] 与 `SwitchSource` 的 `Result` 交出去，
+ * 由 [com.ebook.book.reader.SourceSwitchSheet] 在面板内联渲染。
  */
 @HiltViewModel
 class SourceSwitchViewModel @Inject constructor(
     private val sourceResolver: SourceResolver,
     private val bookShelfRepository: ShelfRepository,
-) : BaseViewModel<NoOpModel>(NoOpModel()) {
+) : MviViewModel<SourceSwitchState, SourceSwitchIntent, NoEffect>(SourceSwitchState()) {
 
-    /**
-     * 匹配上的候选，**已按匹配度降序**排好。
-     *
-     * 全局按 `noteUrl` 去重（与聚合搜索同口径：列表以它作 item key，重复 key 会让 Compose 直接抛异常），
-     * 但**不按书名+作者去重**——同名同作者来自两个源的两条正是「换哪个源」的备选。
-     */
-    private val _candidates = MutableStateFlow<List<SearchBookEntity>>(emptyList())
-    val candidates: StateFlow<List<SearchBookEntity>> = _candidates.asStateFlow()
-
-    /**
-     * 书源进度（「已收到 X/Y 书源结果」）。
-     *
-     * 每轮开始清零；某条源收到 [AggregateSearchEvent.SourceFinished] 即递增一格，
-     * 本轮结束（[AggregateSearchEvent.AllFinished]）时一次收满——收尾判据的理由见 [finishRound]。
-     */
-    private val _progress = MutableStateFlow(CandidateProgress())
-    val progress: StateFlow<CandidateProgress> = _progress.asStateFlow()
-
-    /**
-     * 本轮是否还在跑。
-     *
-     * 与 [CandidateProgress.isRunning] 不重复：后者要等第一条 [AggregateSearchEvent.SourceStarted]
-     * 登记到源之后才可能为真，而发起搜索到那一刻之间（查库、拿清单）页面也需要一个加载态。
-     */
-    private val _isSearching = MutableStateFlow(false)
-    val isSearching: StateFlow<Boolean> = _isSearching.asStateFlow()
-
-    /**
-     * 本轮候选搜索的失败原因（`null` = 没有失败），每轮开始清零。
-     *
-     * 这是「整条聚合流出问题」（如查书源清单失败）唯一的出口：`searchAcross` 已把**单源**异常收敛成
-     * [AggregateSearchEvent.SourceFailed]，走到整流出问题的只剩这一种，而它既没有候选可画、
-     * 也不该被画成「没找到其他书源的同一本书」那句空态（那是成功且确实为空）。
-     * 交异常而不是交文案：本 VM 不持资源、也不该决定上屏哪句话（选取规则是 UI 侧的纯函数），
-     * 面板据此内联渲染一句人话，原因本身留在异常里供日志与将来分流。
-     */
-    private val _searchFailure = MutableStateFlow<Throwable?>(null)
-    val searchFailure: StateFlow<Throwable?> = _searchFailure.asStateFlow()
-
-    /**
-     * 当前这一轮聚合搜索。
-     *
-     * 重开一轮（用户改口再搜、面板重开）时必须先取消上一轮：两轮流同时在跑时，旧轮的
-     * [AggregateSearchEvent.SourceResult] 会往已清空的新列表里灌旧关键词的书，进度也会被交错改写。
-     * `searchAcross` 里的单源 catch 刻意不咽 [CancellationException]，取消才真的落得下去。
-     */
     private var searchJob: Job? = null
 
     /** 本轮参与聚合的源（收到过 SourceStarted）：进度分母 */
@@ -107,24 +65,30 @@ class SourceSwitchViewModel @Inject constructor(
     /** 本轮已结束的源：进度分子 */
     private val doneSources = mutableSetOf<String>()
 
-    /**
-     * 发起候选搜索：用当前书的 [name] + [author] 搜一遍所有启用书源，排除所属源 [excludeSourceUrl]。
-     *
-     * 只搜第 1 页：换源面板要的是「最可能对的几条」，翻页会让候选越深越偏，还会成倍放大对第三方
-     * 站点的请求量（`searchAcross` 的并发上限是为礼貌度设的，见其 KDoc）。
-     * 空结果不构成错误：面板按「没找到其他源有这本书」的空态呈现。
-     */
-    fun searchCandidates(name: String, author: String, excludeSourceUrl: String) {
+    override fun handleIntent(intent: SourceSwitchIntent) {
+        when (intent) {
+            is SourceSwitchIntent.SearchCandidates ->
+                searchCandidates(intent.name, intent.author, intent.excludeSourceUrl)
+            is SourceSwitchIntent.SwitchSource ->
+                switchSource(intent.oldShelf, intent.newBook, intent.onResult)
+        }
+    }
+
+    private fun searchCandidates(name: String, author: String, excludeSourceUrl: String) {
         searchJob?.cancel()
         roundSources.clear()
         doneSources.clear()
-        _candidates.value = emptyList()
-        _progress.value = CandidateProgress()
-        _searchFailure.value = null
-        _isSearching.value = true
+        setState {
+            copy(
+                candidates = emptyList(),
+                progress = CandidateProgress(),
+                searchFailure = null,
+                isSearching = true,
+            )
+        }
         // 关键词空就没有可比对的对象，直接收工：省掉一轮全站请求
         if (name.isBlank() && author.isBlank()) {
-            _isSearching.value = false
+            setState { copy(isSearching = false) }
             return
         }
         val skip = if (excludeSourceUrl.isBlank()) emptySet() else setOf(excludeSourceUrl)
@@ -133,35 +97,16 @@ class SourceSwitchViewModel @Inject constructor(
                 sourceResolver.searchAcross(name, page = 1, skipSourceUrls = skip)
                     .collect { onEvent(it, name, author) }
             } catch (e: CancellationException) {
-                // 取消来自新一轮搜索或 VM 销毁：既不是失败也不该收尾，原样上抛让本协程干净退出
                 throw e
             } catch (e: Throwable) {
-                // searchAcross 已把单源异常收敛成事件，走到这里说明整条流出问题（如查书源清单失败）。
-                // 加载态必须收掉，否则面板永远转圈；失败原因留在 searchFailure 里由面板内联渲染
-                // （本 VM 的命令通道无人收集，见类 KDoc，不要在这里补 reportFailure）。
                 Logger.e(TAG, "换源候选的聚合流异常终止: ", e)
                 finishRound()
-                _searchFailure.value = e
+                setState { copy(searchFailure = e) }
             }
         }
     }
 
-    /**
-     * 执行换源：把 [oldShelf] 换成候选 [newBook]，结果原样交回 [onResult]。
-     *
-     * **提示出口只有一个：面板**。失败一律经 [onResult] 的 `Result` 交出去，由
-     * [com.ebook.book.reader.SourceSwitchSheet] 内联渲染一句并保留弹层（用户手上的处置就是另选一本）。
-     * 本方法**不**调 `reportFailure`——那条通道在本 VM 上无人收集（见类 KDoc），
-     * 留在这里只会让人以为「失败已经提示过了」而面板其实什么都没显示。
-     * 成功时把新条目连同「旧进度在哪、新目录多长」一起包进 [SourceSwitchOutcome] 交回——
-     * 「已跳到第 X 章」与「新源章节较少，已落到最后一章」这两句话都需要后者才能说出来，
-     * 而那是仓库里才有、UI 不该自己推算的事实。
-     *
-     * @param oldShelf 阅读器当前正在读的书架条目（换源后它就不存在了）
-     * @param newBook 用户在候选里点中的那本
-     * @param onResult 成功为 [SourceSwitchOutcome]，失败为异常（本地书 / 目标源失效 / 网络与解析失败）
-     */
-    fun switchSource(
+    private fun switchSource(
         oldShelf: BookShelfEntity,
         newBook: SearchBookEntity,
         onResult: (Result<SourceSwitchOutcome>) -> Unit,
@@ -209,31 +154,31 @@ class SourceSwitchViewModel @Inject constructor(
      * 所以**同分者的次序就是它们的到达次序**——确定、可复现，不会每次刷新换一个排法。
      */
     private fun mergeCandidates(event: AggregateSearchEvent.SourceResult, name: String, author: String) {
-        val loaded = _candidates.value.mapTo(mutableSetOf()) { it.noteUrl }
+        val loaded = currentState.candidates.mapTo(mutableSetOf()) { it.noteUrl }
         val fresh = event.books
             .filterNot { it.noteUrl in loaded }
             .distinctBy { it.noteUrl }
             .filter { matchScore(it, name, author) > 0 }
         if (fresh.isEmpty()) return
-        _candidates.value = (_candidates.value + fresh).sortedByDescending { matchScore(it, name, author) }
+        setState {
+            copy(candidates = (candidates + fresh).sortedByDescending { matchScore(it, name, author) })
+        }
     }
 
-    /**
-     * 一轮结束：进度一次收满、加载态收掉。
-     *
-     * **`AllFinished` 才是「本轮结束」的判据**，不是「Finished 计数 == Started 计数」（P3-b 已确立的
-     * 契约）：某一路源的内部协程被取消时该源连 `SourceFinished` 都不发，只数 Finished 会让进度
-     * 永远差一格、面板上的进度行不消失。
-     */
     private fun finishRound() {
         doneSources += roundSources
-        publishProgress()
-        _isSearching.value = false
+        setState {
+            copy(
+                progress = CandidateProgress(finished = doneSources.size, total = roundSources.size),
+                isSearching = false,
+            )
+        }
     }
 
     /** 进度 = 本轮已结束源数 / 本轮参与源数（清零与递增都只在这一处出口，UI 只读不猜） */
     private fun publishProgress() {
-        _progress.value = CandidateProgress(finished = doneSources.size, total = roundSources.size)
+        val next = CandidateProgress(finished = doneSources.size, total = roundSources.size)
+        setState { copy(progress = next) }
     }
 
     /**

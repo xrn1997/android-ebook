@@ -139,7 +139,7 @@ private val HeaderActionGap = 4.dp
  * 下载中心二级：某书全章节的「状态 + 选章」整屏页。
  *
  * 两个入口：一级点书行进入（返回回一级）、阅读器直达（返回直接退出回阅读器，
- * 由活动层按直达态分流，见 DownloadCenterScreen 的 BackHandler）。
+ * 由活动层按直达态分流，见 DownloadManageActivity 的 BackHandler）。
  *
  * 顶层负责四态渲染（加载中/书不在架/失败/就绪）：加载中是转圈而非文字（「正在加载」
  * 的一句话没有进度反馈，spinner 是通用语言，见 [LoadingState]）；不在架/失败走共享

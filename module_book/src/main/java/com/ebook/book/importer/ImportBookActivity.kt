@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
 import androidx.activity.result.ActivityResultLauncher
@@ -51,9 +52,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.lifecycleScope
-import androidx.lifecycle.repeatOnLifecycle
 import com.ebook.book.R
 import com.ebook.common.ui.CommonItemCard
 import com.ebook.common.ui.CommonUiTokens
@@ -62,15 +60,12 @@ import com.ebook.common.util.formatSize
 import com.permissionx.guolindev.PermissionX
 import com.permissionx.guolindev.request.ExplainScope
 import com.permissionx.guolindev.request.ForwardScope
-import com.xrn1997.common.mvvm.compose.BaseMvvmActivity
+import com.xrn1997.common.mvi.compose.BaseMviComposeActivity
 import com.xrn1997.common.ui.LoadingView
 import com.xrn1997.common.util.Logger
-import com.xrn1997.common.util.ToastUtil.showShort
 import dagger.hilt.android.AndroidEntryPoint
-import kotlinx.coroutines.launch
 import java.io.File
 import androidx.core.net.toUri
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
 /**
  * 本地书籍导入页（Compose 版，替代原 ViewBinding + RotateLoading + MoProgressHUD 实现）。
@@ -84,7 +79,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
  *   实现（原 MoProgressHUD 能力）
  */
 @AndroidEntryPoint
-class ImportBookActivity : BaseMvvmActivity<BookImportViewModel>() {
+class ImportBookActivity : BaseMviComposeActivity<
+    BookImportState,
+    BookImportIntent,
+    BookImportEffect,
+    BookImportViewModel,
+    >() {
 
     override val viewModel: BookImportViewModel by viewModels()
 
@@ -93,7 +93,6 @@ class ImportBookActivity : BaseMvvmActivity<BookImportViewModel>() {
     private var canCheck by mutableStateOf(false)
     private var showImportError by mutableStateOf(false)
     private var showFilesPermissionDialog by mutableStateOf(false)
-    private var books by mutableStateOf<List<File>>(emptyList())
 
     /**
      * 全部文件访问权限设置页的回跳：仍未授权则退出导入页（对齐原实现）。
@@ -130,39 +129,25 @@ class ImportBookActivity : BaseMvvmActivity<BookImportViewModel>() {
 
     override fun showBackButton(): Boolean = true
 
-    override fun initData() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
         toolbarTitle.value = getString(com.ebook.common.R.string.local_file)
         initPermission()
-        // LiveData 镜像为 Compose state（避免引入 runtime-livedata 依赖）
-        viewModel.mImportBookList.observe(this) { books = it }
-        // 扫描结束事件：停转圈；空结果提示并恢复扫描按钮，否则开放勾选
-        lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
-                viewModel.searchFinishEvent.collect {
-                    scanning = false
-                    if (books.isEmpty()) {
-                        showShort(this@ImportBookActivity, getString(R.string.import_no_local_book))
-                    } else {
-                        canCheck = true
-                    }
+    }
+
+    override suspend fun handleEffect(effect: BookImportEffect) {
+        when (effect) {
+            is BookImportEffect.ShowToast -> showToast(effect.text)
+            is BookImportEffect.SearchFinished -> {
+                scanning = false
+                if (effect.empty) {
+                    showToast(getString(R.string.import_no_local_book))
+                } else {
+                    canCheck = true
                 }
             }
-        }
-        // 导入成功：Toast（对齐原 addSuccess；遮罩由 isImporting 驱动，无需手工撤）
-        lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
-                viewModel.addSuccessEvent.collect {
-                    showShort(this@ImportBookActivity, getString(R.string.import_add_success))
-                }
-            }
-        }
-        // 导入失败：信息弹窗（对齐原 MoProgressHUD.showInfo）
-        lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
-                viewModel.addErrorEvent.collect {
-                    showImportError = true
-                }
-            }
+            BookImportEffect.AddSuccess -> showToast(getString(R.string.import_add_success))
+            BookImportEffect.AddError -> showImportError = true
         }
     }
 
@@ -201,32 +186,28 @@ class ImportBookActivity : BaseMvvmActivity<BookImportViewModel>() {
     }
 
     @Composable
-    override fun PageContent() {
-        val progress by viewModel.importProgress.collectAsStateWithLifecycle()
-        val duplicateState by viewModel.duplicateState.collectAsStateWithLifecycle()
-        // 遮罩显隐由进程级协调器的批次状态驱动：重进页面也能看到仍在跑的批次
-        val importing by viewModel.isImporting.collectAsStateWithLifecycle()
+    override fun PageContent(state: BookImportState) {
         // totalCount 在导入开始时锁定（onAddShelf 时 selected 的大小）
         var totalCount by remember { mutableIntStateOf(0) }
 
         ImportBookScreen(
-            books = books,
+            books = state.books,
             scanning = scanning,
             canCheck = canCheck,
-            importing = importing,
-            progress = progress,
+            importing = state.isImporting,
+            progress = state.importProgress,
             totalCount = totalCount,
             showImportError = showImportError,
             showFilesPermissionDialog = showFilesPermissionDialog,
-            duplicateState = duplicateState,
+            duplicateState = state.duplicateState,
             onStartScan = {
-                viewModel.searchLocationBook()
+                viewModel.dispatch(BookImportIntent.SearchLocalBooks)
                 scanning = true
             },
-            onCancelScan = { viewModel.scanCancel() },
+            onCancelScan = { viewModel.dispatch(BookImportIntent.CancelScan) },
             onAddShelf = { selected ->
                 totalCount = selected.size
-                viewModel.importBooks(selected)
+                viewModel.dispatch(BookImportIntent.ImportBooks(selected))
             },
             onDismissImportError = { showImportError = false },
             onConfirmFilesPermission = {
@@ -240,10 +221,10 @@ class ImportBookActivity : BaseMvvmActivity<BookImportViewModel>() {
                 showFilesPermissionDialog = false
                 finish()
             },
-            onResolveKeepBoth = { viewModel.resolveKeepBoth() },
-            onResolveOverwrite = { viewModel.resolveOverwrite() },
-            onResolveMerge = { viewModel.resolveMerge() },
-            onResolveCancel = { viewModel.resolveCancel() }
+            onResolveKeepBoth = { viewModel.dispatch(BookImportIntent.ResolveKeepBoth) },
+            onResolveOverwrite = { viewModel.dispatch(BookImportIntent.ResolveOverwrite) },
+            onResolveMerge = { viewModel.dispatch(BookImportIntent.ResolveMerge) },
+            onResolveCancel = { viewModel.dispatch(BookImportIntent.ResolveCancel) }
         )
     }
 
@@ -278,7 +259,7 @@ class ImportBookActivity : BaseMvvmActivity<BookImportViewModel>() {
  * 导入页内容（两段结构：文件列表 / 底栏）。
  *
  * 纯状态 + 回调（不持有 ViewModel），勾选集合由本页内部状态维护。
- * 顶栏由基类 [BaseMvvmActivity] Toolbar 提供（ADR-0006 共享设计语言）。
+ * 顶栏由基类 [BaseMviComposeActivity] Toolbar 提供（ADR-0006 共享设计语言）。
  */
 @Composable
 private fun ImportBookScreen(

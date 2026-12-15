@@ -44,7 +44,7 @@ import com.ebook.common.ui.preview.AppPreview
 import com.ebook.me.R
 import com.therouter.TheRouter
 import com.therouter.router.Route
-import com.xrn1997.common.mvvm.compose.BaseActivity
+import com.xrn1997.common.mvi.compose.BaseComposeActivity
 import androidx.core.graphics.createBitmap
 
 /**
@@ -54,7 +54,7 @@ import androidx.core.graphics.createBitmap
  * 版本动态读取 PackageManager——独立运行与集成模式各自显示宿主的实际信息。
  */
 @Route(path = KeyCode.Me.ABOUT_PATH)
-class AboutActivity : BaseActivity() {
+class AboutActivity : BaseComposeActivity() {
 
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
         super.onCreate(savedInstanceState)

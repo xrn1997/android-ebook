@@ -1,7 +1,7 @@
 package com.ebook.book.view
 
 import androidx.test.core.app.ApplicationProvider
-import com.xrn1997.common.BaseApplication
+import com.ebook.common.util.SPUtil
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertSame
@@ -24,9 +24,8 @@ class ReadBookControlTest {
 
     @Before
     fun setUp() {
-        // ReadBookControl 是 object：初始化时要真 Context（SPUtil / DisplayUtil），与仓内其他
-        // Robolectric 用例同一跑法
-        BaseApplication.context = ApplicationProvider.getApplicationContext()
+        // ReadBookControl 是 object：初始化时要真 Context（SPUtil），与仓内其他 Robolectric 用例同一跑法
+        SPUtil.init(ApplicationProvider.getApplicationContext())
     }
 
     @Test
@@ -40,7 +39,7 @@ class ReadBookControlTest {
         assertEquals(target, after.textKindIndex)
         assertNotEquals(before.textSize, after.textSize)
         assertEquals(ReadBookControl.textSize, after.textSize)
-        assertEquals(ReadBookControl.textExtra, after.textExtra)
+        assertEquals(ReadBookControl.textExtraDp, after.textExtraDp)
     }
 
     @Test

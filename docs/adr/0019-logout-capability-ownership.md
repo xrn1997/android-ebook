@@ -26,7 +26,7 @@ Status: accepted
    userSessionManager.clearSession()
    ```
 
-   服务端失败不阻塞本地清理：救不回的凭证不该把用户锁在一个他已认为退出的会话里。provider 取到 `null` 时（独立运行）直接落到本地清理。整段在 `viewModelScope` 内跑完，提示与关页经基类命令通道（`sendToast`/`sendFinish`）下发。理由：ViewModel 由 ViewModelStore 持有、跨配置变更存活，`viewModelScope` 里的协程不受转屏影响——而页面作用域（`lifecycleScope`）在旋转时会被取消，导致 `clearSession()` 永远轮不到执行。
+   服务端失败不阻塞本地清理：救不回的凭证不该把用户锁在一个他已认为退出的会话里。provider 取到 `null` 时（独立运行）直接落到本地清理。整段在 `viewModelScope` 内跑完，提示与关页经 MVI 副作用（`SettingEffect.ShowToast` / `SettingEffect.Finish`，随 [ADR-0062](0062-adapt-lib-common-mvi-architecture.md) 替代原基类命令通道）下发。理由：ViewModel 由 ViewModelStore 持有、跨配置变更存活，`viewModelScope` 里的协程不受转屏影响——而页面作用域（`lifecycleScope`）在旋转时会被取消，导致 `clearSession()` 永远轮不到执行。
 
 4. **删除 `login(username, password)`**：登录在 `module_login` 内部由各 ViewModel 直用 `UserRepository`，跨模块的登录能力无消费者（本轮之前 `ILoginProvider` 整体零调用方）。理由：零调用方的方法留着只是架子，不等于有远见。
 
@@ -36,13 +36,13 @@ Status: accepted
 
 - **不在 `lib_book_common` 新建会话/认证仓库**：那会与本仓既有范式（业务模块 repository 直接包装 `lib_ebook_api` 的 DataSource）重复一套认证归属，且登出语义本属登录域，`lib_book_common` 不该持有它。`ILoginProvider` 正好命中「项目专属件被 ≥2 个功能模块使用才进 `lib_book_common`」的上浮判据（`module_login` 实现、`module_me` 消费）。
 
-- **不让 `module_me` 的 ViewModel 直注账号窄面**（当时是宽接口 `UserDataSource`）：ViewModel 跨过 Model 层直接触网络，破坏 MVVM 三层约定，且会把认证端点的消费面扩散到登录域之外。
+- **不让 `module_me` 的 ViewModel 直注账号窄面**（当时是宽接口 `UserDataSource`）：ViewModel 跨过 Repository 直接触网络会破坏模块分层约定，且会把认证端点的消费面扩散到登录域之外。
 
 - **收尾写在 ViewModel，不留在页面作用域**（2026-09-06）：原处方把 `logout()` 做成 `suspend`、由 `SettingActivity` 用 `lifecycleScope.launch` 串起来，只防了 `finish()` 之后作用域被取消，漏了网络挂起期间旋转屏幕重建 Activity 取消页面作用域——同一个「等于从未发出」的现象换了触发者。而 `module_me` 的两份 Manifest 都没有锁竖屏，这条路径在真机上可达。不用 WorkManager：为一个幂等的登出请求引入后台任务调度不成比例。
 
 ## 下游影响
 
-- `module_me`：`SettingViewModel.logout()` 是非 suspend 的入口（内部解析 provider 后交给 `runLogout`），`SettingActivity` 只调一行 `viewModel.logout()`——不再持有登出作用域，也不再自己 `Toast`/`finish`。提示与关页经基类命令通道下发，且先 `sendToast` 后 `sendFinish`：命令通道由 `MvvmBinder` 挂在宿主 `lifecycleScope` 的 `repeatOnLifecycle(STARTED)` 上消费，`finish()` 之后采集器随 `onStop` 取消，还排在 `Channel` 里的命令不会再有人取——顺序反过来提示就真丢。在途期间挂 `Overlay.Loading`，连点由一道 in-flight 闸门挡住——同一条闸门纪律也覆盖缓存清理与资料修改（一次性操作不得并发跑两遍编排）。
+- `module_me`：`SettingViewModel.logout()`（现经 `SettingIntent.Logout` 派发）是非 suspend 的入口（内部解析 provider 后交给 `runLogout`），`SettingActivity` 不再持有登出作用域，也不再自己 `Toast`/`finish`。提示与关页经 `SettingEffect`（`ShowToast` 后发 `Finish`）交由 `BaseMviComposeActivity.handleEffect` 顺序消费（顺序保证先弹提示再关闭页面）。在途期间把 `SettingUiState.overlay` 置为 `Overlay.Loading`，连点由一道 in-flight 闸门挡住——同一条闸门纪律也覆盖缓存清理与资料修改（一次性操作不得并发跑两遍编排）。
 - `runLogout(provider)` 是 internal 的最小测试接缝：生产 adapter 是 TheRouter 解析出的真 provider，测试 adapter 是假件。由此「先作废服务端再清本地」的顺序、服务端失败仍清本地、连点只放行一次、覆盖层复位四件事都能在 JVM 下断言（`SettingViewModelTest`，Robolectric）。
 - `lib_book_common` / `module_login`：`ILoginProvider` 只剩 `logout()`，`login()` 与 `UserSession` 返回类型不再对外暴露。
 - `module_login` 改密页（`ModifyPwdViewModel.modify`）不接 `logout()`：服务端改密本身已使该用户全部 token 失效，故成功后只做 `clearSession()`。

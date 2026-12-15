@@ -4,35 +4,10 @@ import com.ebook.common.analyze.local.ChapterContent
 import com.ebook.common.repository.ChapterSyncResult
 import com.ebook.db.entity.BookShelfEntity
 import com.ebook.db.entity.ChapterListEntity
-import com.ebook.db.event.DBCode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-
-/**
- * 阅读器状态唯一事实源。
- *
- * [shelf] 只是打开时的快照；[chapterIndex]/[pageIndex] 才是实时位置。
- * `shelf.durChapter`/`durChapterPage` 是持久化字段，不参与实时定位，只在 [ReaderSession.saveProgress]
- * 落库时合并：`BookShelfEntity.copy()` 是浅拷贝、不复制目录，但每翻一页都合并仍要多分配一份
- * 实体与状态，没有必要。
- */
-internal data class ReaderSessionState(
-    val shelf: BookShelfEntity? = null,
-    val chapterIndex: Int = 0,
-    val pageIndex: Int = DBCode.BookContentView.DUR_PAGE_INDEX_BEGIN,
-    val inShelf: Boolean = false,
-    /** 书架归属查询是否已落定；宿主据此放行首屏，不再另设事件。 */
-    val shelfChecked: Boolean = false,
-) {
-    val chapterCount: Int get() = shelf?.chapterList?.size ?: 0
-    val chapterTitle: String? get() = shelf?.chapterList?.getOrNull(chapterIndex)?.durChapterName
-
-    /** 滑条位置以章数封顶：越界的实时章不应把滑条拖出轨道。 */
-    val sliderValue: Float
-        get() = (chapterIndex + 1).coerceIn(1, chapterCount.coerceAtLeast(1)).toFloat()
-}
 
 /** 一章的正文及其定位信息；宿主用 [contentRef] 做分页缓存键。 */
 internal data class ReaderChapterText(
@@ -94,8 +69,8 @@ internal interface ReaderSessionGateway {
  */
 internal class ReaderSession(private val gateway: ReaderSessionGateway) {
 
-    private val mutableState = MutableStateFlow(ReaderSessionState())
-    val state: StateFlow<ReaderSessionState> = mutableState.asStateFlow()
+    private val mutableState = MutableStateFlow(BookReadState())
+    val state: StateFlow<BookReadState> = mutableState.asStateFlow()
 
     /**
      * 追更单飞标记，把并发的追更折叠成一次网络请求。
@@ -112,7 +87,7 @@ internal class ReaderSession(private val gateway: ReaderSessionGateway) {
      * 副本是浅拷贝，[BookShelfEntity.chapterList] 仍与原实体共享同一列表实例。
      */
     fun adopt(shelf: BookShelfEntity) {
-        mutableState.value = ReaderSessionState(
+        mutableState.value = BookReadState(
             shelf = shelf.copy(),
             chapterIndex = shelf.durChapter,
             pageIndex = shelf.durChapterPage,
@@ -131,7 +106,7 @@ internal class ReaderSession(private val gateway: ReaderSessionGateway) {
      * 换源后整行收下新源的书架条目，并把位置复位到新条目记录的章页。
      *
      * 新旧目录的章序不可比（换源可能整体重排），沿用旧 `(章, 页)` 会指到别的章；换源写的就是
-     * 书架行本身，故同时落定 [ReaderSessionState.inShelf] 与 [ReaderSessionState.shelfChecked]。
+     * 书架行本身，故同时落定 [BookReadState.inShelf] 与 [BookReadState.shelfChecked]。
      */
     fun adoptAfterSourceSwitch(shelf: BookShelfEntity) {
         adoptStored(shelf)
@@ -155,7 +130,7 @@ internal class ReaderSession(private val gateway: ReaderSessionGateway) {
     }
 
     /**
-     * 查询书架归属，命中与否都落定 [ReaderSessionState.shelfChecked]。
+     * 查询书架归属，命中与否都落定 [BookReadState.shelfChecked]。
      *
      * 结论只对发起查询时的那本书成立：挂起期间会话若已换书（[adopt] / [openFromStore] /
      * [adoptAfterSourceSwitch]），标记不落定，新书的归属由它自己的查询决定。追更回读目录只换
@@ -175,8 +150,8 @@ internal class ReaderSession(private val gateway: ReaderSessionGateway) {
     }
 
     /**
-     * 把实时位置合并进书架副本后写入，并置 [ReaderSessionState.inShelf] 与
-     * [ReaderSessionState.shelfChecked]——写成功即证明在架。
+     * 把实时位置合并进书架副本后写入，并置 [BookReadState.inShelf] 与
+     * [BookReadState.shelfChecked]——写成功即证明在架。
      *
      * 写入的是当前位置而非书架里记录的旧位置，避免「读了几章再点加书架」把进度抹回开头。
      * 写入时间戳取当前时刻：加架是「此刻在读」的动作，快照里的 `finalDate` 停在打开那一刻，
@@ -270,7 +245,7 @@ internal class ReaderSession(private val gateway: ReaderSessionGateway) {
             current.noteUrl == expected.noteUrl && current.tag == expected.tag
 
     /** 把实时 `(章, 页)` 合并进书架副本；未 adopt 时为 null。 */
-    private fun withLivePosition(current: ReaderSessionState): BookShelfEntity? =
+    private fun withLivePosition(current: BookReadState): BookShelfEntity? =
         current.shelf?.copy(durChapter = current.chapterIndex, durChapterPage = current.pageIndex)
 
     /**
@@ -280,7 +255,7 @@ internal class ReaderSession(private val gateway: ReaderSessionGateway) {
      * 差别只在取行方式。
      */
     private fun adoptStored(shelf: BookShelfEntity) {
-        mutableState.value = ReaderSessionState(
+        mutableState.value = BookReadState(
             shelf = shelf.copy(),
             chapterIndex = shelf.durChapter,
             pageIndex = shelf.durChapterPage,

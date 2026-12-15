@@ -4,7 +4,6 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.SharedPreferences
 import com.ebook.common.event.KeyCode
-import com.xrn1997.common.BaseApplication.Companion.context
 
 /**
  * Kotlin 风格 SPUtil
@@ -15,6 +14,17 @@ object SPUtil {
 
     private const val DEFAULT_SP_NAME = "spUtils"
     private val spMap = mutableMapOf<String, SharedPreferences>()
+    private lateinit var appContext: Context
+
+    /**
+     * 初始化 SP 上下文（在 `BookApplication.onCreate` 跳过 `:js` 隔离进程之后调用）。
+     *
+     * 重置缓存映射，保证测试切换宿主 `Application` 时不残留旧实例。
+     */
+    fun init(context: Context) {
+        appContext = context.applicationContext
+        spMap.clear()
+    }
 
     /**
      * 获取指定名称的 SharedPreferences
@@ -24,9 +34,10 @@ object SPUtil {
         name: String = DEFAULT_SP_NAME,
         mode: Int = Context.MODE_PRIVATE
     ): SharedPreferences {
+        check(::appContext.isInitialized) { "SPUtil.init(context) must be called before accessing SharedPreferences" }
         val spName = name.takeIf { it.isNotBlank() } ?: DEFAULT_SP_NAME
         return spMap.getOrPut(spName) {
-            context.getSharedPreferences(spName, mode)
+            appContext.getSharedPreferences(spName, mode)
         }
     }
 

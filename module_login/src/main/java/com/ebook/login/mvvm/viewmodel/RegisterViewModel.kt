@@ -1,20 +1,42 @@
 package com.ebook.login.mvvm.viewmodel
 
-import android.os.Bundle
-import android.text.TextUtils
 import androidx.lifecycle.viewModelScope
-import com.ebook.common.event.KeyCode
 import com.ebook.common.util.reportFailure
 import com.ebook.login.R
 import com.ebook.login.repository.UserRepository
-import com.therouter.TheRouter.build
-import com.xrn1997.common.BaseApplication.Companion.context
-import com.xrn1997.common.mvvm.viewmodel.BaseViewModel
-import com.xrn1997.common.mvvm.viewmodel.Overlay
+import com.xrn1997.common.mvi.MviViewModel
+import com.xrn1997.common.mvi.Overlay
+import com.xrn1997.common.mvi.OverlayState
+import com.xrn1997.common.mvi.UiEffect
+import com.xrn1997.common.mvi.UiIntent
+import com.xrn1997.common.mvi.UiText
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import javax.inject.Inject
+
+/** 注册页 UI 状态（发码倒计时 + 覆盖层）。 */
+data class RegisterState(
+    val codeCountdown: Int = 0,
+    override val overlay: Overlay = Overlay.None,
+) : OverlayState
+
+/** 注册页用户意图。 */
+sealed interface RegisterIntent : UiIntent {
+    data class SendCode(val email: String) : RegisterIntent
+    data class Register(
+        val email: String,
+        val code: String,
+        val firstPwd: String,
+        val secondPwd: String,
+    ) : RegisterIntent
+}
+
+/** 注册页一次性副作用。 */
+sealed interface RegisterEffect : UiEffect {
+    data class ShowToast(val text: UiText) : RegisterEffect
+    data class NavigateToLogin(val email: String) : RegisterEffect
+    data object Finish : RegisterEffect
+}
 
 /**
  * 注册 ViewModel：三步注册
@@ -24,41 +46,51 @@ import javax.inject.Inject
  */
 @HiltViewModel
 class RegisterViewModel @Inject constructor(
-    private val userRepository: UserRepository
-) : BaseViewModel<UserRepository>(userRepository) {
+    private val userRepository: UserRepository,
+) : MviViewModel<RegisterState, RegisterIntent, RegisterEffect>(RegisterState()) {
 
     /** 发码倒计时的共享实现（60 秒频控口径见 [CodeResendCountdown]） */
     private val codeResendCountdown = CodeResendCountdown()
 
-    /**
-     * 发码倒计时秒数（0 = 可再次发码）。
-     *
-     * 与服务端发码端点的 60 秒频控对齐：倒计时期间禁用「获取验证码」，
-     * 避免客户端连点触发 A0241（尝试超限）报错。
-     */
-    val codeCountdown: StateFlow<Int> = codeResendCountdown.seconds
+    init {
+        viewModelScope.launch {
+            codeResendCountdown.seconds.collect { sec ->
+                setState { copy(codeCountdown = sec) }
+            }
+        }
+    }
+
+    override fun handleIntent(intent: RegisterIntent) {
+        when (intent) {
+            is RegisterIntent.SendCode -> sendCode(intent.email)
+            is RegisterIntent.Register ->
+                register(intent.email, intent.code, intent.firstPwd, intent.secondPwd)
+        }
+    }
 
     /**
      * 发送注册验证码（注册专用发码端点，与忘记密码发码分离）。
      * 仅在请求成功后启动倒计时：失败（邮箱为空/网络错误等）不锁按钮，用户可立即重试。
      */
-    fun sendCode(email: String) {
-        if (TextUtils.isEmpty(email)) {
-            sendToast(context.getString(R.string.email_empty))
+    private fun sendCode(email: String) {
+        if (email.isEmpty()) {
+            sendEffect(RegisterEffect.ShowToast(UiText.Res(R.string.email_empty)))
             return
         }
         viewModelScope.launch {
-            updateOverlay(Overlay.Loading)
+            setState { copy(overlay = Overlay.Loading) }
             try {
                 val result = userRepository.sendRegisterCode(email)
                 result.onSuccess {
-                    sendToast(context.getString(R.string.code_sent))
+                    sendEffect(RegisterEffect.ShowToast(UiText.Res(R.string.code_sent)))
                     startResendCountdown()
                 }.onFailure { exception ->
-                    reportFailure(exception)
+                    reportFailure(TAG, exception) { msg ->
+                        sendEffect(RegisterEffect.ShowToast(UiText.Raw(msg)))
+                    }
                 }
             } finally {
-                updateOverlay(Overlay.None)
+                setState { copy(overlay = Overlay.None) }
             }
         }
     }
@@ -75,40 +107,38 @@ class RegisterViewModel @Inject constructor(
      * 客户端只做完整性校验（非空/6 位/两次一致），邮箱格式与验证码正确性
      * 交给服务端业务码；成功后跳登录页并预填邮箱（注册不发 token，需主动登录）。
      */
-    fun register(email: String, code: String, firstPwd: String, secondPwd: String) {
-        if (TextUtils.isEmpty(email)) { //邮箱为空
-            sendToast(context.getString(R.string.email_empty))
+    private fun register(email: String, code: String, firstPwd: String, secondPwd: String) {
+        if (email.isEmpty()) { //邮箱为空
+            sendEffect(RegisterEffect.ShowToast(UiText.Res(R.string.email_empty)))
             return
         }
         if (code.trim().length != 6) { //验证码应为 6 位
-            sendToast(context.getString(R.string.verify_code_invalid))
+            sendEffect(RegisterEffect.ShowToast(UiText.Res(R.string.verify_code_invalid)))
             return
         }
-        if (TextUtils.isEmpty(firstPwd) || TextUtils.isEmpty(secondPwd)) {
-            sendToast(context.getString(R.string.pwd_incomplete))
+        if (firstPwd.isEmpty() || secondPwd.isEmpty()) {
+            sendEffect(RegisterEffect.ShowToast(UiText.Res(R.string.pwd_incomplete)))
             return
         }
-        if (!TextUtils.equals(firstPwd, secondPwd)) { //两次密码不一致
-            sendToast(context.getString(R.string.pwd_mismatch))
+        if (firstPwd != secondPwd) { //两次密码不一致
+            sendEffect(RegisterEffect.ShowToast(UiText.Res(R.string.pwd_mismatch)))
             return
         }
         viewModelScope.launch {
-            updateOverlay(Overlay.Loading)
+            setState { copy(overlay = Overlay.Loading) }
             try {
                 val result = userRepository.register(email, code.trim(), firstPwd)
                 result.onSuccess {
-                    sendToast(context.getString(R.string.register_success))
-                    // 注册不发 token：跳登录页并预填邮箱，由用户主动登录
-                    val bundle = Bundle().apply { putString("email", email) }
-                    build(KeyCode.Login.LOGIN_PATH)
-                        .with(bundle)
-                        .navigation()
-                    sendFinish()
+                    sendEffect(RegisterEffect.ShowToast(UiText.Res(R.string.register_success)))
+                    sendEffect(RegisterEffect.NavigateToLogin(email))
+                    sendEffect(RegisterEffect.Finish)
                 }.onFailure { exception ->
-                    reportFailure(exception)
+                    reportFailure(TAG, exception) { msg ->
+                        sendEffect(RegisterEffect.ShowToast(UiText.Raw(msg)))
+                    }
                 }
             } finally {
-                updateOverlay(Overlay.None)
+                setState { copy(overlay = Overlay.None) }
             }
         }
     }

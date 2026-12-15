@@ -78,7 +78,7 @@ class BookRepository @Inject constructor(
     private val bookStore: BookStore,
     private val contentCache: ChapterContentCache,
     private val transactions: WriteTransactionRunner,
-) : ShelfRepository(), ContentReader, ChapterTocSync, CommentKeys {
+) : ShelfRepository, ContentReader, ChapterTocSync, CommentKeys {
     // ===== 事件 =====
     private val _bookShelfEvents = MutableSharedFlow<BookShelfEvent>(extraBufferCapacity = 64)
     override val bookShelfEvents: SharedFlow<BookShelfEvent> = _bookShelfEvents.asSharedFlow()
@@ -194,8 +194,8 @@ class BookRepository @Inject constructor(
      * [getAllBooksWithDetails] 又把它当孤立记录清掉，`chapter_list` 只剩孤儿。
      * 用户随后**在阅读器里**点加书架时，`ReaderSession.addToShelf` 会用实时位置整笔写入，进度不丢。
      *
-     * **写回用 `@Update` 而不是 REPLACE**：存在性检查与写回之间行仍可能被并发移出书架，
-     * REPLACE 会把刚删掉的行重新插成半行；`@Update` 返回 0 时直接返回、不发事件。
+     * **写回用 `UPDATE` 而不是 REPLACE**：存在性检查与写回之间行仍可能被并发移出书架，
+     * REPLACE 会把刚删掉的行重新插成半行；`UPDATE` 返回 0 时直接返回、不发事件。
      *
      * **落点必须钳到库内行数以内**：调用方（阅读器）持有的 `chapterList` 是别人交进来的
      * 那份内存目录，而 `book_shelf` 的落点将由书架按 `chapterList.getOrNull(durChapter)`
@@ -234,10 +234,11 @@ class BookRepository @Inject constructor(
             }
         }
         bookShelf.finalDate = System.currentTimeMillis()
-        // 用 @Update 而不是 REPLACE：上面那次存在性检查与写入之间，行仍可能被并发移出书架；
-        // REPLACE 会把刚删掉的行重新插成半行。返回 0 = 行已不在，这次进度更新不再是事实。
-        // 这条不是正常路径（只有并发移出会走到），留一句线索：否则真机上「进度没落库」无从查
-        if (bookShelfDao.update(bookShelf) == 0) {
+        // 只写章、页和时间，避免旧会话覆盖刚校准的匹配信息。
+        val updated = bookShelfDao.updateProgress(
+            bookShelf.noteUrl, bookShelf.durChapter, bookShelf.durChapterPage, bookShelf.finalDate,
+        )
+        if (updated == 0) {
             Logger.w(TAG, "阅读进度未落库：书架行已在检查之后消失（并发移出书架）: ${bookShelf.noteUrl}")
             return@withContext
         }
@@ -833,37 +834,24 @@ class BookRepository @Inject constructor(
         newMatchName: String,
         newMatchAuthor: String,
     ): Pair<String, String> = withContext(Dispatchers.IO) {
-        val oldPrimary = bookGroupDao.getPrimaryForNoteUrl(noteUrl)
-            ?: throw IllegalStateException("no book_group row for $noteUrl")
         val newKey = CommentKey.compute(newMatchName, newMatchAuthor)
-        if (newKey == oldPrimary) {
-            // 键等价（新写法归一化后同键）：键行不动，但用户输入的写法必须落库——
-            // 修键面板的回显来自这两列，不写回来「改了却显示旧值」看起来就像保存失败
-            persistMatchMeta(noteUrl, newMatchName, newMatchAuthor)
-            return@withContext oldPrimary to newKey
+        val oldPrimary = transactions.run {
+            val previous = bookGroupDao.getPrimaryForNoteUrl(noteUrl)
+                ?: throw IllegalStateException("no book_group row for $noteUrl")
+            // 等价写法也要保存以供回显，只有换键才降级旧主键、保留旧评论。
+            check(bookShelfDao.updateMatchMeta(noteUrl, newMatchName, newMatchAuthor) == 1) {
+                "no book_shelf row for $noteUrl"
+            }
+            if (previous != newKey) {
+                bookGroupDao.clearPrimary(noteUrl)
+                bookGroupDao.insert(
+                    BookGroupEntity(commentKey = newKey, noteUrl = noteUrl, isPrimary = true)
+                )
+            }
+            previous
         }
-
-        // 元数据与主键是同一个 comment_key 的两半，必须同事务提交：分开写会在中途失败时
-        // 留下「匹配名已改、主键仍是旧键」的静默不一致（下次导入判重比的正是旧键）
-        transactions.run {
-            persistMatchMeta(noteUrl, newMatchName, newMatchAuthor)
-            // 旧主键降级，新键成为主键（旧行保留）。SQLite 表达不了「一个 note_url 恰好一行
-            // is_primary」（无部分唯一索引），裸调中途失败会留下零主键行——此后这本书写评论
-            // 取不到主键（spec §5 §9.2）
-            bookGroupDao.clearPrimary(noteUrl)
-            bookGroupDao.insert(
-                BookGroupEntity(commentKey = newKey, noteUrl = noteUrl, isPrimary = true)
-            )
-        }
+        _bookShelfEvents.emit(BookShelfEvent.MatchMetaUpdated(noteUrl))
         oldPrimary to newKey
-    }
-
-    /** 把用户输入的匹配写法落到 book_shelf 两列（不动 book_group 键行；行缺失则无事可做） */
-    private suspend fun persistMatchMeta(noteUrl: String, matchName: String, matchAuthor: String) {
-        val shelf = bookShelfDao.getBookByUrl(noteUrl) ?: return
-        shelf.matchName = matchName
-        shelf.matchAuthor = matchAuthor
-        bookShelfDao.update(shelf)
     }
 
     /**
@@ -899,6 +887,9 @@ sealed class BookShelfEvent {
 
     /** 阅读进度更新 */
     data class ProgressUpdated(val bookShelf: BookShelfEntity) : BookShelfEvent()
+
+    /** 匹配名或作者已校准，书架需重读条目，即使归一化后的评论键没变。 */
+    data class MatchMetaUpdated(val noteUrl: String) : BookShelfEvent()
 
     /**
      * 目录追加了新章（章节正文并未下载，只是目录变长）。

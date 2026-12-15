@@ -1,24 +1,45 @@
 package com.ebook.me.mvvm.viewmodel
 
-import android.content.Context
 import androidx.lifecycle.viewModelScope
 import com.ebook.common.store.BookStore
+import com.ebook.common.util.formatSize
 import com.ebook.me.R
 import com.ebook.me.repository.CacheEntry
 import com.ebook.me.repository.CacheModel
 import com.ebook.me.repository.CacheType
-import com.ebook.common.util.formatSize
-import com.xrn1997.common.mvvm.viewmodel.BaseViewModel
-import com.xrn1997.common.mvvm.viewmodel.Overlay
+import com.xrn1997.common.mvi.MviViewModel
+import com.xrn1997.common.mvi.Overlay
+import com.xrn1997.common.mvi.OverlayState
+import com.xrn1997.common.mvi.UiEffect
+import com.xrn1997.common.mvi.UiIntent
+import com.xrn1997.common.mvi.UiText
 import dagger.hilt.android.lifecycle.HiltViewModel
-import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
+
+/** 缓存管理页 MVI 状态。 */
+data class CacheManageState(
+    val cacheState: CacheManageViewModel.CacheUiState = CacheManageViewModel.CacheUiState(),
+    val detailState: CacheManageViewModel.CacheDetailState? = null,
+    override val overlay: Overlay = Overlay.None,
+) : OverlayState
+
+/** 缓存管理页用户意图。 */
+sealed interface CacheManageIntent : UiIntent {
+    data object Refresh : CacheManageIntent
+    data class OpenDetail(val type: CacheType) : CacheManageIntent
+    data object DismissDetail : CacheManageIntent
+    data class ClearCategory(val type: CacheType) : CacheManageIntent
+    data object ClearAll : CacheManageIntent
+}
+
+/** 缓存管理页一次性副作用。 */
+sealed interface CacheManageEffect : UiEffect {
+    data class ShowCategoryCleared(val type: CacheType) : CacheManageEffect
+    data class ShowToast(val text: UiText) : CacheManageEffect
+}
 
 /**
  * 缓存管理页 ViewModel。
@@ -30,14 +51,12 @@ import javax.inject.Inject
  * 本页也不删书——删书的唯一入口是书架长按），路由可达时那一行只是把人送到书架。
  * 同一时刻只放行一笔清理（[clearCategory] 与 [clearAll] 共用一道闸门）——
  * 目录删第二次是无害的，有害的是重复的编排与重复的成功提示。
- * 清理成功提示经基类 [com.xrn1997.common.mvvm.viewmodel.BaseViewModel.sendToast] 下发（文案走资源）。
  */
 @HiltViewModel
 class CacheManageViewModel @Inject constructor(
-    @ApplicationContext private val context: Context,
     private val cacheModel: CacheModel,
     private val bookStore: BookStore,
-) : BaseViewModel<CacheModel>(cacheModel) {
+) : MviViewModel<CacheManageState, CacheManageIntent, CacheManageEffect>(CacheManageState()) {
 
     /** 分类条目 UI 状态：类型 + 可读大小（展示文案在 Screen 层按类型映射） */
     data class CacheItemState(val type: CacheType, val sizeText: String)
@@ -71,47 +90,56 @@ class CacheManageViewModel @Inject constructor(
         val loading: Boolean = true,
     )
 
-    // 命名避开基类的 uiState（BaseViewModel.uiState 驱动加载/错误覆盖层，语义不同）
-    private val _cacheState = MutableStateFlow(CacheUiState())
-    val cacheState: StateFlow<CacheUiState> = _cacheState.asStateFlow()
-
-    private val _detailState = MutableStateFlow<CacheDetailState?>(null)
-    val detailState: StateFlow<CacheDetailState?> = _detailState.asStateFlow()
-
     init {
         refresh()
     }
 
+    override fun handleIntent(intent: CacheManageIntent) {
+        when (intent) {
+            CacheManageIntent.Refresh -> refresh()
+            is CacheManageIntent.OpenDetail -> openDetail(intent.type)
+            CacheManageIntent.DismissDetail -> dismissDetail()
+            is CacheManageIntent.ClearCategory -> clearCategory(intent.type)
+            CacheManageIntent.ClearAll -> clearAll()
+        }
+    }
+
     /** 重算分类明细（进入页面 / 外部触发刷新时调用） */
-    fun refresh() {
+    private fun refresh() {
         viewModelScope.launch { refreshInternal() }
     }
 
     /** 打开某分类的明细 BottomSheet（条目在 IO 线程加载） */
-    fun openDetail(type: CacheType) {
-        _detailState.value = CacheDetailState(type = type, sizeText = currentSizeText(type))
+    private fun openDetail(type: CacheType) {
+        setState { copy(detailState = CacheDetailState(type = type, sizeText = currentSizeText(type))) }
         viewModelScope.launch {
             val entries = cacheModel.cacheEntries(type)
             // 用户可能已关闭 Sheet，仅仍在查看该分类时更新，避免覆盖新打开的分类
-            if (_detailState.value?.type == type) {
-                _detailState.value = CacheDetailState(
-                    type = type,
-                    entries = entries,
-                    sizeText = formatSize(entries.sumOf { it.sizeBytes }),
-                    loading = false,
-                )
+            setState {
+                if (detailState?.type == type) {
+                    copy(
+                        detailState = CacheDetailState(
+                            type = type,
+                            entries = entries,
+                            sizeText = formatSize(entries.sumOf { it.sizeBytes }),
+                            loading = false,
+                        )
+                    )
+                } else {
+                    this
+                }
             }
         }
     }
 
     /** 关闭明细 BottomSheet */
-    fun dismissDetail() {
-        _detailState.value = null
+    private fun dismissDetail() {
+        setState { copy(detailState = null) }
     }
 
     /** 当前分类在列表页的大小文案（Sheet 打开瞬间先用它，列表加载后替换为精确合计） */
     private fun currentSizeText(type: CacheType): String =
-        _cacheState.value.items.firstOrNull { it.type == type }?.sizeText ?: ""
+        currentState.cacheState.items.firstOrNull { it.type == type }?.sizeText ?: ""
 
     /**
      * 清理在途闸门：连点「清理」/「清理全部」只放行一次。
@@ -125,14 +153,13 @@ class CacheManageViewModel @Inject constructor(
      * 清理单个分类后重算明细，并关闭该分类的 BottomSheet。
      *
      * 仅由 Sheet 内「清理」按钮触发——用户已看清将删除的内容，无需二次确认。
-     * 成功经 [com.xrn1997.common.mvvm.viewmodel.BaseViewModel.sendToast] 提示（含分类名，文案走资源）。
      * 清理期间挂 [Overlay.Loading]：大缓存的递归删除要跑上一阵，没有等待态就是「按了没反应」。
      */
-    fun clearCategory(type: CacheType) {
+    private fun clearCategory(type: CacheType) {
         if (clearInProgress) return
         clearInProgress = true
         viewModelScope.launch {
-            updateOverlay(Overlay.Loading)
+            setState { copy(overlay = Overlay.Loading) }
             try {
                 when (type) {
                     CacheType.IMAGE -> cacheModel.clearImageCache()
@@ -141,26 +168,26 @@ class CacheManageViewModel @Inject constructor(
                 }
                 dismissDetail()
                 refreshInternal()
-                sendToast(context.getString(R.string.cache_cleared_category, context.getString(categoryTitleRes(type))))
+                sendEffect(CacheManageEffect.ShowCategoryCleared(type))
             } finally {
-                updateOverlay(Overlay.None)
+                setState { copy(overlay = Overlay.None) }
                 clearInProgress = false
             }
         }
     }
 
     /** 清理全部缓存（含未识别目录与根目录松散文件）后重算明细；闸门与等待态同 [clearCategory] */
-    fun clearAll() {
+    private fun clearAll() {
         if (clearInProgress) return
         clearInProgress = true
         viewModelScope.launch {
-            updateOverlay(Overlay.Loading)
+            setState { copy(overlay = Overlay.Loading) }
             try {
                 cacheModel.clearCache()
                 refreshInternal()
-                sendToast(context.getString(R.string.cache_cleared_all))
+                sendEffect(CacheManageEffect.ShowToast(UiText.Res(R.string.cache_cleared_all)))
             } finally {
-                updateOverlay(Overlay.None)
+                setState { copy(overlay = Overlay.None) }
                 clearInProgress = false
             }
         }
@@ -171,7 +198,7 @@ class CacheManageViewModel @Inject constructor(
         val breakdown = cacheModel.cacheBreakdown()
         // 书籍的占用与册数由内容仓库一次遍历给出（它才知道目录形状）
         val usage = withContext(Dispatchers.IO) { bookStore.storageUsage() }
-        _cacheState.value = CacheUiState(
+        val nextCache = CacheUiState(
             items = listOf(
                 CacheItemState(CacheType.IMAGE, formatSize(breakdown.imageBytes)),
                 CacheItemState(CacheType.TEMP, formatSize(breakdown.tempBytes)),
@@ -182,6 +209,7 @@ class CacheManageViewModel @Inject constructor(
             booksSizeText = formatSize(usage.bytes),
             bookCount = usage.bookCount,
         )
+        setState { copy(cacheState = nextCache) }
     }
 }
 

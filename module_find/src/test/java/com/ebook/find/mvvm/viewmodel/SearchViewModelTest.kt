@@ -25,14 +25,13 @@ import com.ebook.find.repository.SearchHistoryRepository
 import com.ebook.find.search.SearchProgress
 import com.ebook.source.analyze.AggregateSearchEvent
 import com.ebook.source.analyze.BookParser
-import com.xrn1997.common.mvvm.viewmodel.Overlay
+import com.xrn1997.common.mvi.Overlay
 import java.io.File
 import java.lang.reflect.Proxy
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -124,7 +123,7 @@ class SearchViewModelTest {
      */
     private class FakeAggregateManager(
         private val results: Map<String, Map<Int, List<SearchBookEntity>>>,
-        private val failures: Map<String, Exception> = emptyMap(),
+        var failures: Map<String, Exception> = emptyMap(),
         private val parsers: Map<String, BookParser> = emptyMap(),
         /**
          * 只发 [AggregateSearchEvent.SourceStarted] 就消失的源：模拟真实现里某一路协程被取消后
@@ -329,10 +328,10 @@ class SearchViewModelTest {
         )
         val viewModel = viewModelWith(manager)
 
-        viewModel.toSearchBooks(KEYWORD_NEW)
+        viewModel.dispatch(SearchIntent.Search(KEYWORD_NEW))
         advanceUntilIdle()
 
-        val books = viewModel.list.value
+        val books = viewModel.uiState.value.list
         assertEquals("同一 noteUrl 只留一条（列表以它作 item key，重复即崩）", 1, books.size)
         assertEquals(shared, books.single().noteUrl)
     }
@@ -347,10 +346,10 @@ class SearchViewModelTest {
         )
         val viewModel = viewModelWith(manager)
 
-        viewModel.toSearchBooks(KEYWORD_NEW)
+        viewModel.dispatch(SearchIntent.Search(KEYWORD_NEW))
         advanceUntilIdle()
 
-        val books = viewModel.list.value
+        val books = viewModel.uiState.value.list
         assertEquals("书名作者相同但归属不同，故意不并成一条", 2, books.size)
         assertEquals(
             "两条各带自己的归属（tag=源 URL、origin=源名）",
@@ -374,11 +373,11 @@ class SearchViewModelTest {
         )
         val viewModel = viewModelWith(manager)
 
-        viewModel.toSearchBooks(KEYWORD_NEW)
+        viewModel.dispatch(SearchIntent.Search(KEYWORD_NEW))
         advanceUntilIdle()
-        viewModel.loadMore()
+        viewModel.dispatch(SearchIntent.LoadMore)
         advanceUntilIdle()
-        viewModel.loadMore()
+        viewModel.dispatch(SearchIntent.LoadMore)
         advanceUntilIdle()
 
         assertEquals(
@@ -391,27 +390,11 @@ class SearchViewModelTest {
             manager.requests,
         )
         // 第 1 轮 2 条 + 第 2 轮 B 的第 2 页 1 条 + 第 3 轮 B 的第 3 页 1 条
-        assertEquals("结果按源各自翻页累计", 4, viewModel.list.value.size)
+        assertEquals("结果按源各自翻页累计", 4, viewModel.uiState.value.list.size)
     }
 
     /**
      * 首轮搜索**还在途中**时触底加载更多，不许并起第二轮聚合。
-     *
-     * 可达路径（不是「用户连滑两下」——那种被基类挡住了）：首轮由搜索按钮的 `toSearchBooks` 发起，
-     * 它不经刷新状态机，所以此刻 lib_common 的 `RefreshStateMachine` 仍在 Idle，
-     * `beginLoadMore` 的「已在 Loading 就 return」那道闸门形同不存在；而 `RefreshableList` 的
-     * 触底判据只看 `!isLoadingMore`，于是第一轮结果正一条条往外蹦、列表刚长过一屏时，
-     * 用户停在底部的这一次滑动就会真的走进 [SearchViewModel.loadMore]。
-     *
-     * 并起的后果是**会话状态被两轮流交错改写**：本轮的参与源、结束集与新增计数
-     * （`AggregationSession` 的单轮簿记）是共享状态，新一轮 `beginRound` 一上来就把它整块换新，
-     * 旧轮随后的 Finished 于是记在新一轮的账上（「已收到 X/Y」算重），跨轮的每源游标也被两轮互相覆写。
-     *
-     * 处方取「在途即忽略」而不是「取消旧轮再开新一轮」：旧轮那些**已经到手的结果**不该被丢掉，
-     * 且旧轮的收尾本身就会发 `updateStopLoadMore` 把状态机从 Loading 放出来，
-     * 界面仍停在底部时会再触发一次触底 → 下一轮带正确游标继续翻。
-     * 反过来取消旧轮会让会话里的游标停在旧值、新轮重问一遍已问过的页，
-     * 那一页去重后「零新条目」→ 每条源都被判「到底」→ footer 直接亮出假的「没有更多」。
      */
     @Test
     fun `首轮搜索在途时加载更多不并起第二轮聚合`(): Unit = runTest(mainDispatcher) {
@@ -430,12 +413,13 @@ class SearchViewModelTest {
         )
         val viewModel = viewModelWith(manager)
 
-        viewModel.toSearchBooks(KEYWORD_NEW)
+        viewModel.dispatch(SearchIntent.Search(KEYWORD_NEW))
         advanceUntilIdle()
         assertEquals("前置条件：首轮已发出且卡在门后", 1, manager.requests.size)
 
+        assertFalse(viewModel.uiState.value.canLoadMore)
         // 首轮未完即触底
-        viewModel.loadMore()
+        viewModel.dispatch(SearchIntent.LoadMore)
         advanceUntilIdle()
 
         assertEquals(
@@ -448,14 +432,50 @@ class SearchViewModelTest {
         gate.complete(Unit)
         advanceUntilIdle()
 
-        val books = viewModel.list.value.map { it.noteUrl }
+        assertTrue(viewModel.uiState.value.canLoadMore)
+        val books = viewModel.uiState.value.list.map { it.noteUrl }
         assertTrue("首轮卡点后的结果仍应到手（那一轮没被误取消）", books.contains(STALE_URL))
         assertEquals("结果按 noteUrl 唯一（重复会让 LazyColumn 直接抛异常）", books.distinct(), books)
         assertEquals(
             "一轮的进度落定为 2/2，不被第二轮的清零与登记算重",
             SearchProgress(finished = 2, total = 2),
-            viewModel.searchProgress.value,
+            viewModel.uiState.value.searchProgress,
         )
+    }
+
+    @Test
+    fun `加载更多失败后换词重搜会复位失败抑制并可继续触底`(): Unit = runTest(mainDispatcher) {
+        val manager = FakeAggregateManager(
+            results = mapOf(
+                SOURCE_A to mapOf(1 to listOf(bookAt(SOURCE_A, 1))),
+                SOURCE_B to mapOf(1 to listOf(bookAt(SOURCE_B, 1))),
+            ),
+        )
+        val viewModel = viewModelWith(manager)
+
+        viewModel.dispatch(SearchIntent.Search(KEYWORD_OLD))
+        awaitUntil("首轮结果已回填") { viewModel.uiState.value.list.size == 2 }
+
+        manager.failures = mapOf(
+            SOURCE_A to IllegalStateException("A 站失败"),
+            SOURCE_B to IllegalStateException("B 站失败"),
+        )
+        viewModel.dispatch(SearchIntent.LoadMore)
+        awaitUntil("加载更多整轮失败已收尾") { viewModel.uiState.value.refresh.loadMoreFailed }
+
+        manager.failures = emptyMap()
+        viewModel.dispatch(SearchIntent.Search(KEYWORD_NEW))
+        awaitUntil("换词后的首轮已回填") { viewModel.uiState.value.list.size == 2 }
+
+        assertFalse(
+            "换词重搜必须复位上一轮的加载更多失败抑制（否则 footer 一直显示「加载失败」）",
+            viewModel.uiState.value.refresh.loadMoreFailed,
+        )
+
+        val requestsBefore = manager.requests.size
+        viewModel.dispatch(SearchIntent.LoadMore)
+        awaitUntil("触底请求已发出") { manager.requests.size > requestsBefore }
+        assertEquals("触底必须为新关键词翻页", KEYWORD_NEW, manager.requests.last().keyword)
     }
 
     @Test
@@ -477,11 +497,11 @@ class SearchViewModelTest {
         )
         val viewModel = viewModelWith(manager)
 
-        viewModel.toSearchBooks(KEYWORD_NEW)
+        viewModel.dispatch(SearchIntent.Search(KEYWORD_NEW))
         advanceUntilIdle()
-        viewModel.loadMore()
+        viewModel.dispatch(SearchIntent.LoadMore)
         advanceUntilIdle()
-        viewModel.loadMore()
+        viewModel.dispatch(SearchIntent.LoadMore)
         advanceUntilIdle()
 
         assertEquals(
@@ -496,7 +516,7 @@ class SearchViewModelTest {
         assertEquals(
             "B 站第 2 页的重复条目没被追加，A 站第 2 页的新条目照常进来",
             listOf(urlOf(SOURCE_A, 1), urlOf(SOURCE_B, 1), urlOf(SOURCE_A, 2)),
-            viewModel.list.value.map { it.noteUrl },
+            viewModel.uiState.value.list.map { it.noteUrl },
         )
     }
 
@@ -516,27 +536,27 @@ class SearchViewModelTest {
         )
         val viewModel = viewModelWith(manager)
 
-        viewModel.toSearchBooks(KEYWORD_OLD)
+        viewModel.dispatch(SearchIntent.Search(KEYWORD_OLD))
         advanceUntilIdle()
-        assertEquals("旧轮卡点之前的正常结果已到手", 2, viewModel.list.value.size)
+        assertEquals("旧轮卡点之前的正常结果已到手", 2, viewModel.uiState.value.list.size)
 
         // 新轮开始即应取消旧轮；随后放行门，旧流若还活着就会把残留灌进新结果
-        viewModel.toSearchBooks(KEYWORD_NEW)
+        viewModel.dispatch(SearchIntent.Search(KEYWORD_NEW))
         gate.complete(Unit)
         advanceUntilIdle()
 
         assertFalse("旧流必须被取消，不该走到卡点之后", manager.tailEmitted)
-        assertTrue("新结果里不该有旧轮的残留", viewModel.list.value.none { it.noteUrl == STALE_URL })
+        assertTrue("新结果里不该有旧轮的残留", viewModel.uiState.value.list.none { it.noteUrl == STALE_URL })
         assertEquals(
             "新一轮重新从第 1 页搜起",
             listOf(Request(KEYWORD_OLD, 1, emptySet()), Request(KEYWORD_NEW, 1, emptySet())),
             manager.requests,
         )
-        assertEquals("新结果只有本轮的两条", 2, viewModel.list.value.size)
+        assertEquals("新结果只有本轮的两条", 2, viewModel.uiState.value.list.size)
         assertEquals(
             "上一轮残留的结束标记不该污染新一轮",
             SearchProgress(finished = 2, total = 2),
-            viewModel.searchProgress.value,
+            viewModel.uiState.value.searchProgress,
         )
     }
 
@@ -551,20 +571,20 @@ class SearchViewModelTest {
         )
         val viewModel = viewModelWith(manager)
         val seen = mutableListOf<SearchProgress>()
-        manager.onSourceEmitted = { seen += viewModel.searchProgress.value }
+        manager.onSourceEmitted = { seen += viewModel.uiState.value.searchProgress }
 
-        assertEquals("没搜过时不该有进度", SearchProgress(0, 0), viewModel.searchProgress.value)
+        assertEquals("没搜过时不该有进度", SearchProgress(0, 0), viewModel.uiState.value.searchProgress)
 
-        viewModel.toSearchBooks(KEYWORD_NEW)
+        viewModel.dispatch(SearchIntent.Search(KEYWORD_NEW))
         advanceUntilIdle()
 
         assertEquals("两条源各结束时各观测一次", 2, seen.size)
         assertEquals("第一条源结束时：本轮只登记了一条源", SearchProgress(1, 1), seen[0])
         assertEquals(SearchProgress(2, 2), seen[1])
-        assertEquals(SearchProgress(2, 2), viewModel.searchProgress.value)
+        assertEquals(SearchProgress(2, 2), viewModel.uiState.value.searchProgress)
 
         // 只让 B 站还能翻页的那一轮：分母随本轮参与的源数收敛，分子从 0 重走
-        viewModel.loadMore()
+        viewModel.dispatch(SearchIntent.LoadMore)
         advanceUntilIdle()
 
         assertEquals("第二轮只有 B 站参与，进度观测也只有一次", 3, seen.size)
@@ -573,7 +593,7 @@ class SearchViewModelTest {
             SearchProgress(1, 1),
             seen[2],
         )
-        assertEquals(SearchProgress(1, 1), viewModel.searchProgress.value)
+        assertEquals(SearchProgress(1, 1), viewModel.uiState.value.searchProgress)
     }
 
     @Test
@@ -589,16 +609,35 @@ class SearchViewModelTest {
         )
         val viewModel = viewModelWith(manager)
 
-        viewModel.toSearchBooks(KEYWORD_NEW)
+        viewModel.dispatch(SearchIntent.Search(KEYWORD_NEW))
         advanceUntilIdle()
 
-        assertEquals("消失的那一路不贡献任何结果", listOf(urlOf(SOURCE_A, 1)), viewModel.list.value.map { it.noteUrl })
+        assertEquals("消失的那一路不贡献任何结果", listOf(urlOf(SOURCE_A, 1)), viewModel.uiState.value.list.map { it.noteUrl })
         assertEquals(
             "本轮已结束就该把进度落定，否则「已收到 X/Y」永远差一格",
             SearchProgress(2, 2),
-            viewModel.searchProgress.value,
+            viewModel.uiState.value.searchProgress,
         )
-        assertFalse("进度落定后 UI 据此让进度行消失", viewModel.searchProgress.value.isRunning)
+        assertFalse("进度落定后 UI 据此让进度行消失", viewModel.uiState.value.searchProgress.isRunning)
+    }
+
+    @Test
+    fun `错误页重试从最后提交的关键词第一页重新搜索`(): Unit = runTest(mainDispatcher) {
+        val manager = FakeAggregateManager(
+            results = mapOf(SOURCE_A to mapOf(1 to listOf(bookAt(SOURCE_A, 1)))),
+            failures = mapOf(SOURCE_A to IllegalStateException(), SOURCE_B to IllegalStateException()),
+        )
+        val viewModel = viewModelWith(manager)
+        viewModel.dispatch(SearchIntent.Search(KEYWORD_NEW))
+        advanceUntilIdle()
+        assertEquals(Overlay.NetworkError, viewModel.uiState.value.overlay)
+
+        manager.failures = emptyMap()
+        viewModel.dispatch(SearchIntent.Retry)
+        advanceUntilIdle()
+        assertEquals(List(2) { Request(KEYWORD_NEW, 1, emptySet()) }, manager.requests)
+        assertEquals(Overlay.None, viewModel.uiState.value.overlay)
+        assertEquals(1, viewModel.uiState.value.list.size)
     }
 
     @Test
@@ -612,15 +651,15 @@ class SearchViewModelTest {
         )
         val viewModel = viewModelWith(manager)
 
-        viewModel.toSearchBooks(KEYWORD_NEW)
+        viewModel.dispatch(SearchIntent.Search(KEYWORD_NEW))
         advanceUntilIdle()
 
         assertEquals("一条源都没成功，必须给错误态", Overlay.NetworkError, viewModel.uiState.value.overlay)
-        assertTrue(viewModel.list.value.isEmpty())
+        assertTrue(viewModel.uiState.value.list.isEmpty())
         assertEquals(
             "失败的源同样计入进度：进度条不能永远差一格",
             SearchProgress(2, 2),
-            viewModel.searchProgress.value,
+            viewModel.uiState.value.searchProgress,
         )
     }
 
@@ -632,7 +671,7 @@ class SearchViewModelTest {
         )
         val viewModel = viewModelWith(manager)
 
-        viewModel.toSearchBooks(KEYWORD_NEW)
+        viewModel.dispatch(SearchIntent.Search(KEYWORD_NEW))
         advanceUntilIdle()
 
         assertEquals(
@@ -640,8 +679,8 @@ class SearchViewModelTest {
             Overlay.None,
             viewModel.uiState.value.overlay,
         )
-        assertEquals(listOf(urlOf(SOURCE_B, 1)), viewModel.list.value.map { it.noteUrl })
-        assertEquals(SearchProgress(2, 2), viewModel.searchProgress.value)
+        assertEquals(listOf(urlOf(SOURCE_B, 1)), viewModel.uiState.value.list.map { it.noteUrl })
+        assertEquals(SearchProgress(2, 2), viewModel.uiState.value.searchProgress)
     }
 
     @Test
@@ -657,14 +696,14 @@ class SearchViewModelTest {
         )
         val viewModel = viewModelWith(manager)
 
-        viewModel.toSearchBooks(KEYWORD_NEW)
+        viewModel.dispatch(SearchIntent.Search(KEYWORD_NEW))
         advanceUntilIdle()
-        val target = viewModel.list.value.first { it.tag == SOURCE_B }
-        viewModel.addBookToShelf(target)
+        val target = viewModel.uiState.value.list.first { it.tag == SOURCE_B }
+        viewModel.dispatch(SearchIntent.AddBookToShelf(target))
         // addToShelf 整段挂在真实 Dispatchers.IO 上、不吃虚拟时钟（见 awaitUntil）：
         // 等书架事件真的回流到列表项，那才是整条写库链路走完的证据
         awaitUntil("加入书架已回流到列表项") {
-            viewModel.list.value.first { it.noteUrl == target.noteUrl }.add
+            viewModel.uiState.value.list.first { it.noteUrl == target.noteUrl }.add
         }
 
         assertEquals("取源问的是这本书的归属", listOf(SOURCE_B), manager.parserForCalls)
@@ -694,14 +733,14 @@ class SearchViewModelTest {
 
         // 书架快照那趟读走真实 IO 线程（见 awaitUntil）：快照到位后重搜一轮，标记才该出现
         awaitUntil("已在书架的书被标出") {
-            viewModel.toSearchBooks(KEYWORD_NEW)
+            viewModel.dispatch(SearchIntent.Search(KEYWORD_NEW))
             advanceUntilIdle()
-            viewModel.list.value.any { it.add }
+            viewModel.uiState.value.list.any { it.add }
         }
 
-        val marked = viewModel.list.value.single { it.add }
+        val marked = viewModel.uiState.value.list.single { it.add }
         assertEquals("标出来的正是书架上那本", onShelf, marked.noteUrl)
-        assertEquals("另一本不该被标", 1, viewModel.list.value.count { !it.add })
+        assertEquals("另一本不该被标", 1, viewModel.uiState.value.list.count { !it.add })
     }
 
     @Test
@@ -709,15 +748,11 @@ class SearchViewModelTest {
         val histories = listOf(SearchHistoryEntity(type = 2, content = KEYWORD_NEW, date = 1L))
         val manager = FakeAggregateManager(results = emptyMap())
         val viewModel = viewModelWith(manager, histories = histories)
-        val emitted = mutableListOf<List<SearchHistoryEntity>>()
-        // 必须挂 backgroundScope：successEvent 是永不结束的 SharedFlow，挂在测试体自身的
-        // scope 上会让 runTest 收尾时还剩一个 Active 子协程（UncompletedCoroutinesError）
-        backgroundScope.launch { viewModel.successEvent.collect { emitted += it } }
 
-        viewModel.insertSearchHistory(KEYWORD_NEW)
+        viewModel.dispatch(SearchIntent.InsertHistory(KEYWORD_NEW))
 
-        // 仓库的两次读写都挂在 Dispatchers.IO 上，与虚拟时钟不同源：等 emit 真到达
-        awaitUntil("历史列表已发出") { emitted.isNotEmpty() }
-        assertEquals("插入后自动回查并 emit 一次", listOf(histories), emitted)
+        // 仓库的两次读写都挂在 Dispatchers.IO 上，与虚拟时钟不同源：等历史列表更新
+        awaitUntil("历史列表已更新") { viewModel.uiState.value.historyList.isNotEmpty() }
+        assertEquals("插入后自动回查并更新历史列表", histories, viewModel.uiState.value.historyList)
     }
 }

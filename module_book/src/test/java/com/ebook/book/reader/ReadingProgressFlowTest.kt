@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Looper
 import androidx.room3.Room
 import androidx.test.core.app.ApplicationProvider
+import com.ebook.book.detail.BookDetailIntent
 import com.ebook.book.detail.BookDetailViewModel
 import com.ebook.common.analyze.local.BookFormat
 import com.ebook.common.analyze.local.ChapterReader
@@ -13,6 +14,7 @@ import com.ebook.common.repository.BookRepository
 import com.ebook.common.store.BookStore
 import com.ebook.common.store.ChapterContentCache
 import com.ebook.common.store.WriteTransactionRunner
+import com.ebook.common.util.SPUtil
 import com.ebook.db.AppDatabase
 import com.ebook.db.entity.BookInfoEntity
 import com.ebook.db.entity.BookShelfEntity
@@ -20,7 +22,6 @@ import com.ebook.db.entity.ChapterListEntity
 import com.ebook.db.entity.SearchBookEntity
 import com.ebook.db.entity.WebChapterEntity
 import com.ebook.source.analyze.BookParser
-import com.xrn1997.common.BaseApplication
 import java.io.File
 import java.lang.reflect.Proxy
 import kotlinx.coroutines.Dispatchers
@@ -59,8 +60,8 @@ import org.robolectric.annotation.Config
  * 不会假绿。lib_book_common 里那两份同名假件是 internal，跨模块看不到，只能各留一份。
  *
  * **为什么仍留 Robolectric**：本文件的价值是「真 Room 跑真 SQL」与「主 looper 驱动的后台执行器」，
- * 纯 JVM 没有 Android 运行时可承载；阅读会话标记经 `ReaderResumeStore` 落到 `SPUtil`，也要真
- * `BaseApplication.context`。VM 侧已不取字符串资源，context/文案相关的可纯 JVM 断言不在这里——
+ * 纯 JVM 没有 Android 运行时可承载；阅读会话标记经 `ReaderResumeStore` 落到 `SPUtil`，也要通过
+ * `SPUtil.init(applicationContext)` 挂真 `SharedPreferences`。VM 侧已不取字符串资源，context/文案相关的可纯 JVM 断言不在这里——
  * 它们住在 `BookDetailViewModelSourceTest` 与各页的语义结论测试里。
  */
 @RunWith(RobolectricTestRunner::class)
@@ -93,12 +94,9 @@ class ReadingProgressFlowTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         // Robolectric 在这里承担两件事，都不是文案：
         // ① 真 Room（in-memory 库与后台执行器都落在 Android 运行时上）；
-        // ② `ReaderSession.adopt` 经 `ReaderResumeStore` 写阅读会话标记，终点是 `SPUtil`，
-        //    后者读 `BaseApplication.context` 取 SharedPreferences。删掉本行会让 6 例里的
-        //    5 例以「lateinit property context has not been initialized」失败（单跑本类即可复现；
-        //    整模块跑时会被同 JVM 里别的 Robolectric 用例偶然盖上）。
+        // ② `ReaderSession.adopt` 经 `ReaderResumeStore` 写阅读会话标记，终点是 `SPUtil`。
         // 两个 VM 的失败提示已改成带 cause 的语义结论（ADR-0061），不取 string 资源。
-        BaseApplication.context = context
+        SPUtil.init(context)
         db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
             .allowMainThreadQueries()
             .build()
@@ -244,10 +242,8 @@ class ReadingProgressFlowTest {
         var chapterListCalls = 0
         parsers[SOURCE_A] = parserStub((0 until 5).map { chapter(SOURCE_A, it) }) { chapterListCalls++ }
         val detail = BookDetailViewModel(repository, managerStub(parsers), repository)
-        detail.initFromSearch(SearchBookEntity(noteUrl = NOTE_URL, tag = SOURCE_A))
-
-        detail.getBookShelfInfo()
-        awaitUntil("详情流程结束") { !detail.detailState.value.loading }
+        detail.dispatch(BookDetailIntent.InitFromSearch(SearchBookEntity(noteUrl = NOTE_URL, tag = SOURCE_A)))
+        awaitUntil("详情流程结束") { !detail.uiState.value.loading }
         assertEquals("详情页目录该是落库后回读的那份", 5, detail.mBookShelf?.chapterList?.size)
 
         // BookDetailActivity.onReadClick 交出去的就是详情页这份
@@ -344,10 +340,8 @@ class ReadingProgressFlowTest {
         assertTrue("播种后应已有一次目录结论的时间戳", (stampBefore ?: 0L) > 0L)
         parsers[SOURCE_B] = parserStub((0 until 5).map { chapter(SOURCE_B, it) })
         val detail = BookDetailViewModel(repository, managerStub(parsers), repository)
-        detail.initFromSearch(SearchBookEntity(noteUrl = NOTE_URL, tag = SOURCE_B))
-
-        detail.getBookShelfInfo()
-        awaitUntil("详情流程结束") { !detail.detailState.value.loading }
+        detail.dispatch(BookDetailIntent.InitFromSearch(SearchBookEntity(noteUrl = NOTE_URL, tag = SOURCE_B)))
+        awaitUntil("详情流程结束") { !detail.uiState.value.loading }
 
         val stored = runBlocking { repository.getStoredChapters(NOTE_URL) }
         assertEquals("别处的目录不该落进这本书", 3, stored.size)
@@ -364,7 +358,7 @@ class ReadingProgressFlowTest {
         )
         assertTrue(
             "跨源浏览不该弹出分叉提示",
-            !detail.detailState.value.tocDiverged,
+            !detail.uiState.value.tocDiverged,
         )
     }
 
@@ -427,5 +421,24 @@ class ReadingProgressFlowTest {
             runBlocking { repository.getStoredChapters(NOTE_URL).size },
         )
         assertNull("也不该写出书架行", shelfRow())
+    }
+
+    @Test
+    fun `阅读器 UI 状态经 Intent 推进并保存进度落库`(): Unit = runTest(mainDispatcher) {
+        seedLocal(localIndices = listOf(0, 1, 2))
+        val shelf = runBlocking { repository.getAllBooksWithDetails().single() }
+        val reader = BookReadViewModel(repository, repository, repository)
+
+        reader.dispatch(BookReadIntent.AdoptBook(shelf))
+        assertEquals("AdoptBook 后 UI 状态立即拿到书架快照", NOTE_URL, reader.uiState.value.shelf?.noteUrl)
+
+        reader.dispatch(BookReadIntent.UpdateProgress(1, 3))
+        assertEquals("实时章号进入 MVI 状态", 1, reader.uiState.value.chapterIndex)
+        assertEquals("实时页码进入 MVI 状态", 3, reader.uiState.value.pageIndex)
+
+        reader.dispatch(BookReadIntent.SaveProgress)
+        awaitUntil("MVI 状态里的进度应落库") {
+            shelfRow()?.durChapter == 1 && shelfRow()?.durChapterPage == 3
+        }
     }
 }

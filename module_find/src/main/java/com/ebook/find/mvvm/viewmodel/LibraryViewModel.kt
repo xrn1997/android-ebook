@@ -10,17 +10,17 @@ import com.ebook.find.entity.BookType
 import com.ebook.find.repository.BookSourceRepository
 import com.ebook.find.repository.LibraryLoadPolicy
 import com.ebook.source.analyze.BookSourceNotFoundException
-import com.xrn1997.common.mvvm.viewmodel.BaseRefreshViewModel
+import com.xrn1997.common.mvi.MviViewModel
+import com.xrn1997.common.mvi.NoEffect
+import com.xrn1997.common.mvi.UiIntent
+import com.xrn1997.common.mvi.UiState
+import com.xrn1997.common.mvi.refresh.RefreshController
+import com.xrn1997.common.mvi.refresh.RefreshSnapshot
 import com.xrn1997.common.util.Logger
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -97,142 +97,97 @@ internal fun librarySourceStateOf(currentSource: SourceDefinition?, sourceUnusab
  * 用户的动作是换一个源或重导那条源。两档**不得**互相误报，判据也因此分成两路事实再合成一处。
  * 首帧则落在 [LibrarySourceState.Unknown]：那一刻两路事实都还没到手（见该档 KDoc）。
  *
- * 继承 [BaseRefreshViewModel]：书库是一份列表数据，下拉刷新走基类的刷新信号族。
+ * 继承 [MviViewModel]：书库与切换器全部投影在 [LibraryState]，下拉刷新由 [RefreshController] 管理。
  */
+data class LibraryState(
+    val list: List<LibraryKindBookListEntity> = emptyList(),
+    val bookTypeList: List<BookType> = emptyList(),
+    val sources: List<BookSourceRule> = emptyList(),
+    val currentSource: SourceDefinition? = null,
+    val sourceState: LibrarySourceState = LibrarySourceState.Unknown,
+    val refresh: RefreshSnapshot = RefreshSnapshot(hasMoreData = false),
+) : UiState
+
+sealed interface LibraryIntent : UiIntent {
+    data class SwitchSource(val url: String) : LibraryIntent
+    data object Refresh : LibraryIntent
+}
+
 @HiltViewModel
 class LibraryViewModel @Inject constructor(
     private val bookSourceRepository: BookSourceRepository,
     private val sourceCatalog: SourceCatalog,
     private val sourceAdmin: SourceAdmin,
-) : BaseRefreshViewModel<LibraryKindBookListEntity, BookSourceRepository>(bookSourceRepository) {
+) : MviViewModel<LibraryState, LibraryIntent, NoEffect>(LibraryState()) {
 
-    /**
-     * 切换器候选清单：**启用中的书源**（排序沿用 `SourceCatalog.observeSources` 的 `weight ASC, addedAt ASC, url ASC`）。
-     *
-     * 只过滤 `enabled` 而不给禁用项打标记：切换器要回答的是「我能切到哪个源」，
-     * 「有一条被禁用了」是书源管理页的事，摆进城里的下拉只会让人点了才知道切不过去。
-     * （禁用中的源照样能被解析——「禁用不切断归属」，但那是书架/详情那条链路的需求，与本页无关。）
-     *
-     * 2e 起脚本行**进**候选：脚本书源已是合法的默认源候选（`setDefaultSource` 对它生效），
-     * 「点了没反应」的成因消失。候选条目的 `rule` 对脚本行是按实体列合成的展示空壳，
-     * 本页（切换器）只读它的 name/url/enabled 三件真值——**别把空壳规则当可用规则用**：
-     * 需要解析器的场合一律经 `parserOrThrow(url)`（内部走 `resolveSource` 的四档）。
-     *
-     * [SharingStarted.Eagerly] 而非 `WhileSubscribed`：书城是主 Tab，VM 与宿主同生命周期，
-     * 且这条流的值要在页面首次组合前就是热的（切换器首帧就得知道有没有得切）。
-     */
-    val sources: StateFlow<List<BookSourceRule>> = sourceCatalog.observeSources()
-        .map { items -> items.filter { it.rule.enabled }.map { it.rule } }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    private var sourceUnusable: Boolean = false
 
-    /**
-     * 当前书源（书城一切数据的基准）；**null 表示「没有任何启用中的源」**——但这是订阅**落定后**
-     * 的含义，首帧的 null 只是「还不知道」，页面判据因此不直接看这条流（见下段）。
-     *
-     * 初值给 null 是因为**已经没有同步初值可取了**：默认源不再随包携带、也不再有冷启动快照，
-     * 唯一的出口是 Room 的 [SourceCatalog.observeDefaultSource] 订阅（首启时要走一次查库）。
-     * 故首帧必然是 null，真实值由订阅尽快补上；载体是 [SourceDefinition]：默认源可以是脚本行（2e 起）。
-     *
-     * **首帧的 null 不等于「没有源」**：页面判据不直接看这条流，而是看 [sourceState]——它首帧是
-     * [LibrarySourceState.Unknown]（整片留空），等 Room 回答后才落进 Ready / NoSource / BrokenSource。
-     * 直接把 null 当「无源」画出来的话，有源用户的冷启动会先闪一帧「还没有可用书源」的误导文案。
-     */
-    val currentSource: StateFlow<SourceDefinition?> = sourceCatalog.observeDefaultSource()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
-
-    /**
-     * 「当前这个源解析不出来」的标记（只由 [BookSourceNotFoundException] 置位）。
-     *
-     * 三个时点写它，缺一处就会留下说不通的话：
-     * - 置位：一次书库加载抛出该异常（清单里那行的规则读不出了）；
-     * - **换源即清零**：旧源坏不坏与新源无关，留着就会把新源那一屏也说成「已失效」；
-     * - **加载成功也清零**：重导同一条源会让 [currentSource] 推来一个新规则而 URL 不变，
-     *   那一刻不重置的话页面会永远停在失效提示上，而它下面其实已经有数据了。
-     */
-    private val _sourceUnusable = MutableStateFlow(false)
-
-    /**
-     * 页面「该画什么、该说哪句」的唯一判据（各档含义见 [LibrarySourceState]）。
-     *
-     * 由 [currentSource] 与 [_sourceUnusable] 现算，不在页面里各判一次：两路事实分开持有、
-     * 合成只在这一处，才不会出现「引导态按 A 判、提示条按 B 判」。
-     */
-    val sourceState: StateFlow<LibrarySourceState> =
-        combine(currentSource, _sourceUnusable) { source, unusable -> librarySourceStateOf(source, unusable) }
-            .stateIn(
-                viewModelScope,
-                SharingStarted.Eagerly,
-                // 初值 Unknown：书城首帧既不该闪引导态（默认源还没从 Room 回来，说了就是瞎说），
-                // 也不该闪空书库。页面见 Unknown 整片留空，等上面那条 combine 落定
-                LibrarySourceState.Unknown,
-            )
-
-    /**
-     * 分类入口列表：随 [currentSource] 重算（不同书源的 `ruleFind.kinds` 完全不同）。
-     *
-     * 读的是 Room 里那一行的规则（见 [BookSourceRepository.getBookTypeList]）。
-     * 读失败只记日志并给空列表：书城少一排分类胶囊仍是可用的页面，异常抛进 viewModelScope
-     * 就是整个主 Tab 崩掉。
-     *
-     * **异常必须收在 `map` 内，不能写在链尾 `.catch`**：`catch` 捕获后上游就 complete，
-     * 一次读取失败会让 `bookTypeList` 永久停在空列表，用户切源也不再重算。这里按源隔离失败，
-     * `currentSource` 的后续变化照常进入新的一轮。
-     */
-    val bookTypeList: StateFlow<List<BookType>> = currentSource
-        .map { source ->
-            if (source == null) {
-                emptyList()
-            } else {
-                try {
-                    bookSourceRepository.getBookTypeList(source.sourceUrl)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Logger.e(TAG, "分类入口加载失败: ", e)
-                    emptyList()
-                }
-            }
-        }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
-
-    /**
-     * 最近一次已发起加载的源（null = 还没拉过，或已回到无源态）。
-     *
-     * 只为判「这次是不是换源」：换源才先清空列表（见 [loadLibrary]），同源重拉不清，
-     * 免得每次下拉刷新都闪一下空页。
-     */
     private var loadedSourceUrl: String? = null
 
-    /** 在途的书库加载；换源时取消它，避免慢的那一路把上一源的结果盖到新源的页面上 */
     private var loadJob: Job? = null
 
+    private var bookTypeJob: Job? = null
+
+    private val refreshController = RefreshController(
+        onRefresh = { loadLibrary(currentState.currentSource?.sourceUrl, force = true) },
+        onLoadMore = null,
+        onSnapshotChanged = { snap -> setState { copy(refresh = snap) } },
+    )
+
     init {
-        // 数据拉取由 currentSource 驱动：首帧一次、换源一次，页面不必再自己 triggerRefresh
         viewModelScope.launch {
-            currentSource.collect { source -> loadLibrary(source?.sourceUrl) }
+            sourceCatalog.observeSources().collect { items ->
+                val enabledRules = items.filter { it.rule.enabled }.map { it.rule }
+                setState { copy(sources = enabledRules) }
+            }
+        }
+        viewModelScope.launch {
+            // 其他书源的写入也会触发 Room 重发，只有默认源定义变化才重载，以免打断强制刷新。
+            sourceCatalog.observeDefaultSource().distinctUntilChanged().collect { source ->
+                val isSourceSwitch = source == null || loadedSourceUrl != source.sourceUrl
+                if (isSourceSwitch) {
+                    sourceUnusable = false
+                }
+                setState {
+                    copy(
+                        currentSource = source,
+                        sourceState = librarySourceStateOf(source, sourceUnusable),
+                    )
+                }
+                loadBookTypes(source)
+                loadLibrary(source?.sourceUrl)
+            }
         }
     }
 
-    /**
-     * 切换书源：只负责把目标源设为默认，剩下的由 [currentSource] 的变化回流完成
-     * （换源是持久化后的订阅者先看到、加载随后跟着走，本方法不亲自去拉数据）。
-     *
-     * [SourceAdmin.setDefaultSource] 会顺带把禁用中的目标源启用（「默认源永不为禁用态」
-     * 这条不变式的代价，见其 KDoc），本 VM 因此不需要先调 `setEnabled`、也不判断目标源的状态。
-     * 目标 URL 不在清单里时 `SourceAdmin` 的实现记日志忽略，页面保持原样（不会停在「点了没换」的中间态）。
-     */
-    fun switchSource(url: String) {
-        viewModelScope.launch { sourceAdmin.setDefaultSource(url) }
+    override fun handleIntent(intent: LibraryIntent) {
+        when (intent) {
+            is LibraryIntent.SwitchSource -> switchSource(intent.url)
+            LibraryIntent.Refresh -> refreshController.requestRefresh()
+        }
     }
 
-    /**
-     * 下拉刷新：按当前源**强制走网络**（[LibraryLoadPolicy.ForceNetwork]，成功后仓库回写缓存）。
-     *
-     * 下拉手势的语义契约就是「给我最新的」——旧实现里这趟加载会被解析器内的缓存命中
-     * 直接吞掉（转一圈拿回的还是同一份），本方法因此显式选择强刷策略，绕开缓存读。
-     */
-    override fun refreshData() {
-        loadLibrary(currentSource.value?.sourceUrl, force = true)
+    private fun loadBookTypes(source: SourceDefinition?) {
+        bookTypeJob?.cancel()
+        if (source == null) {
+            setState { copy(bookTypeList = emptyList()) }
+            return
+        }
+        bookTypeJob = viewModelScope.launch {
+            val types = try {
+                bookSourceRepository.getBookTypeList(source.sourceUrl)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Logger.e(TAG, "分类入口加载失败: ", e)
+                emptyList()
+            }
+            setState { copy(bookTypeList = types) }
+        }
+    }
+
+    private fun switchSource(url: String) {
+        viewModelScope.launch { sourceAdmin.setDefaultSource(url) }
     }
 
     /**
@@ -256,15 +211,24 @@ class LibraryViewModel @Inject constructor(
             loadedSourceUrl = null
             // 「没源」与「源坏了」是两件事，这一刻只可能是前者：标记必须落下，否则
             // 用户把源全禁用后看到的还是上一轮那句「当前书源已失效」，指错了动作
-            _sourceUnusable.value = false
-            updateList(emptyList())
-            updateStopRefresh()
+            sourceUnusable = false
+            setState {
+                copy(
+                    list = emptyList(),
+                    sourceState = librarySourceStateOf(currentSource, false),
+                )
+            }
+            refreshController.finishRefreshSuccess(hasMoreData = false)
             return
         }
         if (loadedSourceUrl != sourceUrl) {
-            updateList(emptyList())
-            // 换源（或首次）：旧源坏没坏与新源无关，先回到「没有结论」
-            _sourceUnusable.value = false
+            sourceUnusable = false
+            setState {
+                copy(
+                    list = emptyList(),
+                    sourceState = librarySourceStateOf(currentSource, false),
+                )
+            }
         }
         loadedSourceUrl = sourceUrl
         loadJob?.cancel()
@@ -274,34 +238,35 @@ class LibraryViewModel @Inject constructor(
                 bookSourceRepository.getLibraryData(sourceUrl, policy).collect { value ->
                     // 能问到数据（哪怕是空）就说明这个源解得开：清掉可能残留的失效标记。
                     // SWR 双发射时这行会跑两遍，重复清零无害
-                    _sourceUnusable.value = false
+                    sourceUnusable = false
                     // 空实体 = 源没有发现入口（enabledExplore=false / 未配置分类），是**成功**形态；
                     // 清空列表是它的事实，不是加载失败。保留旧屏会让「胶囊已消失、区块还在」
                     // 这种半关状态一直挂着（仓库已在缓存命中前做过同样的收口）。
-                    updateList(value.kindBooks.orEmpty())
-                    updateStopRefresh()
+                    setState {
+                        copy(
+                            list = value.kindBooks.orEmpty(),
+                            sourceState = librarySourceStateOf(currentSource, false),
+                        )
+                    }
+                    refreshController.finishRefreshSuccess(hasMoreData = false)
                 }
             } catch (e: CancellationException) {
                 // 因换源/销毁被取消：不该再动列表，也不该收刷新（下一轮自己会收）
                 throw e
             } catch (e: BookSourceNotFoundException) {
                 // 「有源但该源坏了」：清单变化与本次请求之间那一行的规则读不出了。
-                // 页面必须说得出这句话（ADR-0016 决策 5）：置位后 [sourceState] 落进
+                // 页面必须说得出这句话（ADR-0016 决策 5）：置位后 `sourceState` 落进
                 // LibrarySourceState.BrokenSource，引导区换成「换一个源 / 重导这条源」那句。
-                // 刻意**不**清列表、也不进 NetworkError 覆盖层：这不是网络不通，
-                // 而本页只绑了刷新信号、没绑命令通道，sendToast 到不了用户。
+                // 刻意**不**清列表、也不进 NetworkError 覆盖层：这不是网络不通。
                 // 自愈路径仍是清单本身：下一次 currentSource 变化会重选源并重拉。
                 Logger.w(TAG, "书库加载跳过：当前源取不到解析器 $sourceUrl", e)
-                _sourceUnusable.value = true
-                updateStopRefresh()
+                sourceUnusable = true
+                setState { copy(sourceState = librarySourceStateOf(currentSource, true)) }
+                refreshController.finishRefreshFailure()
             } catch (e: Exception) {
-                updateStopRefresh()
+                refreshController.finishRefreshFailure()
                 Logger.e(TAG, "onError: ", e)
             }
         }
-    }
-
-    override fun loadMore() {
-        updateStopLoadMore(false)
     }
 }

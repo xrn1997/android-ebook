@@ -2,6 +2,7 @@ package com.ebook.book.detail
 
 import com.ebook.common.analyze.local.BookFormat
 import com.ebook.common.analyze.local.ChapterReader
+import app.cash.turbine.test
 import com.ebook.common.analyze.source.SourceBinding
 import com.ebook.common.analyze.source.SourceExploreEntry
 import com.ebook.common.analyze.source.SourceResolver
@@ -51,7 +52,7 @@ import org.junit.Test
  *    书源失效与目录取源失败都发 `SourceInvalid(cause)`，cause 原样携带（页面拿它走 `reportFailure`）。
  *
  * 纯 JVM：VM 的失败提示已改成带 cause 的语义结论（[BookDetailNotice]，ADR-0061），
- * 句子由页面取 string 资源，构造与路径上不再碰 `BaseApplication.context`，
+ * 句子由页面取 string 资源，构造与路径上不再碰 Android `Context`，
  * 故不需要 Robolectric 提供资源环境。调度器仍全部挂在 [mainDispatcher] 上，`advanceUntilIdle` 即可驱动。
  * DAO 用「白名单空库」替身（见 [emptyDaoStub]）：本组用例只关心详情页选哪个 parser，
  * 仓库层取数由 lib_book_common 自己的用例锁，不在这里重做。
@@ -91,35 +92,37 @@ class BookDetailViewModelSourceTest {
         val manager = FakeSourceManager(parsers = mapOf(SOURCE_B to parserB))
         val repository = repository(manager, chapters, shelfRow)
         val viewModel = BookDetailViewModel(repository, manager, repository)
-        viewModel.initFromSearch(SearchBookEntity(noteUrl = NOTE_URL, tag = SOURCE_B))
 
-        viewModel.getBookShelfInfo()
-        awaitUntil("详情流程已结束") { !viewModel.detailState.value.loading }
+        viewModel.uiEffect.test {
+            viewModel.dispatch(BookDetailIntent.InitFromSearch(SearchBookEntity(noteUrl = NOTE_URL, tag = SOURCE_B)))
+            awaitUntil("详情流程已结束") { !viewModel.uiState.value.loading }
 
-        val state = viewModel.detailState.value
-        assertFalse("成功路径不该留错误态", state.loadError)
-        assertTrue("书架里有这一行，页面必须认得", state.inBookShelf)
-        assertEquals(
-            "抓到的目录要真的落库（库里从 3 行长到 5 行）",
-            5,
-            chapters.rows.size,
-        )
-        val displayed = state.bookShelf!!.chapterList
-        assertEquals(
-            "页面与阅读器用的目录必须就是库里那份（旧写法在这里会拿到源上那份，章名前缀不同）",
-            listOf("库第1章", "库第2章", "库第3章", "源第4章", "源第5章"),
-            displayed.map { it.durChapterName },
-        )
-        assertEquals(
-            "目录里不许出现重复定位符（旧写法「远端 + appended」会长出两遍末章）",
-            displayed.size,
-            displayed.map { it.contentRef }.distinct().size,
-        )
-        assertEquals("改用库里那份不该把进度抹回默认值", 1, state.bookShelf.durChapter)
-        assertEquals("为落库不该再翻一遍目录页", 1, parserB.chapterListCalls)
-        val appended = viewModel.notice.value
-        assertTrue("追加成功的回显也要只发结论（句子归页面）", appended is BookDetailNotice.ChaptersAppended)
-        assertEquals("结论带的是本次真实追加的章数", 2, (appended as BookDetailNotice.ChaptersAppended).count)
+            val state = viewModel.uiState.value
+            assertFalse("成功路径不该留错误态", state.loadError)
+            assertTrue("书架里有这一行，页面必须认得", state.inBookShelf)
+            assertEquals(
+                "抓到的目录要真的落库（库里从 3 行长到 5 行）",
+                5,
+                chapters.rows.size,
+            )
+            val displayed = state.bookShelf!!.chapterList
+            assertEquals(
+                "页面与阅读器用的目录必须就是库里那份（旧写法在这里会拿到源上那份，章名前缀不同）",
+                listOf("库第1章", "库第2章", "库第3章", "源第4章", "源第5章"),
+                displayed.map { it.durChapterName },
+            )
+            assertEquals(
+                "目录里不许出现重复定位符（旧写法「远端 + appended」会长出两遍末章）",
+                displayed.size,
+                displayed.map { it.contentRef }.distinct().size,
+            )
+            assertEquals("改用库里那份不该把进度抹回默认值", 1, state.bookShelf.durChapter)
+            assertEquals("为落库不该再翻一遍目录页", 1, parserB.chapterListCalls)
+            val effect = awaitItem() as BookDetailEffect.ShowNotice
+            val appended = effect.notice
+            assertTrue("追加成功的回显也要只发结论（句子归页面）", appended is BookDetailNotice.ChaptersAppended)
+            assertEquals("结论带的是本次真实追加的章数", 2, (appended as BookDetailNotice.ChaptersAppended).count)
+        }
     }
 
     /** 按方法名给返回值的 DAO 替身；白名单外（map 里没有）的方法被调用即抛，口径同 [emptyDaoStub] */
@@ -248,9 +251,7 @@ class BookDetailViewModelSourceTest {
         // 清单里同时挂着 A、B 两个源：解析一旦串到别的源，parserA 的计数会当场露馅
         val manager = FakeSourceManager(parsers = mapOf(SOURCE_A to parserA, SOURCE_B to parserB))
         val viewModel = viewModelWith(manager)
-        viewModel.initFromSearch(SearchBookEntity(noteUrl = NOTE_URL, tag = SOURCE_B))
-
-        viewModel.getBookShelfInfo()
+        viewModel.dispatch(BookDetailIntent.InitFromSearch(SearchBookEntity(noteUrl = NOTE_URL, tag = SOURCE_B)))
         awaitUntil("详情与目录两次取源都已发生") { manager.parserForCalls.size == 2 }
 
         assertEquals("两次解析问的都是这本书的归属", listOf(SOURCE_B, SOURCE_B), manager.parserForCalls)
@@ -262,7 +263,7 @@ class BookDetailViewModelSourceTest {
             parserA.bookInfoCalls + parserA.chapterListCalls,
         )
 
-        val state = viewModel.detailState.value
+        val state = viewModel.uiState.value
         assertFalse("加载已结束，覆盖层不该还开着", state.loading)
         assertFalse("成功路径不该留错误态", state.loadError)
         assertNotNull(state.bookShelf)
@@ -275,21 +276,22 @@ class BookDetailViewModelSourceTest {
         val parserA = FakeParser(SOURCE_A)
         val manager = FakeSourceManager(parsers = mapOf(SOURCE_A to parserA))
         val viewModel = viewModelWith(manager)
-        viewModel.initFromSearch(SearchBookEntity(noteUrl = NOTE_URL, tag = SOURCE_B))
 
-        viewModel.getBookShelfInfo()
-        awaitUntil("已按该书归属取过一次源") { manager.parserForCalls.isNotEmpty() }
+        viewModel.uiEffect.test {
+            viewModel.dispatch(BookDetailIntent.InitFromSearch(SearchBookEntity(noteUrl = NOTE_URL, tag = SOURCE_B)))
+            awaitUntil("已按该书归属取过一次源") { manager.parserForCalls.isNotEmpty() }
 
-        val state = viewModel.detailState.value
-        assertTrue("归属查不到必须给出错误态", state.loadError)
-        assertFalse("覆盖层必须收掉，否则页面永远在转圈", state.loading)
-        assertEquals("只按该书归属取源", listOf(SOURCE_B), manager.parserForCalls)
-        assertEquals("没有归属的书不该被默认源解析", 0, parserA.bookInfoCalls)
-        val conclusion = viewModel.notice.value
-        assertTrue("书源失效要单独成档，不能混进通用失败", conclusion is BookDetailNotice.SourceInvalid)
-        val cause = (conclusion as BookDetailNotice.SourceInvalid).cause
-        assertTrue("cause 要原样带出（页面拿它走 reportFailure）", cause is BookSourceNotFoundException)
-        assertEquals(SOURCE_B, (cause as BookSourceNotFoundException).sourceUrl)
+            val state = viewModel.uiState.value
+            assertTrue("归属查不到必须给出错误态", state.loadError)
+            assertFalse("覆盖层必须收掉，否则页面永远在转圈", state.loading)
+            assertEquals("只按该书归属取源", listOf(SOURCE_B), manager.parserForCalls)
+            assertEquals("没有归属的书不该被默认源解析", 0, parserA.bookInfoCalls)
+            val conclusion = (awaitItem() as BookDetailEffect.ShowNotice).notice
+            assertTrue("书源失效要单独成档，不能混进通用失败", conclusion is BookDetailNotice.SourceInvalid)
+            val cause = (conclusion as BookDetailNotice.SourceInvalid).cause
+            assertTrue("cause 要原样带出（页面拿它走 reportFailure）", cause is BookSourceNotFoundException)
+            assertEquals(SOURCE_B, (cause as BookSourceNotFoundException).sourceUrl)
+        }
     }
 
     @Test
@@ -297,20 +299,22 @@ class BookDetailViewModelSourceTest {
         val parserB = FakeParser(SOURCE_B).apply { failChapterList = true }
         val manager = FakeSourceManager(parsers = mapOf(SOURCE_B to parserB))
         val viewModel = viewModelWith(manager)
-        viewModel.initFromSearch(SearchBookEntity(noteUrl = NOTE_URL, tag = SOURCE_B))
 
-        viewModel.getBookShelfInfo()
-        awaitUntil("详情与目录两次取源都已发生") { manager.parserForCalls.size == 2 }
+        viewModel.uiEffect.test {
+            viewModel.dispatch(BookDetailIntent.InitFromSearch(SearchBookEntity(noteUrl = NOTE_URL, tag = SOURCE_B)))
+            awaitUntil("详情与目录两次取源都已发生") { manager.parserForCalls.size == 2 }
 
-        val state = viewModel.detailState.value
-        assertTrue("详情拿到了但目录取不到源，仍是错误态", state.loadError)
-        assertFalse("覆盖层同样要收掉", state.loading)
-        assertEquals(listOf(SOURCE_B, SOURCE_B), manager.parserForCalls)
-        assertEquals(1, parserB.chapterListCalls)
-        assertTrue(
-            "目录这一步的取源失败同样按书源失效上报",
-            viewModel.notice.value is BookDetailNotice.SourceInvalid,
-        )
+            val state = viewModel.uiState.value
+            assertTrue("详情拿到了但目录取不到源，仍是错误态", state.loadError)
+            assertFalse("覆盖层同样要收掉", state.loading)
+            assertEquals(listOf(SOURCE_B, SOURCE_B), manager.parserForCalls)
+            assertEquals(1, parserB.chapterListCalls)
+            val effect = awaitItem() as BookDetailEffect.ShowNotice
+            assertTrue(
+                "目录这一步的取源失败同样按书源失效上报",
+                effect.notice is BookDetailNotice.SourceInvalid,
+            )
+        }
     }
 
     /**

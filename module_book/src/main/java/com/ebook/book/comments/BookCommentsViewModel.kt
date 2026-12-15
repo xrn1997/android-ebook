@@ -5,33 +5,49 @@ import com.ebook.book.R
 import com.ebook.common.domain.BookComment
 import com.ebook.common.domain.CommentTime
 import com.ebook.common.domain.UserSessionManager
-import com.ebook.common.pagination.PageSession
-import com.ebook.common.pagination.PageSignal
 import com.ebook.common.repository.CommentRepository
 import com.ebook.common.util.reportFailure
-import com.xrn1997.common.BaseApplication.Companion.context
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.map
-import com.xrn1997.common.mvvm.viewmodel.BaseRefreshViewModel
+import com.xrn1997.common.mvi.MviViewModel
+import com.xrn1997.common.mvi.UiEffect
+import com.xrn1997.common.mvi.UiIntent
+import com.xrn1997.common.mvi.UiState
+import com.xrn1997.common.mvi.UiText
+import com.xrn1997.common.mvi.refresh.PaginationController
+import com.xrn1997.common.mvi.refresh.RefreshController
+import com.xrn1997.common.mvi.refresh.RefreshSnapshot
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.launch
 import javax.inject.Inject
+
+/** 章节评论页 MVI 状态。 */
+data class BookCommentsState(
+    val list: List<BookComment> = emptyList(),
+    val currentUserId: Long? = null,
+    val refresh: RefreshSnapshot = RefreshSnapshot(),
+) : UiState
+
+/** 章节评论页用户意图。 */
+sealed interface BookCommentsIntent : UiIntent {
+    data class Init(val comment: BookComment, val commentKeys: List<String>) : BookCommentsIntent
+    data object Refresh : BookCommentsIntent
+    data object LoadMore : BookCommentsIntent
+    data class AddComment(val content: String) : BookCommentsIntent
+    data class DeleteComment(val id: Long) : BookCommentsIntent
+}
+
+/** 章节评论页一次性副作用。 */
+sealed interface BookCommentsEffect : UiEffect {
+    data class ShowToast(val text: UiText) : BookCommentsEffect
+    data object AddCommentSucceeded : BookCommentsEffect
+}
 
 @HiltViewModel
 class BookCommentsViewModel @Inject constructor(
     private val commentRepository: CommentRepository,
     private val userSessionManager: UserSessionManager
-) : BaseRefreshViewModel<BookComment, CommentRepository>(commentRepository) {
-
-    /**
-     * 当前会话用户 id（null = 未登录）。
-     *
-     * 取自 [UserSessionManager]（认证状态的唯一 seam），供评论本人判定使用：
-     * 判身份一律用 userId，不用展示名——昵称可重复且仅展示用（见 ADR-0009），
-     * 用展示名比对会让设过昵称的用户永久删不掉自己的评论。
-     */
-    val currentUserId: Flow<Long?> = userSessionManager.currentUser.map { it?.userId }
+) : MviViewModel<BookCommentsState, BookCommentsIntent, BookCommentsEffect>(
+    BookCommentsState(currentUserId = userSessionManager.currentUser.value?.userId)
+) {
 
     @JvmField
     var comment: BookComment = BookComment(
@@ -47,61 +63,110 @@ class BookCommentsViewModel @Inject constructor(
      */
     var commentKeys: List<String> = emptyList()
 
-    val mVoidSingleLiveEvent = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    private var initialized: Boolean = false
 
     /**
-     * 翻页会话（ADR-0057）：持有游标、在途闸门与「到底」置位，信号时序也由它给出。
-     *
-     * 起始页 2——首页 1 由 [refreshData] 直接请求（会话不接管刷新的取数，只在结果落地后
-     * 用 [PageSession.onRefreshResult] 复位游标并同步「还有没有更多」）。原先散在本类的
-     * `nextPage`/`hasMoreData`/`loadMoreInProgress` 三个裸字段与「先停刷新再同步 hasMore」的
-     * 顺序纪律都收进会话，本类只把服务端的 [BookCommentPage.hasMore] 算成 boolean 交进去、
-     * 再按序 apply 返回的 [PageSignal]。
+     * 分页与刷新控制器：起始页 1——首页 1 由刷新请求取回，
+     * 成功后复位游标到 2 并同步「还有没有更多」。
      */
-    private val pageSession = PageSession(startPage = 2)
+    private val pagination = PaginationController(initialPage = 1)
+    private val refreshController = RefreshController(
+        onRefresh = { performRefresh() },
+        onLoadMore = { performLoadMore() },
+        onSnapshotChanged = { snap -> setState { copy(refresh = snap) } },
+    )
 
-    override fun refreshData() {
-        pageSession.startRefresh()
+    /** 刷新在途时发生的增删：等本次收尾后再补一轮，避免被状态机重入守卫吞掉。 */
+    private var refreshPending = false
+
+    init {
         viewModelScope.launch {
-            commentRepository.getComments(commentKeys, page = 1)
-                .onSuccess { page ->
-                    updateList(mergeCommentPage(emptyList(), page.items))
-                    applySignals(pageSession.onRefreshResult(1, page.hasMore))
-                }
-                .onFailure { exception ->
-                    reportFailure(exception)
-                    updateStopRefresh()
-                }
-        }
-    }
-
-    override fun loadMore() {
-        val page = pageSession.requestLoadMore() ?: return
-        viewModelScope.launch {
-            commentRepository.getComments(commentKeys, page = page)
-                .onSuccess { newPage ->
-                    updateList(mergeCommentPage(list.value, newPage.items))
-                    applySignals(pageSession.onLoadMoreSuccess(page, newPage.hasMore))
-                }
-                .onFailure { exception ->
-                    reportFailure(exception)
-                    applySignals(pageSession.onLoadMoreFailure())
-                }
-        }
-    }
-
-    /** 按序把会话给出的信号落到基类刷新状态机上；顺序由会话保证，这里只转发（ADR-0057）。 */
-    private fun applySignals(signals: List<PageSignal>) {
-        for (signal in signals) {
-            when (signal) {
-                PageSignal.StopRefresh -> updateStopRefresh()
-                is PageSignal.HasMore -> updateHasMoreData(signal.value)
-                is PageSignal.StopLoadMore -> updateStopLoadMore(signal.success)
+            userSessionManager.currentUser.collect { user ->
+                setState { copy(currentUserId = user?.userId) }
             }
         }
     }
 
-    fun addComment(comments: String) {
+    override fun handleIntent(intent: BookCommentsIntent) {
+        when (intent) {
+            is BookCommentsIntent.Init -> initArgs(intent.comment, intent.commentKeys)
+            BookCommentsIntent.Refresh -> refreshController.requestRefresh()
+            BookCommentsIntent.LoadMore -> refreshController.requestLoadMore()
+            is BookCommentsIntent.AddComment -> addComment(intent.content)
+            is BookCommentsIntent.DeleteComment -> deleteComment(intent.id)
+        }
+    }
+
+    private fun initArgs(initialComment: BookComment, keys: List<String>) {
+        if (initialized) return
+        initialized = true
+        comment = initialComment
+        commentKeys = keys
+        refreshController.requestRefresh()
+    }
+
+    private fun performRefresh() {
+        pagination.beginRefresh()
+        viewModelScope.launch {
+            commentRepository.getComments(commentKeys, page = 1)
+                .onSuccess { page ->
+                    setState { copy(list = mergeCommentPage(emptyList(), page.items)) }
+                    pagination.onRefreshSuccess(hasMore = page.hasMore, fetchedPage = 1)
+                    refreshController.finishRefreshSuccess(hasMoreData = page.hasMore)
+                    settlePendingRefresh()
+                }
+                .onFailure { exception ->
+                    reportFailure(TAG, exception) { msg ->
+                        sendEffect(BookCommentsEffect.ShowToast(UiText.Raw(msg)))
+                    }
+                    pagination.onRefreshFailure()
+                    refreshController.finishRefreshFailure()
+                    settlePendingRefresh()
+                }
+        }
+    }
+
+    /** 增删成功后请求刷新；刷新在途时记为待办，收尾后再补一轮，避免这次变化被丢掉。 */
+    private fun requestPostMutationRefresh() {
+        if (currentState.refresh.isRefreshing) {
+            refreshPending = true
+        } else {
+            refreshController.requestRefresh()
+        }
+    }
+
+    private fun settlePendingRefresh() {
+        if (refreshPending) {
+            refreshPending = false
+            refreshController.requestRefresh()
+        }
+    }
+
+    private fun performLoadMore() {
+        val page = pagination.beginLoadMore()
+        if (page == null) {
+            // 两个状态机必须在同一点收尾：这里提前 return 会把刷新态永久留在 Loading
+            refreshController.finishLoadMoreSuccess(hasMoreData = false)
+            return
+        }
+        viewModelScope.launch {
+            commentRepository.getComments(commentKeys, page = page)
+                .onSuccess { newPage ->
+                    setState { copy(list = mergeCommentPage(currentState.list, newPage.items)) }
+                    pagination.onLoadMoreSuccess(fetchedPage = page, hasMore = newPage.hasMore)
+                    refreshController.finishLoadMoreSuccess(hasMoreData = newPage.hasMore)
+                }
+                .onFailure { exception ->
+                    reportFailure(TAG, exception) { msg ->
+                        sendEffect(BookCommentsEffect.ShowToast(UiText.Raw(msg)))
+                    }
+                    pagination.onLoadMoreFailure()
+                    refreshController.finishLoadMoreFailure()
+                }
+        }
+    }
+
+    private fun addComment(comments: String) {
         if (comments.isNotEmpty()) {
             // 与本人判定同源：会话里的 userId；未登录取 0，交由服务端按 token 拒绝
             val userId = userSessionManager.currentUser.value?.userId ?: 0L
@@ -113,29 +178,32 @@ class BookCommentsViewModel @Inject constructor(
                 val result = commentRepository.addComment(updatedComment)
                 result.onSuccess {
                     comment = updatedComment
-                    mVoidSingleLiveEvent.tryEmit(Unit)
-                    refreshData()
+                    sendEffect(BookCommentsEffect.AddCommentSucceeded)
+                    requestPostMutationRefresh()
                 }.onFailure { exception ->
-                    reportFailure(exception)
+                    reportFailure(TAG, exception) { msg ->
+                        sendEffect(BookCommentsEffect.ShowToast(UiText.Raw(msg)))
+                    }
                 }
             }
         } else {
-            sendToast(context.getString(R.string.comment_empty))
+            sendEffect(BookCommentsEffect.ShowToast(UiText.Res(R.string.comment_empty)))
         }
     }
 
-    fun deleteComment(id: Long) {
+    private fun deleteComment(id: Long) {
         viewModelScope.launch {
             val result = commentRepository.deleteComment(id)
             result.onSuccess {
-                sendToast(context.getString(R.string.comment_delete_success))
-                refreshData()
+                sendEffect(BookCommentsEffect.ShowToast(UiText.Res(R.string.comment_delete_success)))
+                requestPostMutationRefresh()
             }.onFailure { exception ->
-                reportFailure(exception)
+                reportFailure(TAG, exception) { msg ->
+                    sendEffect(BookCommentsEffect.ShowToast(UiText.Raw(msg)))
+                }
             }
         }
     }
-
 }
 
 /**

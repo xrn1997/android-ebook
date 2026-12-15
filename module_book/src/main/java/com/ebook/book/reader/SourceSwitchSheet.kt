@@ -89,19 +89,18 @@ fun SourceSwitchSheet(
     onDismiss: () -> Unit,
     onSwitched: (SourceSwitchOutcome) -> Unit,
 ) {
-    val candidates by viewModel.candidates.collectAsStateWithLifecycle()
-    val progress by viewModel.progress.collectAsStateWithLifecycle()
-    val isSearching by viewModel.isSearching.collectAsStateWithLifecycle()
-    val searchFailure by viewModel.searchFailure.collectAsStateWithLifecycle()
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
 
     val bookName = oldShelf.bookInfo?.name.orEmpty()
     val bookAuthor = oldShelf.bookInfo?.author.orEmpty()
 
     // 打开即搜一轮（只搜第 1 页）。以 noteUrl 作 key：面板每次从关闭到打开都是一次新组合，
-    // LaunchedEffect 必然重跑；`searchCandidates` 自己在开头清零候选与进度，
+    // LaunchedEffect 必然重跑；SearchCandidates 自己在开头清零候选与进度，
     // 所以「换完一本再打开面板」看到的不会是上一轮的残留。
     LaunchedEffect(oldShelf.noteUrl) {
-        viewModel.searchCandidates(bookName, bookAuthor, oldShelf.tag)
+        viewModel.dispatch(
+            SourceSwitchIntent.SearchCandidates(bookName, bookAuthor, oldShelf.tag)
+        )
     }
 
     // 提交中的候选 noteUrl：既是「一次只允许一笔换源」的闸门，也是那一行的加载指示依据。
@@ -109,23 +108,22 @@ fun SourceSwitchSheet(
     // 两笔事务交错就可能出现「后点的先完成、界面切到不是用户最后选的那本」。
     var pendingUrl by remember { mutableStateOf<String?>(null) }
 
-    // 面板内联是这条链路**唯一**的提示出口：VM 侧不弹 Toast——它的命令通道没有 binder 在收集
-    // （宿主绑的是 BookReadViewModel），写了等于没写，见 SourceSwitchViewModel 类 KDoc
+    // 面板内联是这条链路**唯一**的提示出口
     var failureHint by remember { mutableStateOf<SwitchFailureHint?>(null) }
     // 候选那一轮的整流出问题由 VM 持有（面板重开就随新一轮清零），点候选的失败由本地状态持有
-    val shownHint = failureHint ?: searchFailure?.let { SwitchFailureHint.SearchFailed }
+    val shownHint = failureHint ?: state.searchFailure?.let { SwitchFailureHint.SearchFailed }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         SourceSwitchSheetContent(
             bookName = bookName,
-            candidates = candidates.map {
+            candidates = state.candidates.map {
                 SourceSwitchCandidate(
                     book = it,
                     badge = matchBadgeOf(viewModel.matchScore(it, bookName, bookAuthor)),
                 )
             },
-            progress = progress,
-            isSearching = isSearching,
+            progress = state.progress,
+            isSearching = state.isSearching,
             failureHint = shownHint,
             pendingUrl = pendingUrl,
             onSwitch = { book ->
@@ -133,20 +131,22 @@ fun SourceSwitchSheet(
                 if (pendingUrl != null) return@SourceSwitchSheetContent
                 pendingUrl = book.noteUrl
                 failureHint = null
-                viewModel.switchSource(oldShelf, book) { result ->
-                    result.fold(
-                        onSuccess = { outcome ->
-                            pendingUrl = null
-                            onSwitched(outcome)
-                        },
-                        // 失败只留一句面板内提示 + 保留弹层：
-                        // 仓库在解析阶段失败时一行库都没动，书架仍是原样
-                        onFailure = { e ->
-                            pendingUrl = null
-                            failureHint = switchFailureHintOf(e)
-                        },
-                    )
-                }
+                viewModel.dispatch(
+                    SourceSwitchIntent.SwitchSource(oldShelf, book) { result ->
+                        result.fold(
+                            onSuccess = { outcome ->
+                                pendingUrl = null
+                                onSwitched(outcome)
+                            },
+                            // 失败只留一句面板内提示 + 保留弹层：
+                            // 仓库在解析阶段失败时一行库都没动，书架仍是原样
+                            onFailure = { e ->
+                                pendingUrl = null
+                                failureHint = switchFailureHintOf(e)
+                            },
+                        )
+                    }
+                )
             },
         )
     }

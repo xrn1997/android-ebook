@@ -22,7 +22,7 @@ import com.xrn1997.common.util.setStatusBarColor
  * 未登录时会被重定向到登录页，用于单模块调试 TheRouter 拦截链路。
  *
  * 与 [MainActivity] 相同，独立宿主必须自行包裹 [MyApplicationTheme] 并开启 edge-to-edge，
- * 对齐集成宿主 BaseActivity 的主题与沉浸式行为。
+ * 对齐集成宿主 BaseComposeActivity 的主题与沉浸式行为。
  */
 @Route(path = KeyCode.Login.TEST_INTERRUPT_PATH, params = ["needLogin", "true"])
 class TestInterruptActivity : ComponentActivity() {

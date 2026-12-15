@@ -24,7 +24,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -44,13 +43,16 @@ import com.ebook.common.ui.CommonListDivider
 import com.ebook.common.ui.CommonListItem
 import com.ebook.common.ui.preview.AppPreview
 import com.ebook.me.R
+import com.ebook.me.mvvm.viewmodel.ModifyEffect
+import com.ebook.me.mvvm.viewmodel.ModifyIntent
+import com.ebook.me.mvvm.viewmodel.ModifyState
 import com.ebook.me.mvvm.viewmodel.ModifyViewModel
 import com.ebook.me.mvvm.viewmodel.ProfileDisplayState
 import com.ebook.me.view.profilePhoto.ClipImageActivity
 import com.therouter.TheRouter.build
 import com.therouter.router.Route
 import com.therouter.router.matchRouteMap
-import com.xrn1997.common.mvvm.compose.BaseMvvmActivity
+import com.xrn1997.common.mvi.compose.BaseMviComposeActivity
 import com.xrn1997.common.util.FileUtil
 import dagger.hilt.android.AndroidEntryPoint
 
@@ -59,7 +61,7 @@ import dagger.hilt.android.AndroidEntryPoint
  *
  * 密码行为条件展示：路由依赖 module_login，未集成时隐藏（见 [ModifyInformationScreen]）。
  *
- * 菜单样式与「我的」主页统一（CommonListItem），资料展示经 [ModifyViewModel.profileState]
+ * 菜单样式与「我的」主页统一（CommonListItem），资料展示经 [com.ebook.me.mvvm.viewmodel.ModifyState.profile]
  * 单一流驱动，Activity 不再直接注入 ProfileRepository。
  *
  * 更换头像流程（Compose 化，替代原 PhotoCutDialog fragment）：
@@ -68,7 +70,8 @@ import dagger.hilt.android.AndroidEntryPoint
  */
 @AndroidEntryPoint
 @Route(path = KeyCode.Me.MODIFY_PATH, params = ["needLogin", "true"])
-class ModifyInformationActivity : BaseMvvmActivity<ModifyViewModel>() {
+class ModifyInformationActivity :
+    BaseMviComposeActivity<ModifyState, ModifyIntent, ModifyEffect, ModifyViewModel>() {
     override val viewModel: ModifyViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
@@ -78,8 +81,7 @@ class ModifyInformationActivity : BaseMvvmActivity<ModifyViewModel>() {
 
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
-    override fun PageContent() {
-        val profileState by viewModel.profileState.collectAsState()
+    override fun PageContent(state: ModifyState) {
         val context = LocalContext.current
         var showPhotoPicker by rememberSaveable { mutableStateOf(false) }
 
@@ -93,7 +95,7 @@ class ModifyInformationActivity : BaseMvvmActivity<ModifyViewModel>() {
             ActivityResultContracts.StartActivityForResult()
         ) { result ->
             if (result.resultCode == RESULT_OK) {
-                result.data?.data?.let { uri -> viewModel.modifyProfilePhoto(uri) }
+                result.data?.data?.let { uri -> viewModel.dispatch(ModifyIntent.UpdateProfilePhoto(uri)) }
             }
         }
 
@@ -112,7 +114,7 @@ class ModifyInformationActivity : BaseMvvmActivity<ModifyViewModel>() {
         }
 
         ModifyInformationScreen(
-            profileState = profileState,
+            profileState = state.profile,
             // 已登录改密走 LOGGED_IN 模式（旧密码服务端校验）：不跳验证身份/忘记密码流程，
             // 登录态下邮箱验证码身份核验形同虚设，且会绕过旧密码校验。
             // 路由在 module_login 未集成时不可用：独立运行时隐藏此入口。
@@ -155,6 +157,13 @@ class ModifyInformationActivity : BaseMvvmActivity<ModifyViewModel>() {
                     )
                 }
             }
+        }
+    }
+
+    override suspend fun handleEffect(effect: ModifyEffect) {
+        when (effect) {
+            is ModifyEffect.ShowToast -> showToast(effect.text)
+            ModifyEffect.Finish -> finish()
         }
     }
 

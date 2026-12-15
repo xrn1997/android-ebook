@@ -1,5 +1,6 @@
 package com.ebook.book.detail
 
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.viewModels
@@ -24,9 +25,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -58,12 +56,17 @@ import com.ebook.db.entity.SearchBookEntity
 import com.therouter.TheRouter
 import com.therouter.router.Autowired
 import com.therouter.router.Route
-import com.xrn1997.common.mvvm.compose.BaseMvvmActivity
+import com.xrn1997.common.mvi.compose.BaseMviComposeActivity
 import dagger.hilt.android.AndroidEntryPoint
 
 @AndroidEntryPoint
 @Route(path = KeyCode.Book.DETAIL_PATH)
-class BookDetailActivity : BaseMvvmActivity<BookDetailViewModel>() {
+class BookDetailActivity : BaseMviComposeActivity<
+    BookDetailUiState,
+    BookDetailIntent,
+    BookDetailEffect,
+    BookDetailViewModel,
+    >() {
     override val viewModel: BookDetailViewModel by viewModels()
     @Autowired(name = "from")
     var openFrom = FROM_BOOKSHELF
@@ -77,55 +80,49 @@ class BookDetailActivity : BaseMvvmActivity<BookDetailViewModel>() {
     override fun onCreate(savedInstanceState: Bundle?) {
         TheRouter.inject(this)
         super.onCreate(savedInstanceState)
-    }
-
-    override fun initData() {
         if (openFrom == FROM_BOOKSHELF) {
             dataKey?.let {
-                // 书架入口：本地实体数据完整，直接展示，不重拉网络（对齐原实现：
-                // 原代码仅 FROM_SEARCH 且未持有时才发请求；无条件重拉会在失败时
-                // 把本地好书置空，导致「开始阅读」断链）
                 (BitIntentDataManager.getData(it) as? BookShelfEntity)?.let { shelf ->
-                    viewModel.initFromBookShelf(shelf)
+                    viewModel.dispatch(BookDetailIntent.InitFromBookShelf(shelf))
                 }
                 BitIntentDataManager.cleanData(it)
             }
         } else {
             searchBook?.let {
-                viewModel.initFromSearch(it)
-                // 搜索入口才需要网络拉取详情/章节列表（对齐原实现调用条件）
-                viewModel.getBookShelfInfo()
+                viewModel.dispatch(BookDetailIntent.InitFromSearch(it))
             }
         }
         // 基类 Toolbar 显示书名标题
         toolbarTitle.value = viewModel.mBookShelf?.bookInfo?.name ?: viewModel.searchBook?.name ?: ""
     }
 
-    @Composable
-    override fun PageContent() {
-        // 结论 → 文案在这一层（壳层）做：ViewModel 只发 [BookDetailNotice]（ADR-0061）。
-        // 文案先在组合期解析好，再交给一次性上报——LaunchedEffect 不是 Composable 上下文。
-        val notice by viewModel.notice.collectAsState()
-        val pendingNotice = notice?.let { it to bookDetailNoticeText(it) }
-        LaunchedEffect(pendingNotice) {
-            val (conclusion, text) = pendingNotice ?: return@LaunchedEffect
-            // 分支不带 else：新增一档结论时这里编译不过，不会静默少弹一条
-            when (conclusion) {
-                // 书源失效仍是「失败」：会话过期只记日志、不重复提示那条不变量由 reportFailure 收口
-                is BookDetailNotice.SourceInvalid -> viewModel.reportFailure(conclusion.cause, text)
-                // 其余三档是回显/固定文案，走改动前同一条命令通道
-                is BookDetailNotice.ChaptersAppended,
-                BookDetailNotice.AddShelfFailed,
-                BookDetailNotice.RemoveShelfFailed -> viewModel.sendToast(text)
+    override suspend fun handleEffect(effect: BookDetailEffect) {
+        when (effect) {
+            is BookDetailEffect.ShowNotice -> {
+                val text = bookDetailNoticeText(this, effect.notice)
+                // 分支不带 else：新增一档结论时这里编译不过，不会静默少弹一条
+                when (effect.notice) {
+                    // 书源失效仍是「失败」：会话过期只记日志、不重复提示那条不变量由 reportFailure 收口
+                    is BookDetailNotice.SourceInvalid ->
+                        reportFailure(TAG, effect.notice.cause, text) { showToast(it) }
+                    // 其余三档是回显/固定文案，走同一条 Toast 路径
+                    is BookDetailNotice.ChaptersAppended,
+                    BookDetailNotice.AddShelfFailed,
+                    BookDetailNotice.RemoveShelfFailed -> showToast(text)
+                }
             }
-            viewModel.consumeNotice()
+            BookDetailEffect.Finish -> finish()
         }
+    }
+
+    @Composable
+    override fun PageContent(state: BookDetailUiState) {
         BookDetailScreen(
-            state = rememberBookDetailRenderState(viewModel),
+            state = rememberBookDetailRenderState(state, viewModel.searchBook),
             onReadClick = {
                 // 空守卫：详情未就绪/拉取失败时章节数据缺失，进阅读器必死链（空白页）；
                 // 按钮侧已同步 disabled，此处再兜底一层防竞态点击
-                val shelf = viewModel.mBookShelf ?: return@BookDetailScreen
+                val shelf = state.bookShelf ?: return@BookDetailScreen
                 val intent = Intent(this, ReadBookActivity::class.java)
                 intent.putExtra("from", OPEN_FROM_APP)
                 intent.putExtra("data_key", BitIntentDataManager.putData(shelf.copy()))
@@ -133,21 +130,24 @@ class BookDetailActivity : BaseMvvmActivity<BookDetailViewModel>() {
                 finish()
             },
             onShelfClick = {
-                if (viewModel.inBookShelf) {
-                    viewModel.removeFromBookShelf()
+                if (state.inBookShelf) {
+                    viewModel.dispatch(BookDetailIntent.RemoveFromBookShelf)
                 } else {
-                    viewModel.addToBookShelf()
+                    viewModel.dispatch(BookDetailIntent.AddToBookShelf)
                 }
             },
-            // 失败态的「重试」：重新拉一次详情。动作留在壳层，根组件只发意图
-            onRetry = { viewModel.getBookShelfInfo() },
-            // 修键面板入口。基类 ToolbarLayout 没有 actions 插槽，为一颗按钮自绘整条顶栏
-            // 要连带把返回箭头、insets、主题配色全接管一遍（极易漏），所以这个动作放页面里。
+            // 失败态的「重试」：重新拉一次详情。
+            onRetry = { viewModel.dispatch(BookDetailIntent.RetryLoad) },
+            // 修键面板入口。
             onEditMetaClick = { noteUrl ->
                 val bundle = Bundle().apply { putString(RouteArgs.NOTE_URL, noteUrl) }
                 TheRouter.build(KeyCode.Book.EDIT_BOOK_META_PATH).with(bundle).navigation(this)
             },
         )
+    }
+
+    private companion object {
+        private const val TAG = "BookDetailActivity"
     }
 }
 
@@ -157,12 +157,11 @@ class BookDetailActivity : BaseMvvmActivity<BookDetailViewModel>() {
  * `when` 不带 `else`：新增一档结论时这里编译不过，而不是运行时静默少弹一条。
  * 带参模板（`chapters_appended` 的章数）也留在 `strings.xml` 里可译，不在代码里拼中文。
  */
-@Composable
-private fun bookDetailNoticeText(notice: BookDetailNotice): String = when (notice) {
-    is BookDetailNotice.ChaptersAppended -> stringResource(R.string.chapters_appended, notice.count)
-    BookDetailNotice.AddShelfFailed -> stringResource(R.string.import_add_failed)
-    BookDetailNotice.RemoveShelfFailed -> stringResource(R.string.remove_shelf_failed)
-    is BookDetailNotice.SourceInvalid -> stringResource(R.string.book_source_invalid)
+private fun bookDetailNoticeText(context: Context, notice: BookDetailNotice): String = when (notice) {
+    is BookDetailNotice.ChaptersAppended -> context.getString(R.string.chapters_appended, notice.count)
+    BookDetailNotice.AddShelfFailed -> context.getString(R.string.import_add_failed)
+    BookDetailNotice.RemoveShelfFailed -> context.getString(R.string.remove_shelf_failed)
+    is BookDetailNotice.SourceInvalid -> context.getString(R.string.book_source_invalid)
 }
 
 /**
@@ -200,10 +199,11 @@ data class BookDetailRenderState(
  * 以及需要 `stringResource` 的文案派生都只发生在这里，根组件因此只吃一份不可变状态。
  */
 @Composable
-private fun rememberBookDetailRenderState(viewModel: BookDetailViewModel): BookDetailRenderState {
-    val state by viewModel.detailState.collectAsState()
+private fun rememberBookDetailRenderState(
+    state: BookDetailUiState,
+    searchBook: SearchBookEntity?,
+): BookDetailRenderState {
     val bookShelf = state.bookShelf
-    val searchBook = viewModel.searchBook
     val inBookShelf = state.inBookShelf
 
     val coverUrl = if (bookShelf != null) {

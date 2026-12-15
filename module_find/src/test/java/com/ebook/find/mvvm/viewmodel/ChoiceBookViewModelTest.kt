@@ -38,10 +38,10 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 /**
- * [ChoiceBookViewModel] 的翻页接线测试（ADR-0057：游标与信号时序收进 `PageSession` 单主）。
+ * [ChoiceBookViewModel] 的翻页接线测试（`PaginationController` + `RefreshController`）。
  *
- * 锁的不是判据（`mergeBookPage` 由 `BookPageMergeTest` 锁、会话本身由 `PageSessionTest` 锁），
- * 而是**这个宿主把会话的在途闸门接对了**：触底连发两下只向仓库发一笔请求。
+ * 锁的不是判据（`mergeBookPage` 由 `BookPageMergeTest` 锁），
+ * 而是**这个宿主把分页的在途闸门接对了**：触底连发两下只向仓库发一笔请求。
  *
  * 仓里没有 `ChoiceBookViewModelTest`，这同时是本 VM 的第一条用例：原先它只靠
  * 「基类只在加载更多时才调 `loadMore()`」这条隐式约定挡并发，会话把闸门收成显式可测的事实。
@@ -71,19 +71,19 @@ class ChoiceBookViewModelTest {
         val parser = PagingKindParser()
         val viewModel = viewModelWith(parser)
 
-        viewModel.refreshData()
-        awaitUntil("首屏已回填") { viewModel.list.value.isNotEmpty() }
+        viewModel.dispatch(ChoiceBookIntent.Refresh)
+        awaitUntil("首屏已回填") { viewModel.uiState.value.list.isNotEmpty() }
 
-        viewModel.loadMore()
-        viewModel.loadMore()
-        awaitUntil("第 2 页已回填") { viewModel.list.value.size == 4 }
+        viewModel.dispatch(ChoiceBookIntent.LoadMore)
+        viewModel.dispatch(ChoiceBookIntent.LoadMore)
+        awaitUntil("第 2 页已回填") { viewModel.uiState.value.list.size == 4 }
 
         assertEquals(
-            "第二下触底被会话闸门拦下：只该有一笔第 2 页请求在飞",
+            "第二下触底被分页闸门拦下：只该有一笔第 2 页请求在飞",
             listOf(KIND_URL to 1, KIND_URL to 2),
             parser.kindBookCalls,
         )
-        assertEquals("去重后两页各 2 条、共 4 条", 4, viewModel.list.value.size)
+        assertEquals("去重后两页各 2 条、共 4 条", 4, viewModel.uiState.value.list.size)
     }
 
     /**
@@ -195,7 +195,7 @@ private class ParserResolver(private val parser: BookParser) : SourceResolver {
 }
 
 /** 分类选书页不触达书架读写：空事件流 + 空书架即可，其余成员 `error` 兜底 */
-private class NoOpShelfRepository : ShelfRepository() {
+private class NoOpShelfRepository : ShelfRepository {
 
     override val bookShelfEvents: MutableSharedFlow<BookShelfEvent> =
         MutableSharedFlow(extraBufferCapacity = 1)

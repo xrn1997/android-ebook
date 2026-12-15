@@ -62,8 +62,9 @@
 | `0054` | 取源建条目收单主：ShelfEntryFetcher 与「新条目必带 book_info」守卫 |
 | `0055` | BookRepository 按调用方切四个窄面 |
 | `0056` | 清会话契约收进 UserSessionManager 的挂起出口 endSession |
-| `0057` | 分页游标与信号时序收进 PageSession 单主 |
+| `0057` | 分页游标与信号时序收进 PageSession 单主（已被 0062 取代） |
 | `0058` | 书源出网客户端收单一派生点：SourceNetworkExit |
 | `0059` | 账号接口在缝内消化信封并按调用方切窄面 |
 | `0060` | 下载中心的焦点章派生与刷新编排收进 DownloadCenterSession 单主 |
 | `0061` | 宿主只发语义结论：文案映射归页面、登录发码倒计时收单主 |
+| `0062` | 适配 lib_common 0.5.0：全面迁移至 MVI 架构并退场本地胶水 |

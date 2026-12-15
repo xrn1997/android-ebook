@@ -1,7 +1,6 @@
 package com.ebook.common.util
 
 import com.ebook.api.utils.CoroutineAdapter
-import com.xrn1997.common.mvvm.viewmodel.BaseViewModel
 import com.xrn1997.common.util.Logger
 
 /**
@@ -25,29 +24,41 @@ fun Throwable.userMessage(): String =
     (this as? CoroutineAdapter.ApiException)?.message() ?: message.orEmpty()
 
 /**
- * 上报一次失败：会话过期只记日志，其余经基类命令通道弹一条 Toast。
+ * 判断该失败是否已由全局会话过期处理器消化（A0230）。
+ *
+ * 命中的路径只记 WARN 日志并静默，避免与全局「登录已过期」提示重复。
+ */
+fun shouldSilenceFailure(tag: String, exception: Throwable): Boolean {
+    if (CoroutineAdapter.isSessionExpiredHandled(exception)) {
+        Logger.w(
+            tag,
+            "会话过期已由全局处置，本调用点静默（仅日志）：${exception.message}",
+        )
+        return true
+    }
+    return false
+}
+
+/**
+ * 上报一次失败：会话过期只记日志，其余回调 [onShow] 由宿主发出副作用或弹窗/Toast。
  *
  * 会话过期那条路径的静默是**故意的**，不是漏写提示：全局订阅方已经提示过「登录已过期」，
  * 这里再弹一次就是同一件事响两遍。调用方若还需收尾（收覆盖层、停下拉刷新），
  * 放在本调用之后照常执行即可；确实要按两类失败分流的，用返回值判断，别再抄一遍那条 if。
  *
+ * @param tag 日志标签（通常为 ViewModel 或页面的 TAG）
  * @param exception 待上报的失败
  * @param message 用户可见文案，默认取 [userMessage]；需要固定前缀时由调用方拼好传入
- * @return `true` 表示这是「会话过期已由全局处置」的失败（本处静默、没有弹提示）。
- *   需要按失败类型分流收尾的调用方（如覆盖层形态）据此判断——否则又得把
- *   [CoroutineAdapter.isSessionExpiredHandled] 那条判断抄一遍，收口就白做了。
+ * @param onShow 非静默失败的提示回调（ViewModel 侧通过 `sendEffect`，页面侧通过 `showToast`）
+ * @return `true` 表示这是「会话过期已由全局处置」的失败（本处静默、未回调 [onShow]）。
  */
-fun BaseViewModel<*>.reportFailure(
+fun reportFailure(
+    tag: String,
     exception: Throwable,
     message: String = exception.userMessage(),
+    onShow: (String) -> Unit,
 ): Boolean {
-    if (CoroutineAdapter.isSessionExpiredHandled(exception)) {
-        Logger.w(
-            this::class.java.simpleName,
-            "会话过期已由全局处置，本调用点静默（仅日志）：${exception.message}",
-        )
-        return true
-    }
-    sendToast(message)
+    if (shouldSilenceFailure(tag, exception)) return true
+    onShow(message)
     return false
 }

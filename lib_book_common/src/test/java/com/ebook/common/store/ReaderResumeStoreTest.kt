@@ -3,7 +3,6 @@ package com.ebook.common.store
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
 import com.ebook.common.util.SPUtil
-import com.xrn1997.common.BaseApplication
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Before
@@ -20,7 +19,7 @@ import org.robolectric.annotation.Config
  * 清过 = null。空串写入必须被视同「没有」：否则一旦有调用方传进空串，启动页会拿着空
  * noteUrl 去查库，查不到、白跑一趟恢复流程（且日志里看不出是「没标记」还是「标记是空」）。
  *
- * 为什么必须 Robolectric：[SPUtil] 走 lib_common 的静态 `BaseApplication.context`，
+ * 为什么必须 Robolectric：[SPUtil] 读写 Android SharedPreferences，
  * 纯 JVM 起不来。
  *
  * SP 文件名是实现内私有常量，此处按字面量钉死（与 `AndroidUserSessionManagerTest` 同法）：
@@ -33,9 +32,8 @@ class ReaderResumeStoreTest {
     @Before
     fun setUp() {
         val application: Application = ApplicationProvider.getApplicationContext()
-        // 生产由 BaseApplication.onCreate 赋值；Robolectric 装的是裸 Application，这里手动补齐，
-        // 等价于「Application 已启动完成」
-        BaseApplication.context = application
+        // 生产由 BookApplication.onCreate 初始化；Robolectric 装的是裸 Application，这里手动补齐
+        SPUtil.init(application)
         // Robolectric 的 sandbox ClassLoader 在同一 @Config 下被复用，SPUtil 是 Kotlin object、
         // 其 spMap 静态缓存可能跨用例存活；每个用例显式清空本对象专用的 SP，保证起点干净
         SPUtil.clear(SP_NAME)

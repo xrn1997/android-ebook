@@ -74,6 +74,7 @@ dependencies {
     implementation(libs.androidx.hilt.navigation.compose)
 
     testImplementation(libs.junit)
+    testImplementation(libs.turbine)
     // 导入测试下沉到本模块后复用 lib_book_common 的 Fake DAO / 书源假件；
     // testFixtures 只在测试类路径，不进入任何产物。
     testImplementation(testFixtures(project(":lib_book_common")))

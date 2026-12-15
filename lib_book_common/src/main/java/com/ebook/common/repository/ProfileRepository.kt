@@ -2,7 +2,6 @@ package com.ebook.common.repository
 
 import com.ebook.common.event.KeyCode
 import com.ebook.common.util.SPUtil
-import com.xrn1997.common.mvvm.model.BaseModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -17,8 +16,7 @@ import javax.inject.Singleton
  * - 不含事件发布，UI 刷新由 StateFlow 自动驱动
  */
 @Singleton
-class ProfileRepository @Inject constructor(
-) : BaseModel() {
+class ProfileRepository @Inject constructor() {
     // 头像 URL（StateFlow，保证生命周期过渡期不丢失）
     private val _pictureUrl = MutableStateFlow(SPUtil.get(KeyCode.Login.SP_IMAGE, ""))
     val pictureUrl: StateFlow<String> = _pictureUrl.asStateFlow()

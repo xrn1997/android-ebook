@@ -1,5 +1,6 @@
 package com.ebook.book.comments
 
+import android.os.Bundle
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -22,9 +23,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -32,7 +30,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.compose.ui.platform.SoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
@@ -50,81 +48,94 @@ import com.ebook.common.ui.preview.AppPreview
 import com.ebook.common.ui.preview.SAMPLE_CURRENT_USER_ID
 import com.ebook.common.ui.preview.sampleComments
 import com.therouter.router.Route
-import com.xrn1997.common.mvvm.IBaseRefreshView
-import com.xrn1997.common.mvvm.compose.BaseMvvmActivity
-import com.xrn1997.common.mvvm.util.MvvmBinder
+import com.xrn1997.common.mvi.compose.BaseMviComposeActivity
 import com.xrn1997.common.ui.LoadMoreFooter
 import com.xrn1997.common.ui.RefreshableList
 import com.xrn1997.common.ui.loadMoreStateOf
 import dagger.hilt.android.AndroidEntryPoint
 
 /**
- * 章节评论区（Compose 版，替代原 ViewBinding + RefreshView 壳实现）。
+ * 章节评论区（Compose 版，MVI 架构）。
  *
- * 布局：[RefreshableList] 下拉刷新评论列表 + 底部输入栏（对齐原
- * activity_book_comments.xml 的 12:1 权重结构——列表占主体、输入栏固定底部）。
- *
- * 刷新接线：ViewModel 的 [IBaseRefreshView] 刷新/加载更多信号经 [MvvmBinder] 映射到本地
- * isRefreshing/isLoadingMore/hasMore 状态（BaseRefreshViewModel 回调不直接驱动 View）。
- * 与书架页 [com.ebook.book.shelf.BookShelfPage] 的 refreshVersion StateFlow 模式分叉，原因：
- * 评论页是独立 Activity 生命周期（非 NavHost 内页面），无 NavBackStackEntry
- * 孤儿 collector 问题，MvvmBinder 在单消费场景下语义足够，
- * 无需引入版本号 StateFlow（见 BookListViewModel 的 Channel 单消费者竞态说明）。
- *
- * 加载更多接线：`enableLoadMore` 挂 hasMore 状态（触底自动触发由 [RefreshableList]
- * 承担），`loadMoreFailed` 在失败后抑制自动重试，由下一次刷新成功解除。
+ * 布局：[RefreshableList] 下拉刷新评论列表 + 底部输入栏。
  *
  * 交互保持与原实现一致：
- * - 仅本人评论可长按删除（用户名与 SP 中登录用户名比对），删除走 Compose
- *   [AlertDialog] 确认（替代原 DeleteDialog BottomSheetFragment）
- * - 发送成功后收起软键盘（原 [com.ebook.book.comments.BookCommentsViewModel.mVoidSingleLiveEvent]
- *   语义不变，消费端从 hideSoftInput(View) 改为 SoftwareKeyboardController）
+ * - 仅本人评论可长按删除（按 userId 判定），删除走 Compose [AlertDialog] 确认
+ * - 发送成功后清空输入框并收起软键盘（经 [BookCommentsEffect.AddCommentSucceeded] 下发）
  */
 @AndroidEntryPoint
 @Route(path = KeyCode.Book.COMMENT_PATH, params = ["needLogin", "true"])
-class BookCommentsActivity : BaseMvvmActivity<BookCommentsViewModel>() {
+class BookCommentsActivity : BaseMviComposeActivity<
+    BookCommentsState,
+    BookCommentsIntent,
+    BookCommentsEffect,
+    BookCommentsViewModel,
+    >() {
     override val viewModel: BookCommentsViewModel by viewModels()
 
-    override fun initData() {
+    private var inputText by mutableStateOf("")
+    private var keyboardController: SoftwareKeyboardController? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
         // 路由携带的章节信息组装为评论载体（commentKey 是 M2 查询/新增评论的主键）
-        val bundle = this.intent.extras
-        if (bundle != null && !bundle.isEmpty) {
+        val bundle = intent.extras
+        val (comment, keys) = if (bundle != null && !bundle.isEmpty) {
             val rawKey = bundle.getString(RouteArgs.COMMENT_KEY)
-            // M2：阅读器传入逗号分隔的多个章键（跨源合并），我的评论页仍传单键——
-            // 统一按逗号拆分，单键场景拆出来就是单元素列表
-            val keys = rawKey?.split(",")?.filter { it.isNotEmpty() } ?: emptyList()
-            // 写入键：优先取发送方显式传来的主键（spec §9.2「写评论只用 is_primary 那行」）。
-            // 不能拿 keys.firstOrNull()——并集查询没有 ORDER BY，修键后主键是后插入的那行。
-            // 未传该键的入口只剩「我的评论」页（单键跳来，读写的就是同一个桶），回落首元素即可。
-            val writeKey = bundle.getString(RouteArgs.PRIMARY_COMMENT_KEY) ?: keys.firstOrNull()
-            val comment = BookComment(
+            val parsedKeys = rawKey?.split(",")?.filter { it.isNotEmpty() } ?: emptyList()
+            val writeKey = bundle.getString(RouteArgs.PRIMARY_COMMENT_KEY) ?: parsedKeys.firstOrNull()
+            BookComment(
                 id = 0, userId = 0, username = "", avatar = "",
                 commentKey = writeKey,
                 chapterUrl = bundle.getString(RouteArgs.CHAPTER_URL),
                 chapterName = bundle.getString(RouteArgs.CHAPTER_NAME),
                 bookName = bundle.getString(RouteArgs.BOOK_NAME),
                 content = null, addTime = ""
-            )
-            viewModel.comment = comment
-            viewModel.commentKeys = keys
+            ) to parsedKeys
+        } else {
+            BookComment(
+                id = 0, userId = 0, username = "", avatar = "",
+                commentKey = null, chapterUrl = null, chapterName = null, bookName = null,
+                content = null, addTime = ""
+            ) to emptyList()
+        }
+        viewModel.dispatch(BookCommentsIntent.Init(comment, keys))
+    }
+
+    override suspend fun handleEffect(effect: BookCommentsEffect) {
+        when (effect) {
+            is BookCommentsEffect.ShowToast -> showToast(effect.text)
+            BookCommentsEffect.AddCommentSucceeded -> {
+                inputText = ""
+                keyboardController?.hide()
+            }
         }
     }
 
     @Composable
-    override fun PageContent() {
-        BookCommentsScreen(viewModel = viewModel)
+    override fun PageContent(state: BookCommentsState) {
+        keyboardController = LocalSoftwareKeyboardController.current
+        BookCommentsContent(
+            comments = state.list,
+            currentUserId = state.currentUserId,
+            isRefreshing = state.refresh.isRefreshing,
+            isLoadingMore = state.refresh.isLoadingMore,
+            hasMore = state.refresh.hasMoreData,
+            loadMoreFailed = state.refresh.loadMoreFailed,
+            inputText = inputText,
+            onRefresh = { viewModel.dispatch(BookCommentsIntent.Refresh) },
+            onLoadMore = { viewModel.dispatch(BookCommentsIntent.LoadMore) },
+            onTextChange = { inputText = it },
+            onSend = { viewModel.dispatch(BookCommentsIntent.AddComment(inputText)) },
+            onDelete = { comment -> viewModel.dispatch(BookCommentsIntent.DeleteComment(comment.id)) },
+        )
     }
 }
 
 /**
  * 评论区内容：刷新列表 + 底部输入栏（**无状态根**，docs/architecture.md「无状态根与预览」）。
  *
- * 只吃不可变状态与回调，于是本页第一次可以直接预览、也可以被 Robolectric 渲染用例组合出来
- * （`BookScreensRenderTest`）。刷新中的四个布尔量在这里是入参而不是本地状态：它们的**写入点**
- * 在 [MvvmBinder] 的回调里（见 [BookCommentsScreen]），把状态收在壳层才能既保住那条链路、
- * 又让这一层与 ViewModel 无关。
- *
- * 参数顺序按「数据 → 刷新状态机 → 输入栏」分三组，与 [BookCommentsScreen] 里的实参一一对应。
+ * 参数顺序按「数据 → 刷新状态机 → 输入栏」分三组。
  *
  * @param comments 当前已取到的评论（VM 已按时间倒序排好）
  * @param currentUserId 会话用户 id；null 或 <=0 表示未登录，此时任何条目都不给删除入口
@@ -169,96 +180,6 @@ fun BookCommentsContent(
             onSend = onSend
         )
     }
-}
-
-/**
- * 评论区页面壳：收集状态流、持有刷新标记与输入文本，把 [BookCommentsContent] 接起来。
- *
- * 参数化 ViewModel 而非在 Composable 内部 hiltViewModel()：ViewModel 由
- * Activity 持有（路由参数在 [BookCommentsActivity.initData] 写入），
- * 页面与 Activity 必须共用同一实例。
- *
- * **所有副作用都留在这一层**（一次性信号绑定、首帧自动刷新、发送成功后清输入并收键盘）：
- * 它们要的是 ViewModel 与生命周期，而根组件只要值与回调。搬动这些效果会改变触发时机，
- * 预览里也复现不出来——所以一侧不动、另一侧才可预览。
- */
-@Composable
-fun BookCommentsScreen(viewModel: BookCommentsViewModel) {
-    val comments by viewModel.list.collectAsState()
-    // 本人判定用的会话 userId：经 VM 从 UserSessionManager 取，不在页面里直读 SP
-    val currentUserId by viewModel.currentUserId.collectAsState(initial = null)
-    var isRefreshing by remember { mutableStateOf(false) }
-    var isLoadingMore by remember { mutableStateOf(false) }
-    var loadMoreFailed by remember { mutableStateOf(false) }
-    var hasMore by remember { mutableStateOf(true) }
-    var inputText by remember { mutableStateOf("") }
-    val keyboardController = LocalSoftwareKeyboardController.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-
-    // 刷新/加载更多信号绑定：ViewModel 的一次性信号 → 本地 Compose 状态
-    DisposableEffect(lifecycleOwner, viewModel) {
-        MvvmBinder.bindRefresh(
-            lifecycleOwner,
-            object : IBaseRefreshView {
-                override fun finishRefresh() {
-                    isRefreshing = false
-                    // 刷新会重取首页并补发 hasMoreData；这里同时解除上一轮加载失败的自动触发抑制
-                    loadMoreFailed = false
-                }
-
-                override fun finishLoadMore(success: Boolean) {
-                    isLoadingMore = false
-                    loadMoreFailed = !success
-                }
-
-                override fun setHasMoreData(value: Boolean) {
-                    hasMore = value
-                }
-
-                override fun triggerRefresh() {
-                }
-            },
-            viewModel
-        )
-        onDispose { }
-    }
-
-    // 首次进入自动刷新（对齐原 initData() 的 refreshLayout?.triggerRefresh()）
-    LaunchedEffect(Unit) {
-        isRefreshing = true
-        viewModel.refreshData()
-    }
-
-    // 发送成功事件：收起软键盘（对齐原 initView() 中的 mVoidSingleLiveEvent 收集）
-    LaunchedEffect(Unit) {
-        viewModel.mVoidSingleLiveEvent.collect {
-            inputText = ""
-            keyboardController?.hide()
-        }
-    }
-
-    BookCommentsContent(
-        comments = comments,
-        currentUserId = currentUserId,
-        isRefreshing = isRefreshing,
-        isLoadingMore = isLoadingMore,
-        hasMore = hasMore,
-        loadMoreFailed = loadMoreFailed,
-        inputText = inputText,
-        onRefresh = {
-            isRefreshing = true
-            viewModel.refreshData()
-        },
-        onLoadMore = {
-            isLoadingMore = true
-            viewModel.loadMore()
-        },
-        onTextChange = { inputText = it },
-        // 发送读的是壳层的 inputText（与根组件收到的同一个值）：清空由上面的
-        // mVoidSingleLiveEvent 收集负责，这里不在发送成功前抢先置空
-        onSend = { viewModel.addComment(inputText) },
-        onDelete = { comment -> viewModel.deleteComment(comment.id) },
-    )
 }
 
 /**
@@ -324,7 +245,7 @@ private fun CommentList(
 /**
  * 底部输入栏：多行输入框 + 发送按钮，边距对齐 [CommonUiTokens.pagePadding]。
  *
- * 注意：此处**不能**叠加 `imePadding()`——基类 [com.xrn1997.common.mvvm.compose.BaseActivity]
+ * 注意：此处**不能**叠加 `imePadding()`——基类 [com.xrn1997.common.mvi.compose.BaseComposeActivity]
  * 的 M3 Scaffold 在键盘弹出时已通过内部 insets 动画把内容区底部抬到键盘之上，
  * 再叠加 `imePadding()` 会二次避让，导致输入框悬浮在键盘上方约一个键盘高度（空隙）。
  * 输入栏随键盘抬起完全由 Scaffold 承担（对齐官方 Material 3 边衬区指南：
@@ -567,7 +488,7 @@ private fun CommentLoadMoreFooterPreview() {
  * 空的那张看 placeholder（「说点什么吧！」）在不在：`OutlinedTextField` 有值时 label 浮起、
  * placeholder 消失，只拍有内容那张就看不见「用户还没打字时这页能不能发东西」。
  * 有内容那张看 `minLines = 1 / maxLines = 3` 的长相与两颗 2:1 权重（写反了按钮会把输入框挤没）。
- * 发送后清空由 VM 的 `mVoidSingleLiveEvent` 驱动（壳层），预览拍不到那个动作，只能拍到结果档。
+ * 发送后清空由 VM 的 [BookCommentsEffect.AddCommentSucceeded] 驱动，预览拍不到那个动作，只能拍到结果档。
  */
 @PreviewLightDark
 @Composable

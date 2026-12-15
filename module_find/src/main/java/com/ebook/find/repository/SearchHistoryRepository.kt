@@ -2,7 +2,6 @@ package com.ebook.find.repository
 
 import com.ebook.db.dao.SearchHistoryDao
 import com.ebook.db.entity.SearchHistoryEntity
-import com.xrn1997.common.mvvm.model.BaseModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
@@ -17,7 +16,7 @@ import javax.inject.Singleton
 @Singleton
 class SearchHistoryRepository @Inject constructor(
     private val searchHistoryDao: SearchHistoryDao
-) : BaseModel() {
+) {
 
     /** 保存搜索记录：存在则更新时间戳，不存在则新建。返回插入/更新后的实体。 */
     suspend fun insertSearchHistory(type: Int, content: String): SearchHistoryEntity = withContext(Dispatchers.IO) {

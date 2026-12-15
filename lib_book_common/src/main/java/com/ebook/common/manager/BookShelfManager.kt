@@ -70,7 +70,7 @@ class BookShelfManager @Inject constructor(
                 is BookShelfEvent.Removed ->
                     current.filterNot { it.noteUrl == event.bookShelf.noteUrl }
 
-                is BookShelfEvent.ProgressUpdated, is BookShelfEvent.ChaptersUpdated -> current
+                is BookShelfEvent.ProgressUpdated, is BookShelfEvent.MatchMetaUpdated, is BookShelfEvent.ChaptersUpdated -> current
             }
         }
     }

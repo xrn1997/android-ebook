@@ -31,7 +31,7 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
-import com.xrn1997.common.mvvm.viewmodel.Overlay
+import com.xrn1997.common.mvi.Overlay
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -213,7 +213,6 @@ class SettingViewModelTest {
     ): SettingViewModel {
         val app = ApplicationProvider.getApplicationContext<Application>()
         return SettingViewModel(
-            context = app,
             cacheModel = CacheModel(app.cacheDir),
             userSessionManager = sessionManager,
             releaseRepository = ReleaseRepository(stub),
@@ -234,15 +233,15 @@ class SettingViewModelTest {
         advanceUntilIdle()
         stub.entered.await()
         advanceUntilIdle()
-        assertEquals(UpdateState.Idle, viewModel.updateState.value)
+        assertEquals(UpdateState.Idle, viewModel.uiState.value.updateState)
 
         // 用户此刻点「版本」行：修复前这里保持 Idle（点击被吞、永不弹窗）
-        viewModel.checkUpdate()
-        assertEquals("在途的静默检查应升级为可见检查", UpdateState.Checking, viewModel.updateState.value)
+        viewModel.dispatch(SettingIntent.CheckUpdate)
+        assertEquals("在途的静默检查应升级为可见检查", UpdateState.Checking, viewModel.uiState.value.updateState)
 
         stub.letThrough()
         awaitUntil("请求回来的结论应进弹窗") {
-            viewModel.updateState.value is UpdateState.HasUpdate
+            viewModel.uiState.value.updateState is UpdateState.HasUpdate
         }
 
         // 结论进弹窗，且复用同一个在途请求（单飞，没有并发第二个）
@@ -251,7 +250,7 @@ class SettingViewModelTest {
             UpdateState.HasUpdate(
                 ReleaseCheckResult("V1.2.0", "说明", "https://d/x.apk")
             ),
-            viewModel.updateState.value,
+            viewModel.uiState.value.updateState,
         )
     }
 
@@ -263,7 +262,6 @@ class SettingViewModelTest {
         val store = ReleaseStateStore(app).also { it.markCheckSuccess("V0.9.0") }
         val stub = GatedStub { releaseResponse() }
         val viewModel = SettingViewModel(
-            context = app,
             cacheModel = CacheModel(app.cacheDir),
             userSessionManager = RecordingSessionManager(),
             releaseRepository = ReleaseRepository(stub),
@@ -275,13 +273,13 @@ class SettingViewModelTest {
         advanceUntilIdle()
         assertEquals(0, stub.requested.size)
 
-        viewModel.checkUpdate()
+        viewModel.dispatch(SettingIntent.CheckUpdate)
         advanceUntilIdle()
-        assertEquals(UpdateState.Checking, viewModel.updateState.value)
+        assertEquals(UpdateState.Checking, viewModel.uiState.value.updateState)
 
         stub.letThrough()
         awaitUntil("请求回来的结论应进弹窗") {
-            viewModel.updateState.value is UpdateState.HasUpdate
+            viewModel.uiState.value.updateState is UpdateState.HasUpdate
         }
 
         assertEquals(1, stub.requested.size)
@@ -289,7 +287,7 @@ class SettingViewModelTest {
             UpdateState.HasUpdate(
                 ReleaseCheckResult("V1.2.0", "说明", "https://d/x.apk")
             ),
-            viewModel.updateState.value,
+            viewModel.uiState.value.updateState,
         )
     }
 
@@ -309,7 +307,7 @@ class SettingViewModelTest {
         // 成功检查同时写限频时间戳：刚成功过，7 天窗口内不应再判「该刷新」
         assertFalse("成功检查应写限频时间戳", freshStore.shouldAutoRefresh())
 
-        assertEquals("静默检查不改变弹窗状态", UpdateState.Idle, viewModel.updateState.value)
+        assertEquals("静默检查不改变弹窗状态", UpdateState.Idle, viewModel.uiState.value.updateState)
     }
 
     @Test
@@ -322,12 +320,12 @@ class SettingViewModelTest {
         stub.entered.await()
         advanceUntilIdle()
 
-        viewModel.checkUpdate()
-        assertEquals(UpdateState.Checking, viewModel.updateState.value)
+        viewModel.dispatch(SettingIntent.CheckUpdate)
+        assertEquals(UpdateState.Checking, viewModel.uiState.value.updateState)
 
         stub.letThrough()
         awaitUntil("判不出结论应按检查失败处置") {
-            viewModel.updateState.value is UpdateState.CheckError
+            viewModel.uiState.value.updateState is UpdateState.CheckError
         }
 
         // failover 打满两源才放弃
@@ -344,8 +342,8 @@ class SettingViewModelTest {
     // 修复前登出由 SettingActivity 在 lifecycleScope 里串起来（logout → Toast → finish）：
     // 网络挂起期间旋转重建 Activity，协程被取消，`clearSession()` 永不执行——用户点了
     // 「退出登录」却仍是登录态，且没有任何提示。改后整条链在 viewModelScope 内跑完，
-    // 提示与关闭经基类命令通道下发（uiAction 是 lib_common 的 internal，测试观测不到，
-    // 故此处锁的是可观察的那三面：调用顺序、闸门、覆盖层）。
+    // 提示与关闭经 `SettingEffect` 下发；此处锁的是调用顺序、闸门与覆盖层，
+    // 一次性副作用的顺序与静默策略由 login/effect 用例补足。
 
     @Test
     fun `退出登录先作废服务端会话再清本地会话`() = runTest(mainDispatcher) {
@@ -431,7 +429,7 @@ class SettingViewModelTest {
 
         // 公共入口走真解析路径：本模块依赖图里没有 ILoginProvider 实现，
         // 解析结果必须安全落到「只清本地」，而不是抛异常
-        viewModel.logout()
+        viewModel.dispatch(SettingIntent.Logout)
         advanceUntilIdle()
         awaitUntil("清会话应完成") { sessionManager.clearCount == 1 }
 
@@ -457,11 +455,9 @@ class SettingViewModelTest {
             ),
         )
 
-        // sourcesCount 是 WhileSubscribed(5s) 的热流：无订阅者时不发射，这里挂一个收集者代表页面
-        backgroundScope.launch { viewModel.sourcesCount.collect { } }
         advanceUntilIdle()
 
-        assertEquals(2, viewModel.sourcesCount.value)
+        assertEquals(2, viewModel.uiState.value.sourcesCount)
     }
 
     // ==================== 服务器地址：保存 / 清除配置 ====================
@@ -478,7 +474,7 @@ class SettingViewModelTest {
         val viewModel = newViewModel(GatedStub { releaseResponse() }, sessionManager = session)
         var outcome: ServerAddressSaveOutcome? = null
 
-        viewModel.saveServerAddress("http://a.com/api") { outcome = it }
+        viewModel.dispatch(SettingIntent.SaveServerAddress("http://a.com/api") { outcome = it })
         advanceUntilIdle()
 
         assertEquals(ServerAddressSaveOutcome.Invalid, outcome)
@@ -498,7 +494,7 @@ class SettingViewModelTest {
         val viewModel = newViewModel(GatedStub { releaseResponse() }, sessionManager = session)
         var outcome: ServerAddressSaveOutcome? = null
 
-        viewModel.saveServerAddress("") { outcome = it }
+        viewModel.dispatch(SettingIntent.SaveServerAddress("") { outcome = it })
         advanceUntilIdle()
 
         assertEquals(ServerAddressSaveOutcome.Invalid, outcome)
@@ -513,16 +509,16 @@ class SettingViewModelTest {
         val viewModel = newViewModel(GatedStub { releaseResponse() }, sessionManager = session)
         var outcome: ServerAddressSaveOutcome? = null
 
-        viewModel.saveServerAddress("192.168.9.9:8080") { outcome = it }
+        viewModel.dispatch(SettingIntent.SaveServerAddress("192.168.9.9:8080") { outcome = it })
         awaitUntil("保存应完成") { outcome != null }
 
         assertEquals(ServerAddressSaveOutcome.Saved, outcome)
         assertEquals(1, session.clearCount)
-        assertEquals("http://192.168.9.9:8080", viewModel.serverAddressState.value.display)
-        assertTrue(viewModel.serverAddressState.value.isConfigured)
+        assertEquals("http://192.168.9.9:8080", viewModel.uiState.value.serverAddressState.display)
+        assertTrue(viewModel.uiState.value.serverAddressState.isConfigured)
         // 重启提示由 store 的进程级快照派生：状态流里必须反映「待重启」，
         // 否则转屏/离页丢掉一次性回调后就没人再弹强制重启了
-        assertTrue("已改地址、本进程尚未重启", viewModel.serverAddressState.value.pendingRestart)
+        assertTrue("已改地址、本进程尚未重启", viewModel.uiState.value.serverAddressState.pendingRestart)
         assertEquals("http://192.168.9.9:8080/", newServerAddressStore().current()!!.baseUrl)
     }
 
@@ -532,17 +528,17 @@ class SettingViewModelTest {
         val viewModel = newViewModel(GatedStub { releaseResponse() }, sessionManager = session)
         var outcome: ServerAddressSaveOutcome? = null
 
-        viewModel.saveServerAddress("192.168.9.9:8080") { outcome = it }
+        viewModel.dispatch(SettingIntent.SaveServerAddress("192.168.9.9:8080") { outcome = it })
         awaitUntil("首次保存应完成") { outcome == ServerAddressSaveOutcome.Saved }
 
         // 用户在待重启期间再次打开编辑框并原样保存：不是换址，不该再清一次会话
         outcome = null
-        viewModel.saveServerAddress("192.168.9.9:8080") { outcome = it }
+        viewModel.dispatch(SettingIntent.SaveServerAddress("192.168.9.9:8080") { outcome = it })
         advanceUntilIdle()
 
         assertEquals(ServerAddressSaveOutcome.Unchanged, outcome)
         assertEquals("同一地址重复保存不得再清会话", 1, session.clearCount)
-        assertTrue("已改地址仍待重启", viewModel.serverAddressState.value.pendingRestart)
+        assertTrue("已改地址仍待重启", viewModel.uiState.value.serverAddressState.pendingRestart)
     }
 
     @Test
@@ -552,23 +548,23 @@ class SettingViewModelTest {
         var outcome: ServerAddressSaveOutcome? = null
 
         // 无自定义时清除配置是空操作：不清会话、不弹重启
-        viewModel.resetServerAddress { outcome = it }
+        viewModel.dispatch(SettingIntent.ResetServerAddress { outcome = it })
         advanceUntilIdle()
         assertEquals(ServerAddressSaveOutcome.Unchanged, outcome)
         assertEquals(0, session.clearCount)
 
-        viewModel.saveServerAddress("192.168.9.9:8080") { outcome = it }
+        viewModel.dispatch(SettingIntent.SaveServerAddress("192.168.9.9:8080") { outcome = it })
         awaitUntil("先保存一个自定义地址") { outcome == ServerAddressSaveOutcome.Saved }
 
         outcome = null
-        viewModel.resetServerAddress { outcome = it }
+        viewModel.dispatch(SettingIntent.ResetServerAddress { outcome = it })
         awaitUntil("清除配置应完成") { outcome != null }
 
         assertEquals(ServerAddressSaveOutcome.Saved, outcome)
         assertEquals(2, session.clearCount)
-        assertFalse(viewModel.serverAddressState.value.isConfigured)
+        assertFalse(viewModel.uiState.value.serverAddressState.isConfigured)
         assertFalse(newServerAddressStore().isConfigured)
-        assertNull("清除配置后回到未配置（应用不带默认地址）", viewModel.serverAddressState.value.display)
+        assertNull("清除配置后回到未配置（应用不带默认地址）", viewModel.uiState.value.serverAddressState.display)
     }
 
     /**
@@ -584,13 +580,13 @@ class SettingViewModelTest {
         val viewModel = newViewModel(GatedStub { releaseResponse() }, sessionManager = session)
         var outcome: ServerAddressSaveOutcome? = null
 
-        viewModel.resetServerAddress { outcome = it }
+        viewModel.dispatch(SettingIntent.ResetServerAddress { outcome = it })
         awaitUntil("清除配置应完成") { outcome != null }
 
         assertEquals(ServerAddressSaveOutcome.Saved, outcome)
         assertEquals(1, session.clearCount)
-        assertFalse(viewModel.serverAddressState.value.isConfigured)
-        assertTrue("清除配置后本进程尚未重启", viewModel.serverAddressState.value.pendingRestart)
+        assertFalse(viewModel.uiState.value.serverAddressState.isConfigured)
+        assertTrue("清除配置后本进程尚未重启", viewModel.uiState.value.serverAddressState.pendingRestart)
     }
 
     /**
@@ -610,13 +606,13 @@ class SettingViewModelTest {
         )
         var outcome: ServerAddressSaveOutcome? = null
 
-        viewModel.saveServerAddress("192.168.9.9:8080") { outcome = it }
+        viewModel.dispatch(SettingIntent.SaveServerAddress("192.168.9.9:8080") { outcome = it })
         awaitUntil("保存应结束") { outcome != null }
 
         assertEquals(ServerAddressSaveOutcome.Failed, outcome)
         assertEquals("落盘失败不得清会话", 0, session.clearCount)
-        assertNull("配置面必须停在未配置（落盘失败不得推进）", viewModel.serverAddressState.value.display)
-        assertFalse("落盘失败不得催重启", viewModel.serverAddressState.value.pendingRestart)
+        assertNull("配置面必须停在未配置（落盘失败不得推进）", viewModel.uiState.value.serverAddressState.display)
+        assertFalse("落盘失败不得催重启", viewModel.uiState.value.serverAddressState.pendingRestart)
         assertFalse("落盘失败不得留下待清标记", store.hasSessionResetPending())
     }
 
@@ -636,13 +632,13 @@ class SettingViewModelTest {
         )
         var outcome: ServerAddressSaveOutcome? = null
 
-        viewModel.resetServerAddress { outcome = it }
+        viewModel.dispatch(SettingIntent.ResetServerAddress { outcome = it })
         awaitUntil("清除配置应结束") { outcome != null }
 
         assertEquals(ServerAddressSaveOutcome.Failed, outcome)
         assertEquals("落盘失败不得清会话", 0, session.clearCount)
-        assertTrue(viewModel.serverAddressState.value.isConfigured)
-        assertEquals(custom.display, viewModel.serverAddressState.value.display)
+        assertTrue(viewModel.uiState.value.serverAddressState.isConfigured)
+        assertEquals(custom.display, viewModel.uiState.value.serverAddressState.display)
     }
 
     /**
@@ -655,13 +651,13 @@ class SettingViewModelTest {
         val viewModel = newViewModel(GatedStub { releaseResponse() }, sessionManager = session)
         var outcome: ServerAddressSaveOutcome? = null
 
-        viewModel.saveServerAddress("192.168.9.9:8080") { outcome = it }
+        viewModel.dispatch(SettingIntent.SaveServerAddress("192.168.9.9:8080") { outcome = it })
         awaitUntil("保存应结束") { outcome != null }
 
         assertEquals(ServerAddressSaveOutcome.Saved, outcome)
         assertEquals(1, session.clearCount)
         assertTrue("会话未确认清干净时必须保留标记", newServerAddressStore().hasSessionResetPending())
-        assertTrue("地址已换，仍应催重启", viewModel.serverAddressState.value.pendingRestart)
+        assertTrue("地址已换，仍应催重启", viewModel.uiState.value.serverAddressState.pendingRestart)
     }
 
     /** 在途闸门不能静默丢回调：重复触发要回 InProgress，UI 才能保持对话框并禁用按钮。 */
@@ -671,16 +667,16 @@ class SettingViewModelTest {
         val viewModel = newViewModel(GatedStub { releaseResponse() }, sessionManager = session)
         val outcomes = mutableListOf<ServerAddressSaveOutcome>()
 
-        viewModel.saveServerAddress("192.168.9.9:8080") { outcomes += it }
-        assertTrue("首笔在途状态必须可观察", viewModel.addressChangeInProgress.value)
-        viewModel.saveServerAddress("192.168.9.10:8080") { outcomes += it }
+        viewModel.dispatch(SettingIntent.SaveServerAddress("192.168.9.9:8080") { outcomes += it })
+        assertTrue("首笔在途状态必须可观察", viewModel.uiState.value.addressChangeInProgress)
+        viewModel.dispatch(SettingIntent.SaveServerAddress("192.168.9.10:8080") { outcomes += it })
 
         assertTrue("重复触发必须回 InProgress", outcomes.contains(ServerAddressSaveOutcome.InProgress))
         awaitUntil("首笔保存应完成") {
             outcomes.contains(ServerAddressSaveOutcome.Saved)
         }
         assertEquals("清会话只走一次", 1, session.clearCount)
-        assertFalse("收尾后闸门必须复位", viewModel.addressChangeInProgress.value)
+        assertFalse("收尾后闸门必须复位", viewModel.uiState.value.addressChangeInProgress)
     }
 
     // ==================== 清会话的线程契约 ====================
@@ -705,7 +701,7 @@ class SettingViewModelTest {
         val viewModel = newViewModel(GatedStub { releaseResponse() }, sessionManager = session)
         var outcome: ServerAddressSaveOutcome? = null
 
-        viewModel.saveServerAddress("192.168.9.9:8080") { outcome = it }
+        viewModel.dispatch(SettingIntent.SaveServerAddress("192.168.9.9:8080") { outcome = it })
         awaitUntil("保存应完成") { outcome != null }
 
         assertEquals(1, session.clearCount)
@@ -727,8 +723,8 @@ class SettingViewModelTest {
         val viewModel = newViewModel(GatedStub { releaseResponse() }, sessionManager = session)
         val outcomes = mutableListOf<ServerAddressSaveOutcome>()
 
-        viewModel.saveServerAddress("192.168.9.9:8080") { outcomes += it }
-        viewModel.saveServerAddress("192.168.9.9:8080") { outcomes += it }
+        viewModel.dispatch(SettingIntent.SaveServerAddress("192.168.9.9:8080") { outcomes += it })
+        viewModel.dispatch(SettingIntent.SaveServerAddress("192.168.9.9:8080") { outcomes += it })
 
         awaitUntil("保存应完成") { outcomes.contains(ServerAddressSaveOutcome.Saved) }
         advanceUntilIdle()
@@ -747,8 +743,8 @@ class SettingViewModelTest {
         val viewModel = newViewModel(GatedStub { releaseResponse() }, sessionManager = session)
         val outcomes = mutableListOf<ServerAddressSaveOutcome>()
 
-        viewModel.saveServerAddress("192.168.9.10:8080") { outcomes += it }
-        viewModel.resetServerAddress { outcomes += it }
+        viewModel.dispatch(SettingIntent.SaveServerAddress("192.168.9.10:8080") { outcomes += it })
+        viewModel.dispatch(SettingIntent.ResetServerAddress { outcomes += it })
 
         awaitUntil("保存应完成") { outcomes.contains(ServerAddressSaveOutcome.Saved) }
         advanceUntilIdle()

@@ -1,7 +1,6 @@
 package com.ebook.me.repository
 
 import com.ebook.common.util.treeSize
-import com.xrn1997.common.mvvm.model.BaseModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -55,7 +54,7 @@ data class CacheEntry(
  */
 class CacheModel(
     private val cacheRoot: File,
-) : BaseModel() {
+) {
 
     /** 递归计算缓存根目录大小（字节） */
     suspend fun cacheSizeBytes(): Long = withContext(Dispatchers.IO) {

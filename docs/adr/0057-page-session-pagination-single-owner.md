@@ -1,6 +1,6 @@
 # 分页游标与信号时序收进 PageSession 单主
 
-Status: accepted
+Status: superseded by 0062
 
 两个翻页宿主（书评区 `BookCommentsViewModel`、分类选书 `ChoiceBookViewModel`）原先各在 ViewModel 裸字段里养一套分页状态机，「先停刷新再同步 hasMore」这类信号顺序靠调用点上的注释与记性维持。决定把游标、在途闸门与信号顺序收进 `lib_book_common` 的纯 JVM 会话 `PageSession`：宿主只把自己的「到底」判据算成 boolean 交进去，再按序 apply 会话返回的信号列表——与 [ADR-0048](0048-single-owner-derivation-extraction.md) 的「派生口径单一所有者化」同族。
 

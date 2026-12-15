@@ -6,7 +6,6 @@ import com.ebook.api.entity.UpdateUserRequest
 import com.ebook.api.service.user.AccountProfile
 import com.ebook.api.service.user.missingPayloadAs
 import com.ebook.me.R
-import com.xrn1997.common.mvvm.model.BaseModel
 import com.xrn1997.common.util.FileUtil
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -25,7 +24,7 @@ import javax.inject.Singleton
 class ModifyRepository @Inject constructor(
     private val application: Application,
     private val accountProfile: AccountProfile,
-) : BaseModel() {
+) {
 
     /**
      * 修改昵称

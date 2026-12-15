@@ -24,8 +24,8 @@ import org.robolectric.annotation.GraphicsMode
  *   要么让改密提交永远提示「密码未填写完整」；
  * - 登录页的预填邮箱：注册/重置成功都靠它把用户接住，取错 extra 键时页面照样渲染，只是永远空白。
  *
- * 校验文案（「邮箱不能为空」等）与提交在途不在这里断言：它们经 `sendToast` 与基类的 loading
- * 覆盖层给出，属 ViewModel 侧行为，不由屏幕状态承载。
+ * 校验文案（「邮箱不能为空」等）与提交在途不在这里断言：它们经 `LoginEffect.ShowToast` 与
+ * `LoginState.overlay` 的 loading 覆盖层给出，属 ViewModel 侧行为，不由屏幕状态承载。
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)

@@ -1,6 +1,5 @@
 package com.ebook.book.comments
 
-import androidx.test.core.app.ApplicationProvider
 import com.ebook.api.auth.SessionEventBus
 import com.ebook.api.auth.TokenRefresher
 import com.ebook.api.entity.Comment
@@ -11,7 +10,6 @@ import com.ebook.api.service.comment.CommentDataSource
 import com.ebook.api.utils.CoroutineAdapter
 import com.ebook.common.domain.UserSession
 import com.ebook.common.repository.CommentRepository
-import com.xrn1997.common.BaseApplication
 import com.xrn1997.common.di.TokenHolder
 import com.xrn1997.common.dto.RespDTO
 import kotlinx.coroutines.CompletableDeferred
@@ -30,25 +28,18 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
-import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
-import org.robolectric.annotation.Config
 
 /**
- * [BookCommentsViewModel] 的翻页接线测试（ADR-0057：游标与信号时序收进会话单主）。
+ * [BookCommentsViewModel] 的翻页接线测试（`PaginationController` + `RefreshController`）。
  *
- * 锁的不是判据（`mergeCommentPage` 由 `MergeCommentPageTest` 锁、会话本身由 `PageSessionTest` 锁），
- * 而是**这个宿主把会话接对了**：
- * - 起始页是 2——首屏走刷新（第 1 页），刷新后第一次触底必须向仓库要**第 2 页**；
+ * 锁的不是判据（`mergeCommentPage` 由 `MergeCommentPageTest` 锁）：
+ * - 刷新后游标是 2——首屏走刷新（第 1 页），刷新后第一次触底必须向仓库要**第 2 页**；
  *   要成第 1 页就是游标复位没接上，列表会原地打转；
- * - 在途闸门由会话给出——刷新成功后连点两下触底，只放行一笔第 2 页请求。
+ * - 在途闸门由控制器给出——刷新成功后连点两下触底，只放行一笔第 2 页请求。
  *
  * 跑法沿用仓内 VM 用例口径（`BookDetailViewModelSourceTest` 同款）：真 [CommentRepository] 配
  * 假 [CommentDataSource]，只把调度器挂 [mainDispatcher]，`advanceUntilIdle` 即可推进协程。
- * Robolectric 只为给 `BaseApplication.context` 一个真 Context（纯 JVM 下它是抛「Stub!」的桩）。
  */
-@RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
 class BookCommentsViewModelTest {
 
     private val mainDispatcher = StandardTestDispatcher()
@@ -56,7 +47,6 @@ class BookCommentsViewModelTest {
     @Before
     fun setUp() {
         Dispatchers.setMain(mainDispatcher)
-        BaseApplication.context = ApplicationProvider.getApplicationContext()
     }
 
     @After
@@ -88,20 +78,20 @@ class BookCommentsViewModelTest {
         val viewModel = viewModelWith(dataSource)
         dataSource.enqueue(fullPage(idStart = 1L))
 
-        viewModel.refreshData()
-        awaitUntil("刷新已落地、列表已回填") { viewModel.list.value.isNotEmpty() }
+        viewModel.dispatch(BookCommentsIntent.Refresh)
+        awaitUntil("刷新已落地、列表已回填") { viewModel.uiState.value.list.isNotEmpty() }
         assertEquals("首屏走刷新、固定要第 1 页", listOf(1), dataSource.requestedPages)
 
         dataSource.enqueue(fullPage(idStart = 21L))
-        viewModel.loadMore()
-        awaitUntil("第 2 页已落地、列表已追加") { viewModel.list.value.size == 2 * PAGE_SIZE }
+        viewModel.dispatch(BookCommentsIntent.LoadMore)
+        awaitUntil("第 2 页已落地、列表已追加") { viewModel.uiState.value.list.size == 2 * PAGE_SIZE }
 
         assertEquals(
-            "刷新成功后游标该复位到 startPage=2：取成第 1 页就是列表原地打转",
+            "刷新成功后游标该是第 2 页：取成第 1 页就是列表原地打转",
             listOf(1, 2),
             dataSource.requestedPages,
         )
-        assertEquals("刷新整表替换第 1 页、加载更多追加第 2 页，去重后共 40 条", 2 * PAGE_SIZE, viewModel.list.value.size)
+        assertEquals("刷新整表替换第 1 页、加载更多追加第 2 页，去重后共 40 条", 2 * PAGE_SIZE, viewModel.uiState.value.list.size)
     }
 
     @Test
@@ -110,26 +100,54 @@ class BookCommentsViewModelTest {
         val viewModel = viewModelWith(dataSource)
         dataSource.enqueue(fullPage(idStart = 1L))
 
-        viewModel.refreshData()
-        awaitUntil("刷新已落地、列表已回填") { viewModel.list.value.isNotEmpty() }
+        viewModel.dispatch(BookCommentsIntent.Refresh)
+        awaitUntil("刷新已落地、列表已回填") { viewModel.uiState.value.list.isNotEmpty() }
 
         // 只入队一笔第 2 页的应答：第二下若被闸门拦下，就取不到第二笔，removeFirst 不会炸
         dataSource.enqueue(fullPage(idStart = 21L))
         dataSource.gateNextCall()
-        viewModel.loadMore()
-        viewModel.loadMore()
+        viewModel.dispatch(BookCommentsIntent.LoadMore)
+        viewModel.dispatch(BookCommentsIntent.LoadMore)
         // 等第一笔第 2 页确实已抵达数据源（此刻它仍挂起在闸门上），第二下才真正落在它的在途窗口里
         awaitUntil("第一笔第 2 页请求已抵达数据源") { dataSource.requestedPages.contains(2) }
 
         assertEquals(
-            "第二下触底被会话闸门拦下：只该有一笔第 2 页请求在飞",
+            "第二下触底被分页闸门拦下：只该有一笔第 2 页请求在飞",
             listOf(1, 2),
             dataSource.requestedPages,
         )
 
         dataSource.release()
-        awaitUntil("释放后第 2 页落地、列表已追加") { viewModel.list.value.size == 2 * PAGE_SIZE }
-        assertEquals("释放后第 2 页落地，列表追加到 40 条", 2 * PAGE_SIZE, viewModel.list.value.size)
+        awaitUntil("释放后第 2 页落地、列表已追加") { viewModel.uiState.value.list.size == 2 * PAGE_SIZE }
+        assertEquals("释放后第 2 页落地，列表追加到 40 条", 2 * PAGE_SIZE, viewModel.uiState.value.list.size)
+    }
+
+    @Test
+    fun `刷新在途时删除成功会在收尾后补一轮刷新`() = runTest(mainDispatcher) {
+        val dataSource = FakeCommentDataSource()
+        val viewModel = viewModelWith(dataSource)
+        dataSource.enqueue(fullPage(idStart = 1L))
+
+        viewModel.dispatch(BookCommentsIntent.Refresh)
+        awaitUntil("首屏已回填") { viewModel.uiState.value.list.isNotEmpty() }
+
+        // 卡住第二次刷新，让删除发生在它的在途窗口里
+        dataSource.enqueue(fullPage(idStart = 21L))
+        dataSource.gateNextCall()
+        viewModel.dispatch(BookCommentsIntent.Refresh)
+        awaitUntil("第二次刷新已抵达数据源并挂起") { dataSource.requestedPages.size == 2 }
+
+        dataSource.enqueue(fullPage(idStart = 1L))
+        viewModel.dispatch(BookCommentsIntent.DeleteComment(1L))
+        awaitUntil("删除已成功入账") { dataSource.deletedIds == listOf(1L) }
+
+        dataSource.release()
+        awaitUntil("刷新收尾后补发删除引发的刷新") { dataSource.requestedPages.size == 3 }
+        assertEquals(
+            "删除发生在刷新在途期间，补刷新必须落地，否则行还在旧列表里",
+            listOf(1, 1, 1),
+            dataSource.requestedPages,
+        )
     }
 
     private fun viewModelWith(dataSource: CommentDataSource) = BookCommentsViewModel(
@@ -183,6 +201,7 @@ class BookCommentsViewModelTest {
 private class FakeCommentDataSource : CommentDataSource {
 
     val requestedPages = mutableListOf<Int>()
+    val deletedIds = mutableListOf<Long>()
 
     private val answers = ArrayDeque<RespDTO<CommentPage>>()
 
@@ -212,7 +231,10 @@ private class FakeCommentDataSource : CommentDataSource {
 
     override suspend fun addComment(comment: Comment): RespDTO<Comment> = unsupported()
 
-    override suspend fun deleteComment(id: Long): RespDTO<Unit> = unsupported()
+    override suspend fun deleteComment(id: Long): RespDTO<Unit> {
+        deletedIds += id
+        return RespDTO(code = "00000", error = "", data = Unit)
+    }
 
     override suspend fun getMyComments(page: Int, pageSize: Int): RespDTO<CommentPage> = unsupported()
 

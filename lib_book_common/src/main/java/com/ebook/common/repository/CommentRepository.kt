@@ -9,7 +9,6 @@ import com.ebook.common.domain.BookCommentPage
 import com.ebook.common.mapper.toApiComment
 import com.ebook.common.mapper.toBookComment
 import com.ebook.common.mapper.toBookCommentList
-import com.xrn1997.common.mvvm.model.BaseModel
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -17,7 +16,7 @@ import javax.inject.Singleton
 class CommentRepository @Inject constructor(
     private val dataSource: CommentDataSource,
     private val coroutineAdapter: CoroutineAdapter
-) : BaseModel() {
+) {
 
     /**
      * 删除评论（个人中心/书籍详情页，仅本人或管理员）。

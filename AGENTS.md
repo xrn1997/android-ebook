@@ -4,7 +4,7 @@
 
 ## 1. 项目概述
 
-安卓小说阅读器，100% Kotlin，MVVM，多模块 Gradle。界面全部 Jetpack Compose（含阅读器），异步统一 Kotlin Coroutines + Flow。应用**不内置任何书源**，书源由用户导入。
+安卓小说阅读器，100% Kotlin，MVI，多模块 Gradle。界面全部 Jetpack Compose（含阅读器），异步统一 Kotlin Coroutines + Flow。应用**不内置任何书源**，书源由用户导入。
 
 模块与依赖方向见 [`docs/architecture.md`](docs/architecture.md)；构建、测试与工具链见 [`docs/development.md`](docs/development.md)；领域术语见 [`CONTEXT.md`](CONTEXT.md)。
 
@@ -27,14 +27,14 @@ Windows PowerShell 用 `.\gradlew`；完整命令见 [`docs/development.md`](doc
 
 - 界面全部 Jetpack Compose；ViewBinding 与 XML 布局已移除，不再引入。异步只用 Coroutines + Flow；RxJava3 已移除，禁止重新引入。
 - 图片只用 Coil，日志只用 `com.xrn1997.common.util.Logger`，不要引入 Glide 或直接调用 `android.util.Log`。
-- 宿主只发语义结论，文案映射归页面（穷尽 `when`；带 cause 的失败档走 `reportFailure`，无 cause 的固定失败/半成功走 `sendToast`）；前向生效、不追溯存量。
+- 宿主只发语义结论，文案映射归页面（穷尽 `when`；带 cause 的失败档走 `reportFailure`，无 cause 的固定失败/半成功走 `UiEffect` 或页面 Toast）；前向生效、不追溯存量。
 - Compose 用 `MaterialTheme.colorScheme` 语义色；只有阅读器正文层用阅读背景主题。
 
 **模块与构建**
 
 - 提交态 `isModule` 必须是 `false`；临时单模块独立运行直接改 `gradle.properties`，调试完改回、不提交；不要用 `./gradlew -PisModule=true` 覆盖。
 - 功能模块只依赖 `lib_book_common`，互不依赖；跨模块导航用 TheRouter，服务经 `provider/` 暴露。页面需要宿主能力时用可空参数向下传，不用 `CompositionLocal` 或另开路由表达「切 Tab」。
-- 持有 ViewModel 的页面继承 `BaseMvvmActivity`，ViewModel 继承 `BaseViewModel`/`BaseRefreshViewModel` 并经 Hilt 注入；无 Model 门面用 `NoOpModel()`，不得直继 `androidx.lifecycle.ViewModel`。Compose 业务页面继承 lib_common 的 `BaseActivity`，不裸包 `MaterialTheme`。
+- 持有 ViewModel 的页面继承 `BaseMviComposeActivity`，ViewModel 继承 `MviViewModel` 并经 Hilt 注入，不得直继 `androidx.lifecycle.ViewModel`。纯展示 Compose 业务页面继承 lib_common 的 `BaseComposeActivity`，不裸包 `MaterialTheme`。
 - `Application` 上不许有 eager `@Inject` 字段；`:js` 进程会在 `super.onCreate()` 内完成字段注入，重对象经 `EntryPointAccessors` 在用到时取。
 - 依赖版本只走 `gradle/libs.versions.toml`，不硬编码；唯一例外是 `settings.gradle.kts` 的 foojay 插件版本。
 

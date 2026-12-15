@@ -27,7 +27,7 @@ lib_ebook_db      → Room 数据库实体和 DAO
 build-logic/      → 自定义 Gradle 约定插件（统一构建配置）
 ```
 
-`lib_common`（android-foundation）是仓库外的共享基类库。依赖方式以根 `settings.gradle.kts` 为事实源：注释 `includeBuild` 时走 Maven 中央坐标，启用时走 `lib-common-build` 迷你独立构建（`lib-common-build/settings.gradle.kts` 以相对路径定位 android-foundation 源码）。联动态不提交；本地改完 common 即切回 Maven 坐标。
+`lib_common`（android-foundation）是仓库外的共享基类库。根 `settings.gradle.kts` 默认使用 Maven 中央坐标，显式启用本地联调时通过 `lib-common-build` 替换该依赖，操作见[开发指南](development.md#lib_common-的本地联调)。
 
 ## 2. 模块化与跨模块协作
 
@@ -37,26 +37,24 @@ build-logic/      → 自定义 Gradle 约定插件（统一构建配置）
 - **module_book 按特性分包**：`comments` / `detail` / `download` / `importer` / `reader` / `shelf`；每个特性的页面、ViewModel、计划/策略与对应测试同包（跨屏渲染冒烟仍住 `preview`）。跨特性只走 Intent、路由或明确的跨包调用，不再用根包平铺 + 注释指路。
 - **独立运行宿主只有一份实现**：`debug-host/src/debug` 收 `BaseTestApplication`（路径替换/拦截扩展点）、`MockNetworkModule`（User/Comment/Release 全绑 mock）与 `DebugHostActivity`（主题、edge-to-edge、状态栏、双击退出）；约定插件只在 `isModule=true` 时把该目录并入各模块 main source set。各模块 `src/main/test/debug` 只留自己的 `TestApplication` 路由配置、`MainActivity` 首页入口与模块内桩页（如详情桩页、模拟登录页）。
 - **跨模块页面**：主 Tab 页面（书架/书城/我的）由 Provider 接口暴露 `@Composable () -> Unit`（非 Fragment），由 module_main 的 NavHost 直接组合；Provider 由 TheRouter 创建（非 Hilt），页面依赖经页面级 `@HiltViewModel` 注入。页面需要宿主提供的能力时，用**可空参数向下传**（宿主知道 Tab 路由、模块内不知道，独立运行态传 null 即降级不渲染），实例是 `IBookProvider.mainBookPage` 的 `onGoBookstore`；不要用 `CompositionLocal` 或另开 TheRouter 路由表达「切 Tab」。
-- **MVVM**：ViewModel 继承 lib_common 的 `BaseViewModel`/`BaseRefreshViewModel`，经 Hilt 构造注入。
-- **响应式编程**：统一 Kotlin Coroutines + Flow（`viewModelScope.launch`、`suspend` 函数）；RxJava3 依赖与代码引用已全部移除，**禁止重新引入**。事件总线是 SharedFlow（`ShelfRepository.bookShelfEvents`，ADR-0004；发布实现是 `BookRepository` 单例，事件面随写条目走、不复制，见 [ADR-0055](adr/0055-book-repository-narrow-faces.md)），已替代 RxBus。`initBaseViewObservable()` 是 lib_common 基类的历史钩子名（实现均为协程），与 RxJava 无关，新代码不要望文生义。
-- **Activity 基类**：Compose 业务页面统一继承 lib_common 的 `BaseActivity`（Compose 版）；例外场景（启动转场、模块独立运行的 test/debug 宿主）不继承基类的，必须自行对齐基类行为（主题、insets/沉浸式状态栏、状态覆盖层），以基类 KDoc 与现有宿主实现为准，禁止裸 `MaterialTheme` 造成配色分裂。
+- **MVI**：ViewModel 继承 lib_common 的 `MviViewModel<S, I, E>`，经 Hilt 构造注入（[ADR-0062](adr/0062-adapt-lib-common-mvi-architecture.md)）。
+- **响应式编程**：统一 Kotlin Coroutines + Flow（`viewModelScope.launch`、`suspend` 函数）；RxJava3 依赖与代码引用已全部移除，**禁止重新引入**。事件总线是 SharedFlow（`ShelfRepository.bookShelfEvents`，ADR-0004；发布实现是 `BookRepository` 单例，事件面随写条目走、不复制，见 [ADR-0055](adr/0055-book-repository-narrow-faces.md)），已替代 RxBus。
+- **Activity 基类**：Compose 业务页面统一继承 lib_common 的 `BaseComposeActivity` / `BaseMviComposeActivity`；例外场景（启动转场、模块独立运行的 test/debug 宿主）不继承基类的，必须自行对齐基类行为（主题、insets/沉浸式状态栏、状态覆盖层），以基类 KDoc 与现有宿主实现为准，禁止裸 `MaterialTheme` 造成配色分裂。
 
 ## 3. Compose 体系
 
 ### 3.1 基类与页面结构
 
-lib_common 还同时提供 ViewBinding 一族基类（服务它自己的旧下游），**本仓不使用**——勿据此新建页面，新页面一律走本节 Compose 体系。
+lib_common 0.5.0 统一提供基于 Compose 的 MVI 基类与状态控制器（[ADR-0062](adr/0062-adapt-lib-common-mvi-architecture.md)）。
 
 ```
-BaseActivity (Compose)
-  └── BaseMvvmActivity<VM : BaseViewModel<*>>
-        └── BaseMvvmRefreshActivity<VM>      (基于 RefreshableList)
+BaseComposeActivity
+  └── BaseMviComposeActivity<S : UiState, I : UiIntent, E : UiEffect, VM : MviViewModel<S, I, E>>
 ```
 
-- 抽象方法：`PageContent()` (Composable)；`initData()` 已有默认空实现，无数据页面无需覆写。
-- **持有 ViewModel 的页面必须继承 `BaseMvvmActivity`**（而非裸 `BaseActivity` + 手动 `by viewModels()`）：一次性命令通道（`sendToast`/`sendFinish`/`sendNavigate`）与 loading 覆盖层只由基类里的 `MvvmBinder` 消费，绑不上不报编译错、只会静默失效（命令堆积在 Channel 里随 ViewModel 销毁丢弃）——表现是「页面不弹提示、该关的页不关，返回栈里露出残留中间页」。
-- 状态通过 Compose `mutableStateOf` 管理。
-- 统一提供：Toolbar（`enableToolbar()` 开关、`showBackButton()` 返回箭头、`toolbarTitle` 标题）、状态栏 insets 自动处理（`enableFitsSystemWindows()` 开关）、加载/空态/网络错误覆盖层。
+- 抽象方法：`PageContent(state: S)` (Composable)；按需覆写 `handleEffect(effect: E)`（消费一次性副作用）与 `MviViewModel.onFirstLoad()`（页面附着后仅执行一次的初始化加载）。
+- **持有 ViewModel 的页面必须继承 `BaseMviComposeActivity`**（而非裸 `BaseComposeActivity` + 手动 `by viewModels()`）：基类通过 `collectAsStateWithLifecycle` 收集 `uiState`、通过 `CollectSideEffect` 收集 `effect`、并托管 `onPageAttached()` 触发 `onFirstLoad()`。独立嵌入或底部导航 Tab 页使用 `hiltViewModel()` 配合 `CollectSideEffect` 与 `RefreshController` / `PaginationController` / `OverlayContainer`。
+- 统一提供：Toolbar（`enableToolbar()` 开关、`showBackButton()` 返回箭头、`toolbarTitle` 标题）、状态栏 insets 自动处理（`enableFitsSystemWindows()` 开关）、覆盖层容器（`OverlayContainer` 承载加载/空态/网络错误覆盖层）。
 
 ### 3.2 主题与阅读器两层口径
 
@@ -72,25 +70,21 @@ BaseActivity (Compose)
 ### 3.3 Hilt 与 Application
 
 ```kotlin
-@Singleton
-class XxxModel @Inject constructor(
-    private val repository: XxxRepository,
-) : BaseModel()
-
 @HiltViewModel
 class XxxViewModel @Inject constructor(
-    model: XxxModel,
-) : BaseViewModel<XxxModel>(model)
+    private val repository: XxxRepository,
+) : MviViewModel<XxxState, XxxIntent, XxxEffect>(XxxState())
 
 @AndroidEntryPoint
-class XxxActivity : BaseMvvmActivity<XxxViewModel>() {
+class XxxActivity : BaseMviComposeActivity<XxxState, XxxIntent, XxxEffect, XxxViewModel>() {
     override val viewModel: XxxViewModel by viewModels()
-    // override fun PageContent() { ... }  // Compose 体系
+    // override fun PageContent(state: XxxState) { ... }
+    // override suspend fun handleEffect(effect: XxxEffect) { ... }
 }
 ```
 
-- **无 Model 门面的 ViewModel 用 `NoOpModel` 占位**：纯展示页（依赖直接注入多个仓库、无一次性命令需求）仍须继承 `BaseViewModel`，Model 位传 lib_common 的 `NoOpModel()`（实例：`MePageViewModel`），**不得直继 `androidx.lifecycle.ViewModel`**——否则全仓 VM 基类约定出现例外，后续接 `BaseMvvmActivity`/命令通道时要连带改页面。子类状态流命名避开基类的 `uiState`（覆盖层专用），沿用 `meState`/`detailState`/`cacheState` 这类「页面名 + State」。
-- **Application 上不许有 eager `@Inject` 字段**：`:js` 沙箱进程里框架仍会实例化 `Application`（`ActivityThread` 在隔离进程只跳过少数几步、不跳过 `makeApplicationInner`），而进程门写在 `super.onCreate()` **之后**、Hilt 的字段注入发生在 `super.onCreate()` **里面**——加一个注入字段等于把门挪到注入之前，沙箱进程起来即崩，且崩的现场藏在 binder 连接超时里。需要重对象就经 `EntryPointAccessors` 在用到那一刻取（`MyApplication` 的 `ContentStoreEntryPoint`、`BookApplication` 的 `ThemeModeManagerEntryPoint` 同法）。进程门本身两处都要有：`BookApplication` 与 `MyApplication`（`SandboxProcess.isInIsolatedProcess`），漏一处就是给一个读不到本应用数据目录的进程装配主题与仓库。
+- **纯依赖注入、无 Model 基类约束**：Repository 不再继承任何基类，ViewModel 直接注入所需 Repository 或窄面并继承 `MviViewModel<S, I, E>`（**不得直继 `androidx.lifecycle.ViewModel`**）。共享 ViewModel 若需区分「仅读状态（如角标计数）」与「页面首次加载」（如 `DownloadManageViewModel`），把页面级拉取收进 `onFirstLoad()`。
+- **Application 上不许有 eager `@Inject` 字段**：`:js` 沙箱进程里框架仍会实例化 `Application`（`ActivityThread` 在隔离进程只跳过少数几步、不跳过 `makeApplicationInner`），而进程门写在 `super.onCreate()` **之后**、Hilt 的字段注入发生在 `super.onCreate()` **里面**——加一个注入字段等于把门挪到注入之前，沙箱进程起来即崩，且崩的现场藏在 binder 连接超时里。需要重对象就经 `EntryPointAccessors` 在用到那一刻取（`MyApplication` 的 `ContentStoreEntryPoint`、`BookApplication` 的 `ThemeModeManagerEntryPoint` 同法）。`SPUtil.init(applicationContext)` 也必须在 `:js` 进程门**之后**调用（`BookApplication.requireApplication()` 替代已移除的静态 `BaseApplication.context`）。进程门本身两处都要有：`BookApplication` 与 `MyApplication`（`SandboxProcess.isInIsolatedProcess`），漏一处就是给一个读不到本应用数据目录的进程装配主题与仓库。
 
 ### 3.4 无状态根与预览
 
@@ -103,10 +97,10 @@ class XxxActivity : BaseMvvmActivity<XxxViewModel>() {
 
 ### 3.5 一次性结论与文案分层
 
-宿主（ViewModel / 控制器）只发**语义结论**，不取字符串资源：结论类型只带语义、数字，以及需要上报的失败档所带的 cause；页面用**不带 `else` 的 `when`** 映射成句子。页面文案优先进 `strings.xml`；通用失败沿用异常自带的用户可读消息，取不到才用资源兜底（这一档不随语言切换）。承载件是 `lib_book_common` 的 `SingleNoticeSlot`——StateFlow 让页面重建后仍能读到未消费的结论；相等值（含同一实例）在 `consume()` 之前重复 emit 会被判等吞掉，所以页面展示后必须立即消费。
+宿主（ViewModel / 控制器）只发**语义结论**，不取字符串资源：结论类型只带语义、数字，以及需要上报的失败档所带的 cause；页面用**不带 `else` 的 `when`** 映射成句子。页面文案优先进 `strings.xml`；通用失败沿用异常自带的用户可读消息，取不到才用资源兜底（这一档不随语言切换）。承载件是各 MVI 宿主的 `UiEffect` 通道（`sendEffect` 发出、`BaseMviComposeActivity.handleEffect` / `CollectSideEffect` 消费；非动态文案亦可用 `UiText.Res`），取代了随 0.5.0 MVI 迁移退场的 `SingleNoticeSlot`（[ADR-0062](adr/0062-adapt-lib-common-mvi-architecture.md)）。
 
 - 采用本约定的宿主：`FindNotice`（搜索页与分类选书页共用 `findNoticeText`）、`BookDetailNotice`、`EditBookNotice`、`DownloadCenterNotice`、阅读器滚屏边界的 `ScrollEdge`。句子只在页面那一处拼，新增一档结论时映射处编译不过。
-- 带 cause 的失败档走共享的 `reportFailure(cause, 文案)`（ADR-0025）：会话过期由它只记日志、不重复提示；无 cause 的固定失败/半成功（`AddShelfFailed` / `RemoveShelfFailed` / `MigrateFailed`）与非失败回显（追加章数、保存成功、启动受限）走基类 `sendToast` 或页面 Toast，不进失败上报。
+- 带 cause 的失败档走共享的 `reportFailure(tag, cause, 文案) { ... }`（ADR-0025）：会话过期由它只记日志、不重复提示；无 cause 的固定失败/半成功（`AddShelfFailed` / `RemoveShelfFailed` / `MigrateFailed`）与非失败回显（追加章数、保存成功、启动受限）走 `UiEffect` 或页面 Toast，不进失败上报。
 - 约定**前向生效、不追溯**：新宿主与新改动照此写；存量 `context.getString` 在各自下次被改动时迁移。与本约定相关的点名存量（不穷举）：`DownloadRepository.startDownload` 在启动被拒时直接弹 `download_start_restricted`，`ReaderPager` 的同款边界文案仍由翻页控制器直取资源。为什么这样切见 [ADR-0061](adr/0061-semantic-notice-layering.md)。
 
 ## 4. 数据与存储
@@ -120,7 +114,7 @@ class XxxActivity : BaseMvvmActivity<XxxViewModel>() {
 
 **写「一个书架条目」的四张表一律收在同一笔写事务里**（由 `ShelfEntryStore` 的 `add`/`replaceRows`/`appendTailAndRemove` 经 `WriteTransactionRunner` 落地；`BookRepository` 的加书架、换源、导入与智能合并都委托它，事件在事务返回后才发）：逐张提交会留出窗口，让并发读方 `getAllBooksWithDetails` 看到「书架行已在、章节还没写完」的半截条目，而它把「取不到 `book_info`」的行当孤立记录**删掉**——半截状态不只被读到，还会被写实。该不变量由 `ShelfEntryStoreTest` 与 `BookRepositoryTest` 的 `addToShelf 把整个条目收进一次写事务并在提交后才发事件` 在纯 JVM 侧锁住。
 
-- **阅读进度不是新条目**：`saveProgress` 只更新已存在的 `book_shelf` 行；未加书架先读不写库（否则会造出没有 `book_info` 的半行，被书架读面带成「在架」并留下孤儿），在阅读器里点加书架时由 `ReaderSession` 用实时位置整笔写入。孤立条目的对账由 `ShelfEntryStore.deleteOrphan` 删四表，不只删 `book_shelf`。
+- **阅读进度不是新条目**：`saveProgress` 只更新已存在的 `book_shelf` 行的章节、页码和最后阅读时间。匹配名和作者由 `updateMatchMeta` 单独更新，事务提交后发 `MatchMetaUpdated` 触发书架重读，即使评论键等价也刷新；未加书架先读不写库（否则会造出没有 `book_info` 的半行，被书架读面带成「在架」并留下孤儿），在阅读器里点加书架时由 `ReaderSession` 用实时位置整笔写入。孤立条目的对账由 `ShelfEntryStore.deleteOrphan` 删四表，不只删 `book_shelf`。
 - **「取源建条目」（按 `tag` 取 parser、拉详情与目录）与「新条目必带 `book_info`」的守卫收在单一主人 `ShelfEntryFetcher`**：加书架（`BookShelfManager.addFromSearch`）与换源（`BookRepository.switchSource`）共用它，守卫置于任何写之前（parser 脏返回 = 一行不写）；四表落库仍归 `ShelfEntryStore` 的同一笔写事务（[ADR-0054](adr/0054-shelf-entry-builder-single-owner.md)）。
 - **书架仓库按调用方切四个窄面**：`ShelfRepository`（条目读写/进度/换源/书架事件）、`ContentReader`（正文读取）、`ChapterTocSync`（目录重抓与追加）、`CommentKeys`（`book_group` 读并集/写主键/修键），生产注入点只注实际用到的面；四面 `@Binds @Singleton` 到同一个 `BookRepository`，聚合类型只留给测试与启动对账（`reconcileContentStore` 不进任何面）（[ADR-0055](adr/0055-book-repository-narrow-faces.md)）。
 
@@ -218,7 +212,7 @@ class XxxActivity : BaseMvvmActivity<XxxViewModel>() {
 - **逐页走**的机制收在 `PageWalker`（回环守卫、页数/条目上限、可选「零新增即停」）；四条链路只注入「下一页怎么算、何时停」。原生正文仍用 `ChapterPageMatcher`、脚本仍用 `ScriptPageChain`，判定函数**不合并**（规格 §7.3/§12），`PageWalkerTest` 锁机制，各链测试锁语义。
 - 正文分页跟进（多页拼接）的判定基准是**目录页给出的原始章节 URL**（不对入口剥后缀），只对「下一页」候选链接剥一次分页后缀再比。对入口也剥离会让「章节号写在连字符后」的站点剥后同形而**串章**（一路跟进后续章节直到页数上限，正文错乱 + 数十次冗余请求）；「第 1 页也带后缀」的站点与此结构同形、无法靠 URL 区分，取舍是**宁漏页不串章**。边界形态由 `ChapterPageMatcherTest` 锁死。
 - 列表分页（分类页/搜索页 URL 模板）的模板**必须带 `{{page}}`**，否则「加载更多」每页都在请求同一个首页；页码换算与渲染统一走 `JsoupBookParser` 的 `ListPageUrl`（它把以 `/{{page}}` 结尾的模板在首页裁掉页码段——裸路径首页 `/xuanhuan/1` 是 404），取首页也必须经它。判「到底」不能只看空页：**越界页会以 HTTP 200 重复返回首页书目**（软 404），追加页一律按 `noteUrl` 去重、无新条目即置 `hasMore=false`——列表页以 `noteUrl` 作 item key，重复条目直接抛异常。形态由 `ListPageUrlTest` 与 `BookPageMergeTest` 锁死。
-- **列表页的翻页游标、在途闸门与刷新/加载信号的先后只有一个主人：`lib_book_common` 的 `PageSession`**（纯 JVM，[ADR-0057](adr/0057-page-session-pagination-single-owner.md)）。宿主只把各自的「到底」判据算成 boolean 交进去（书评区 = 服务端 `page.hasMore`、分类页 = `mergeBookPage` 非 null），再按序 apply 会话返回的 `PageSignal`——`onRefreshResult` 返回 `[StopRefresh, HasMore]` 的顺序承重（基类状态机在收到刷新结束信号时会自动复位 hasMore，显式结论必须后到才能覆盖复位值），会话把它锁在类型返回值上而不是靠调用点记得。`PageSessionTest` 锁协议，两宿主的接线由 `BookCommentsViewModelTest` 与 `ChoiceBookViewModelTest` 锁住；两个纯合并函数（`mergeCommentPage`/`mergeBookPage`）留在宿主不动。
+- **列表页的翻页游标、在途闸门与刷新/加载状态由 `lib_common` 的 `PaginationController` 与 `RefreshController` 收口**（[ADR-0062](adr/0062-adapt-lib-common-mvi-architecture.md) 取代 [ADR-0057](adr/0057-page-session-pagination-single-owner.md)）。书评区（`BookCommentsViewModel`，`PaginationController(initialPage = 1)`）与分类选书（`ChoiceBookViewModel`）各自持有一组控制器，只把「到底」判据算成 `hasMore` boolean 交给控制器（书评区 = 服务端 `page.hasMore`、分类页 = `mergeBookPage` 非 null）；`SearchViewModel` 与 `LibraryViewModel` 同切 `RefreshController`（其中 `SearchViewModel` 的首轮/换词经 `requestRefresh` 起轮、结束时用 `finishRefreshSuccess(...)` 收尾）。接线由纯 JVM 的 `BookCommentsViewModelTest` 与（仍用 Robolectric 跑真实 IO 轮询的）`ChoiceBookViewModelTest` 锁住；两个纯合并函数（`mergeCommentPage`/`mergeBookPage`）留在宿主不动。
 - **页内相对链接一律按当前页落位**：原生五面（搜索结果页、分类列表页含「加载更多」、详情页、目录页、正文章页）都以**本次请求的那一页**为基准，语义的事实源是规格 §6.5；基准为何归当前页、以及存量条目 `content_ref` 从此对不上而停更的后果见 [ADR-0027](adr/0027-source-pagination-boundary.md)。URL **规则串**（`searchUrl`/`discoverUrl`）此刻没有「当前页」，非绝对形态按源根拼（`BookSourceNetwork.absoluteUrl`），但形态判据与 join 前三条对齐。**点段折叠不做**：`../x.html` 按拼接原样保留，请求侧 `HttpUrl` 归一化后页面取得到，代价是 `content_ref` 存未归一串——补折叠会让当前正常追更的存量条目按新键重解析、多出一批停更，故不做（ADR-0027 权衡末条）。由 `JsoupBookParserTest`（搜索/分类含「加载更多」、详情、正文下一页）与 `TocPagerTest`（章节链接、查询串基准、空白、无路径与点段形态）锁住。
 
 ### 6.6 书库缓存
@@ -242,13 +236,13 @@ class XxxActivity : BaseMvvmActivity<XxxViewModel>() {
 - **批次循环与终态判定收在 `DownloadBatchLoop`**：取篇、跑章、跳过计数、章间隔与「跑空 / 只剩暂停书 / 被用户打断」三分只在那一处；`skippedCount` 是循环侧的事实，Service 收尾时只读它。`DownloadBatchLoopTest` 锁空队列、只剩暂停书、runner 暂停、跳过计数、打断与孤儿清理顺序（[ADR-0049](adr/0049-download-batch-loop-ownership.md)）。
 - **单章执行收在 `DownloadRunner`**：缓存命中、强刷删章、空正文判失败、重试耗尽出队与暂停中断不出队都在这里；`DownloadService` 只保留前台生命周期、通知、Intent 分派与按结局收尾。runner 之外逃出的意外异常也停在暂停态、不删任务（不把「没抓成」静默成跳过）。`DownloadRunnerTest` 锁住「失败耗尽出队、暂停不出队」，`DownloadBatchTest` 锁候选域、暂停跳过与孤儿清理。
 - **下载中心的选章计划收在 `ChapterSelectionPlan.kt`**：预勾选窗口由 `initialChapterSelection` 给出；未缓存集、确认任务、跳过数与书头三态动作由 `planChapterDownload` 一处算出；`DownloadManageViewModel` 与 `ChapterDownloadSheet` 消费同一份结果，`DownloadBatch` 仍是队列策略的唯一主人。`ChapterSelectionPlanTest` 锁计划本身，`ChapterSelectionTest` 锁三态与区间的纯逻辑（[ADR-0048](adr/0048-single-owner-derivation-extraction.md)）。
-- **下载中心的焦点章派生与刷新编排收在 `DownloadCenterSession`**：一级卡片与二级选章同读 `activeChapter(tasks)` 一处算出焦点章，服务结局→该刷哪几面由 `onDownloadState` 返回、`confirmDownload` 的暂停/排队乐观回显由 `optimisticEnqueue` 定义；宿主 ViewModel 只接线，`DownloadCenterScreen` 不持有 `when (DownloadState)` 编排（编排只在 ViewModel），「某本书算不算暂停」的真值源仍是 `paused_book` 表（[ADR-0060](adr/0060-download-center-session-single-owner.md)）。
+- **下载中心的焦点章派生与刷新编排收在 `DownloadCenterSession`**：一级卡片与二级选章同读 `activeChapter(tasks)` 一处算出焦点章，服务结局→该刷哪几面由 `onDownloadState` 返回、`confirmDownload` 的暂停/排队乐观回显由 `optimisticEnqueue` 定义；宿主 ViewModel 只接线，下载中心页（`DownloadManageActivity`）不持有 `when (DownloadState)` 编排（编排只在 ViewModel），「某本书算不算暂停」的真值源仍是 `paused_book` 表（[ADR-0060](adr/0060-download-center-session-single-owner.md)）。
 
 下载中心的当前交互（一级按书任务列表、二级选章、按书暂停/继续）与目录定位解耦见 ADR-0034/0035/0036；实现细节以对应页面代码与 KDoc 为准。
 
 ## 8. 阅读器
 
-- **阅读位置只有一个主人：`ReaderSession`**（由 `BookReadViewModel` 持有，页面经 `readerState` 读）。它持有打开时的书架快照、实时 `(chapterIndex, pageIndex)`，并派生章名、章数、滑条值，同时落定 `inShelf`/`shelfChecked`；追更（末章判定、`tag` 归属门、单飞、回读目录整体替换）与换源后的整行收下（`adoptAfterSourceSwitch`）都在会话里完成，书与目录不在页面另存第二份。**阅读会话标记（「上次死在读哪本书」）的写入也在会话内**：三个收书入口经 `ReaderSessionGateway.markReading` 写 `ReaderResumeStore`，页面只在正常退出时清标记，不再各自补记——漏写一处的症状是异常关闭后恢复到上一本书。`ReadBookActivity` 只收集 `readerState` 并组合、接线各控制器，控制器把新位置写回会话。`ReaderSessionTest` 锁会话的位置所有权、保存内容（未 adopt 空转）、追更门、换源收下与标记写入，`ReadingProgressFlowTest` 走真 Room 保住端到端口径（[ADR-0048](adr/0048-single-owner-derivation-extraction.md)）。
+- **阅读位置只有一个主人：`ReaderSession`**（由 `BookReadViewModel` 持有，并把不可变快照作为 `BookReadState` 暴露在 `uiState`）。会话持有打开时的书架快照、实时 `(chapterIndex, pageIndex)`，并派生章名、章数、滑条值，同时落定 `inShelf`/`shelfChecked`；追更（末章判定、`tag` 归属门、单飞、回读目录整体替换）与换源后的整行收下（`adoptAfterSourceSwitch`）都在会话里完成，书与目录不在页面另存第二份。**阅读会话标记（「上次死在读哪本书」）的写入也在会话内**：三个收书入口经 `ReaderSessionGateway.markReading` 写 `ReaderResumeStore`，页面只在正常退出时清标记，不再各自补记——漏写一处的症状是异常关闭后恢复到上一本书。`ReadBookActivity` 只读 `uiState`、只发 `BookReadIntent`，不再直接访问会话或另挂状态流；正文读取与章节标题等只读动作由 ViewModel 的代转方法提供。`ReaderSessionTest` 锁会话的位置所有权、保存内容（未 adopt 空转）、追更门、换源收下与标记写入，`ReadingProgressFlowTest` 走真 Room 保住端到端口径（[ADR-0048](adr/0048-single-owner-derivation-extraction.md)）。
 - **分页与导航是会话之上的适配层**：`ReaderPagination` 仍是视口测量、整章排版缓存与页切片的唯一状态机，`ReaderNavigation` 仍是模式路由与单进度出口，两个 `ReaderTurnController` 仍是它们的适配器；三者都不持有书架快照、也不各自持久化进度——控制器只保留渲染几何（当前页键 / 锚点），交互位置的变化由控制器发起、经同一 `onProgress` 交回会话，会话才是持久化的主人，下文列出的不变量不变。
 - **翻页方式有两种且共用分块链**（左右翻页 / 上下滚屏，导航判据 `ReaderTurnMode`、持久化索引 `turnModeIndex`）：两者都由同一条排版分块链给出「第 N 屏的正文」，差别只在容器（三页窗口 + 横向拖拽 / **跨章连续**的竖向列表，章界只有一个标题项、没有「上一章/下一章」链接），故进度口径同为「章内第几屏」、`dur_chapter_page` 语义不变。
 - **分页状态机收在 `ReaderPagination`**：视口测量、整章排版缓存、页切片与按行换算都在这一处；`ReadBookActivity` 只把 Compose 测到的视口交进来。**装页组合收在 `ReaderPageLoader`**：取正文、后台分页、哨兵页码解析、切片与失败分档（书源失效经 `reportFailure` 开口、其余静默降级、取消原样上抛）只在那一处，`loadPage` 只委托它。`ReaderPaginationTest` 锁状态与切片边界，`ReaderPageLoaderTest` 锁失败分档。

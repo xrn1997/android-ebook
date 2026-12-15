@@ -1,21 +1,19 @@
 package com.ebook.me.mvvm.viewmodel
 
-import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.viewModelScope
 import com.ebook.common.repository.ProfileRepository
 import com.ebook.common.util.reportFailure
-import com.ebook.common.util.userMessage
 import com.ebook.me.R
 import com.ebook.me.repository.ModifyRepository
-import com.xrn1997.common.mvvm.viewmodel.BaseViewModel
-import com.xrn1997.common.mvvm.viewmodel.Overlay
+import com.xrn1997.common.mvi.MviViewModel
+import com.xrn1997.common.mvi.Overlay
+import com.xrn1997.common.mvi.OverlayState
+import com.xrn1997.common.mvi.UiEffect
+import com.xrn1997.common.mvi.UiIntent
+import com.xrn1997.common.mvi.UiText
 import dagger.hilt.android.lifecycle.HiltViewModel
-import dagger.hilt.android.qualifiers.ApplicationContext
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -32,32 +30,56 @@ data class ProfileDisplayState(
     val avatarUrl: String = "",
 )
 
+/** 编辑资料页 / 修改昵称页 MVI 状态。 */
+data class ModifyState(
+    val profile: ProfileDisplayState = ProfileDisplayState(),
+    override val overlay: Overlay = Overlay.None,
+) : OverlayState
+
+/** 编辑资料页 / 修改昵称页用户意图。 */
+sealed interface ModifyIntent : UiIntent {
+    data class UpdateNickname(val name: String) : ModifyIntent
+    data class UpdateProfilePhoto(val uri: Uri) : ModifyIntent
+}
+
+/** 编辑资料页 / 修改昵称页一次性副作用。 */
+sealed interface ModifyEffect : UiEffect {
+    data class ShowToast(val text: UiText) : ModifyEffect
+    data object Finish : ModifyEffect
+}
+
 /**
  * 编辑资料 ViewModel：昵称/头像修改（编辑资料页与修改昵称页共用）。
  *
- * 资料展示经 [profileState] 单一流驱动（[ProfileRepository] 为主源），
- * 修改成功后更新资料流，页面自动刷新；成败提示经基类 sendToast 下发（VM 注入
- * Application Context 解析文案资源），失败一律走共享的
- * [com.ebook.common.util.reportFailure]——会话过期已在网络层全局处置，那条路径只记日志不重复提示。
+ * 资料展示经 [ModifyState.profile] 驱动（[ProfileRepository] 为主源），
+ * 修改成功后更新资料流，页面自动刷新；成败提示经 [ModifyEffect.ShowToast] 下发，
+ * 失败一律走共享的 [reportFailure]——会话过期已在网络层全局处置，那条路径只记日志不重复提示。
  */
 @HiltViewModel
 class ModifyViewModel @Inject constructor(
-    @ApplicationContext private val context: Context,
     private val modifyRepository: ModifyRepository,
     private val profileRepository: ProfileRepository,
-) : BaseViewModel<ModifyRepository>(modifyRepository) {
+) : MviViewModel<ModifyState, ModifyIntent, ModifyEffect>(ModifyState()) {
 
-    /** 昵称/头像展示流：修改成功后经 ProfileRepository 更新自动刷新 */
-    val profileState: StateFlow<ProfileDisplayState> = combine(
-        profileRepository.nickname,
-        profileRepository.pictureUrl,
-    ) { nickname, pictureUrl ->
-        ProfileDisplayState(nickname = nickname, avatarUrl = pictureUrl)
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = ProfileDisplayState(),
-    )
+    init {
+        viewModelScope.launch {
+            combine(
+                profileRepository.nickname,
+                profileRepository.pictureUrl,
+            ) { nickname, pictureUrl ->
+                ProfileDisplayState(nickname = nickname, avatarUrl = pictureUrl)
+            }.collect { profile ->
+                setState { copy(profile = profile) }
+            }
+        }
+    }
+
+    override fun handleIntent(intent: ModifyIntent) {
+        when (intent) {
+            is ModifyIntent.UpdateNickname -> modifyNickname(intent.name)
+            is ModifyIntent.UpdateProfilePhoto -> modifyProfilePhoto(intent.uri)
+        }
+    }
 
     /**
      * 提交在途闸门：昵称与头像两条修改共用一道。
@@ -71,23 +93,25 @@ class ModifyViewModel @Inject constructor(
      * 修改昵称
      *
      * 与 [modifyProfilePhoto] 同构：闸门 → [Overlay.Loading] → 结果分流 → finally 复位。
-     * 修复前这里既无等待态也无闸门——慢网下点下去像没反应，连点会发两次 PUT、弹两次提示，
-     * 而第二次 `sendFinish` 只是空转。
      */
-    fun modifyNickname(name: String) {
+    private fun modifyNickname(name: String) {
         if (submitInProgress) return
         submitInProgress = true
         viewModelScope.launch {
-            updateOverlay(Overlay.Loading)
+            setState { copy(overlay = Overlay.Loading) }
             try {
                 val result = modifyRepository.modifyNickname(name)
                 result.onSuccess {
-                    sendToast(context.getString(R.string.modify_nickname_success))
                     profileRepository.updateNickname(name)
-                    sendFinish()
-                }.onFailure { reportFailure(it) }
+                    sendEffect(ModifyEffect.ShowToast(UiText.Res(R.string.modify_nickname_success)))
+                    sendEffect(ModifyEffect.Finish)
+                }.onFailure { throwable ->
+                    reportFailure(TAG, throwable) { msg ->
+                        sendEffect(ModifyEffect.ShowToast(UiText.Raw(msg)))
+                    }
+                }
             } finally {
-                updateOverlay(Overlay.None)
+                setState { copy(overlay = Overlay.None) }
                 submitInProgress = false
             }
         }
@@ -98,27 +122,26 @@ class ModifyViewModel @Inject constructor(
      *
      * @param uri 图片路径
      */
-    fun modifyProfilePhoto(uri: Uri) {
+    private fun modifyProfilePhoto(uri: Uri) {
         if (submitInProgress) return
         submitInProgress = true
         viewModelScope.launch {
-            updateOverlay(Overlay.Loading)
+            setState { copy(overlay = Overlay.Loading) }
             try {
                 val result = modifyRepository.modifyProfilePhoto(uri)
                 result.onSuccess { url ->
-                    sendToast(context.getString(R.string.modify_avatar_success))
+                    sendEffect(ModifyEffect.ShowToast(UiText.Res(R.string.modify_avatar_success)))
                     if (url.isNotEmpty()) {
                         profileRepository.updatePicture(url)
                     }
                 }.onFailure { exception ->
                     // 固定前缀（上传头像失败：）走资源，动态错误文案经 %1$s 注入
-                    reportFailure(
-                        exception,
-                        context.getString(R.string.modify_avatar_failed, exception.userMessage()),
-                    )
+                    reportFailure(TAG, exception) { msg ->
+                        sendEffect(ModifyEffect.ShowToast(UiText.Res(R.string.modify_avatar_failed, msg)))
+                    }
                 }
             } finally {
-                updateOverlay(Overlay.None)
+                setState { copy(overlay = Overlay.None) }
                 submitInProgress = false
             }
         }

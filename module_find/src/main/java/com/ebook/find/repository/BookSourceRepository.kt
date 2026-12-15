@@ -8,7 +8,6 @@ import com.ebook.db.entity.SearchBookEntity
 import com.ebook.find.entity.BookType
 import com.ebook.source.analyze.BookParser
 import com.ebook.source.analyze.BookSourceNotFoundException
-import com.xrn1997.common.mvvm.model.BaseModel
 import com.xrn1997.common.util.Logger
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -56,7 +55,7 @@ enum class LibraryLoadPolicy {
 class BookSourceRepository @Inject constructor(
     private val sourceResolver: SourceResolver,
     private val libraryDiskCache: LibraryDiskCache,
-) : BaseModel() {
+) {
 
     /**
      * 书库缓存的有效期。
@@ -66,6 +65,7 @@ class BookSourceRepository @Inject constructor(
      * 「请求克制」之间取中。调整它不需要迁移（只是改年龄判据），嫌数据旧还可以下拉强刷。
      */
     private companion object {
+        private const val TAG = "BookSourceRepository"
         private const val LIBRARY_CACHE_TTL_MILLIS: Long = 6L * 60 * 60 * 1000
     }
 

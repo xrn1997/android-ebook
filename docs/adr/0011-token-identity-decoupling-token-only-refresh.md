@@ -29,7 +29,7 @@ Status: accepted
 
 - `lib_book_common`：`UserSessionManager`/`AndroidUserSessionManager` 增 `rotateCredentials`；`SessionTokenRefresher` 改用之并移除 `toUserSession` 依赖。
 - `lib_ebook_api`：`CoroutineAdapter` 增 `SessionExpiredException`（`isSessionExpiredHandled()` 是其识别入口，留在网络层的 companion 上——它是网络层产物，被谁消费不改变归属）；过期路径只发事件 + Logger。
-- `lib_book_common`：失败上报收口成一个扩展函数 `reportFailure`（内部判过期标记：过期只记日志、其余经基类命令通道弹提示），调用点一律写它。**不得**在各 ViewModel 的 `onFailure` 里手写 `isSessionExpiredHandled` 分支——那条不变量一旦被抄成八份就会各自写歪（文案取法已开始分叉），收口存在的意义就是让它只有一处。
+- `lib_book_common`：失败上报收口成顶层函数 `reportFailure`（内部判过期标记：过期只记日志、其余经调用方回调弹提示），调用点一律写它。**不得**在各 ViewModel 的 `onFailure` 里手写 `isSessionExpiredHandled` 分支——那条不变量一旦被抄成八份就会各自写歪（文案取法已开始分叉），收口存在的意义就是让它只有一处。
 - mock 资产：`user_refresh_token.json` 去掉 `user`。
 - 测试：`UserSessionManagerTest` 增 `rotateCredentials` 身份保留/未登录 no-op 用例；`FakeUserSessionManager` 实现并记录轮换。
 - ebook-server：`Refresh` 改返回纯凭证载荷，登录保持 `TokenPair`（带 user）；服务端并在其刷新接口契约文档中补述「refresh 仅凭证」。

@@ -12,27 +12,56 @@ import com.ebook.find.repository.SearchHistoryRepository
 import com.ebook.find.search.AggregationSession
 import com.ebook.find.search.SearchProgress
 import com.ebook.source.analyze.AggregateSearchEvent
-import com.xrn1997.common.mvvm.viewmodel.BaseRefreshViewModel
-import com.xrn1997.common.mvvm.viewmodel.Overlay
+import com.xrn1997.common.mvi.MviViewModel
+import com.xrn1997.common.mvi.Overlay
+import com.xrn1997.common.mvi.OverlayState
+import com.xrn1997.common.mvi.UiEffect
+import com.xrn1997.common.mvi.UiIntent
+import com.xrn1997.common.mvi.refresh.RefreshController
+import com.xrn1997.common.mvi.refresh.RefreshSnapshot
 import com.xrn1997.common.util.Logger
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import javax.inject.Inject
+
+/** 搜索页 MVI 状态。 */
+data class SearchState(
+    val list: List<SearchBookEntity> = emptyList(),
+    val searchProgress: SearchProgress = SearchProgress(),
+    val historyList: List<SearchHistoryEntity> = emptyList(),
+    val refresh: RefreshSnapshot = RefreshSnapshot(),
+    override val overlay: Overlay = Overlay.None,
+) : OverlayState {
+    // 首轮可逐源上屏，等本轮结束才让列表消费触底信号。
+    val canLoadMore: Boolean get() = !refresh.isRefreshing && refresh.hasMoreData
+}
+
+/** 搜索页用户意图。 */
+sealed interface SearchIntent : UiIntent {
+    data class Search(val keyword: String) : SearchIntent
+    data object Retry : SearchIntent
+    data object LoadMore : SearchIntent
+    data object RetryLoadMore : SearchIntent
+    data class AddBookToShelf(val searchBook: SearchBookEntity) : SearchIntent
+    data class InsertHistory(val content: String) : SearchIntent
+    data object CleanHistory : SearchIntent
+    data object QueryHistory : SearchIntent
+}
+
+/** 搜索页一次性副作用。 */
+sealed interface SearchEffect : UiEffect {
+    data class ShowNotice(val notice: FindNotice) : SearchEffect
+    data class ReportError(val error: Throwable) : SearchEffect
+}
 
 /**
  * 搜索页 VM：一次搜全站的**聚合搜索**（ADR-0016 P3-b）。
  *
  * 与改造前的差别不只是「多调几个源」，而是**结果不再是一次拿全的数组**：
  * 每个第三方站点的快慢与死活各自独立，所以本 VM 消费 [SourceResolver.searchAcross] 的事件流，
- * 边收边把结果按 `noteUrl` 并进 [list]（基类的 `StateFlow`），进度经 [searchProgress] 供 UI 渲染。
+ * 边收边把结果按 `noteUrl` 并进 [SearchState.list]，进度经 [SearchState.searchProgress] 供 UI 渲染。
  *
  * 聚合的簿记（关键词、每源游标、结束集、已见条目、单轮进度与成败）归 [AggregationSession]：
  * 它只算协议、不认识列表与覆盖层；本 VM 把事件翻译成会话调用，再按会话给出的请求计划与进度渲染页面。
@@ -62,14 +91,14 @@ class SearchViewModel @Inject constructor(
     private val sourceResolver: SourceResolver,
     private val bookShelfManager: BookShelfManager,
     bookShelfRepository: ShelfRepository
-) : BaseRefreshViewModel<SearchBookEntity, SearchHistoryRepository>(searchHistoryRepository) {
+) : MviViewModel<SearchState, SearchIntent, SearchEffect>(SearchState()) {
 
     /**
      * 聚合搜索的全部簿记（关键词、每源游标、结束集、已见条目、单轮进度与成败）的唯一主人。
      *
      * 这些状态不再摊成多个 VM 字段：会话把「跨轮存活」与「每轮归零」两层收在值类型里，
      * 换关键词与起一轮都是整块换新，结构上不可能只清一半——漏清一处不会报编译错，
-     * 只会让上一轮的进度与游标混进新一轮（事故形态见 [loadMore] 的 KDoc）。
+     * 只会让上一轮的进度与游标混进新一轮（事故形态见 [loadMoreInternal] 的 KDoc）。
      */
     private val aggregation = AggregationSession()
 
@@ -83,28 +112,15 @@ class SearchViewModel @Inject constructor(
      */
     private var aggregateJob: Job? = null
 
-    private val _searchProgress = MutableStateFlow(SearchProgress())
+    /** 当前在途的一轮是否由加载更多发起（区别于首轮 [toSearchBooks]，决定如何收尾 [RefreshController]）。 */
+    private var currentRoundIsLoadMore: Boolean = false
 
-    /**
-     * 书源聚合进度，供 UI 渲染「已收到 X/Y 书源结果」与进度条。
-     *
-     * 每轮开始即清零（[toSearchBooks] / [loadMore] 都会起新一轮），全部源结束后
-     * `finished == total`，UI 据此让进度条消失。
-     */
-    val searchProgress: StateFlow<SearchProgress> = _searchProgress.asStateFlow()
-
-    /** 搜索历史查询结果（供历史标签渲染） */
-    private val _successEvent = MutableSharedFlow<List<SearchHistoryEntity>>(extraBufferCapacity = 1)
-    val successEvent: SharedFlow<List<SearchHistoryEntity>> = _successEvent.asSharedFlow()
-
-    /** 加书架失败的一次性结论（分类口径与分类页共用 [FindNoticeSlot]，文案归 `SearchActivity`） */
-    private val findNotices = FindNoticeSlot()
-
-    /** 待页面消费的结论；页面展示后经 [consumeFindNotice] 清零 */
-    internal val findNotice: StateFlow<FindNotice?> = findNotices.notice
-
-    /** 结论已被页面取走并展示 */
-    fun consumeFindNotice() = findNotices.consume()
+    private val refreshController = RefreshController(
+        // 刷新入口走控制器，才能在换词/重搜时复位加载更多失败抑制（见 toSearchBooks）
+        onRefresh = { startRound(isLoadMore = false) },
+        onLoadMore = { loadMoreInternal() },
+        onSnapshotChanged = { snap -> setState { copy(refresh = snap) } },
+    )
 
     init {
         viewModelScope.launch {
@@ -120,9 +136,35 @@ class SearchViewModel @Inject constructor(
         viewModelScope.launch {
             bookShelfRepository.bookShelfEvents.collect { event ->
                 bookShelfManager.applyEvent(event)
-                val next = list.value.applying(event)
-                if (next !== list.value) updateList(next)
+                val next = currentState.list.applying(event)
+                if (next !== currentState.list) setState { copy(list = next) }
             }
+        }
+    }
+
+    override fun handleIntent(intent: SearchIntent) {
+        when (intent) {
+            is SearchIntent.Search -> toSearchBooks(intent.keyword)
+            SearchIntent.Retry -> toSearchBooks(aggregation.keyword)
+            SearchIntent.LoadMore -> requestLoadMore(manual = false)
+            SearchIntent.RetryLoadMore -> requestLoadMore(manual = true)
+            is SearchIntent.AddBookToShelf -> addBookToShelf(intent.searchBook)
+            is SearchIntent.InsertHistory -> insertSearchHistory(intent.content)
+            SearchIntent.CleanHistory -> cleanSearchHistory()
+            SearchIntent.QueryHistory -> querySearchHistory()
+        }
+    }
+
+    private fun requestLoadMore(manual: Boolean) {
+        if (aggregation.keyword.isEmpty()) return
+        if (aggregateJob?.isActive == true) {
+            Logger.d(TAG, "loadMore 跳过：上一轮聚合还在途中")
+            return
+        }
+        if (manual) {
+            refreshController.retryLoadMore()
+        } else {
+            refreshController.requestLoadMore()
         }
     }
 
@@ -131,42 +173,22 @@ class SearchViewModel @Inject constructor(
      * `skipSourceUrls` 排除，不再发请求），并把进度清零重走一遍。
      *
      * 所有源都已结束时不发任何请求，直接报「没有更多」——否则空转一轮，footer 会闪一下加载动画。
-     *
-     * **上一轮还在跑时这一次直接忽略**（[aggregateJob] 仍 active）。基类的刷新状态机挡不住这种交错：
-     * 首轮由搜索按钮的 [toSearchBooks] 发起、不经状态机，机器此刻还在 Idle，于是 `beginLoadMore`
-     * 那道「已在 Loading 就 return」的闸门形同不存在，而 `RefreshableList` 的触底判据只看
-     * `!isLoadingMore` —— 首轮结果正一条条往外蹦、列表刚长过一屏时用户停在底部，就会真的走到这里。
-     * 并起第二轮的后果是**共享状态被两轮流交错改写**（本轮簿记由 [AggregationSession] 持有，
-     * [startRound] 一上来就把它整块换新），旧轮随后到达的 Finished 于是记在新一轮的账上，
-     * 「已收到 X/Y」算重、每源游标被两轮互相覆写。由
-     * `SearchViewModelTest` 的 `首轮搜索在途时加载更多不并起第二轮聚合` 锁住。
-     *
-     * 为什么是「忽略」而不是「取消旧轮再开新轮」：旧轮已经到手的结果不该被丢，而且它的收尾本身就会发
-     * [updateStopLoadMore] 把机器从 Loading 放出来——界面仍停在底部时触底会再触发一次，
-     * 那时带的就是正确游标。反过来取消旧轮会让会话里该源的游标停在旧值、
-     * 新轮重问一遍已问过的页，那一页去重后「零新条目」会把每条源都判「到底」，
-     * footer 直接亮出假的「没有更多」。
-     *
-     * 忽略不会把 footer 永久卡在加载态：一轮无论怎么结束（AllFinished、整流出问题）都会经
-     * [finishRound] 发一次 stopLoadMore；[toSearchBooks] 另起的新一轮同样会走到那里。
      */
-    override fun loadMore() {
-        if (aggregation.keyword.isEmpty()) return
-        if (aggregateJob?.isActive == true) {
-            Logger.d(TAG, "loadMore 跳过：上一轮聚合还在途中")
+    private fun loadMoreInternal() {
+        if (aggregation.keyword.isEmpty() || aggregateJob?.isActive == true) {
+            refreshController.finishLoadMoreSuccess(hasMoreData = true)
             return
         }
         if (!aggregation.hasActiveSources) {
             Logger.d(TAG, "loadMore 跳过：本轮没有还能翻页的书源")
-            updateHasMoreData(false)
-            updateStopLoadMore(true)
+            refreshController.finishLoadMoreSuccess(hasMoreData = false)
             return
         }
-        startRound()
+        startRound(isLoadMore = true)
     }
 
     /** 插入搜索历史（upsert：同一词条仅更新时间戳），插入后自动刷新历史列表。 */
-    fun insertSearchHistory(content: String) {
+    private fun insertSearchHistory(content: String) {
         viewModelScope.launch {
             try {
                 searchHistoryRepository.insertSearchHistory(BOOK, content)
@@ -178,13 +200,13 @@ class SearchViewModel @Inject constructor(
         }
     }
 
-    /** 清除 BOOK 类型全部搜索历史，成功后向 [successEvent] 发射空列表。 */
-    fun cleanSearchHistory() {
+    /** 清除 BOOK 类型全部搜索历史，成功后清空 [SearchState.historyList]。 */
+    private fun cleanSearchHistory() {
         viewModelScope.launch {
             try {
                 val value = searchHistoryRepository.cleanSearchHistory(BOOK)
                 if (value > 0) {
-                    _successEvent.tryEmit(listOf())
+                    setState { copy(historyList = emptyList()) }
                 }
             } catch (e: Throwable) {
                 Logger.e(TAG, "onError: ", e)
@@ -192,12 +214,12 @@ class SearchViewModel @Inject constructor(
         }
     }
 
-    /** 查询 BOOK 类型全部搜索历史，结果通过 [successEvent] 发射。 */
-    fun querySearchHistory() {
+    /** 查询 BOOK 类型全部搜索历史，更新 [SearchState.historyList]。 */
+    private fun querySearchHistory() {
         viewModelScope.launch {
             try {
                 val entities = searchHistoryRepository.querySearchHistory(BOOK)
-                _successEvent.tryEmit(entities)
+                setState { copy(historyList = entities) }
             } catch (e: Throwable) {
                 Logger.e(TAG, "onError: ", e)
             }
@@ -208,36 +230,40 @@ class SearchViewModel @Inject constructor(
      * 发起搜索：清空上一轮的全部聚合态、显示加载态，再从第 1 页并发搜所有启用书源。
      * 空内容直接返回（由 Activity 侧拦截并触发抖动）。
      */
-    fun toSearchBooks(content: String) {
+    private fun toSearchBooks(content: String) {
         if (content.isEmpty()) {
             return
         }
         // 掐掉上一轮：旧流的 SourceResult 不许再往新结果里灌（理由见 aggregateJob）
         aggregateJob?.cancel()
+        if (currentState.refresh.isLoadingMore) {
+            refreshController.finishLoadMoreSuccess(hasMoreData = true)
+        }
+        // 让控制器退出在途刷新态：否则下面的 requestRefresh 会被「已在刷新」守卫吞掉，
+        // 上一轮加载更多失败留下的抑制也永远复位不了（换词后 footer 仍显示「加载失败」）。
+        refreshController.finishRefreshFailure()
+        // 收尾时补发的待执行刷新可能已经用旧关键词起了一轮，再掐一次，保证下面从新词起。
+        aggregateJob?.cancel()
         // 换关键词重搜：会话整块重置（游标、结束集与已见条目一并归零），不逐项清
         aggregation.startSearch(content)
         // 列表清空必须发生在第一轮 SourceResult 之前，否则新关键词的结果会追加在旧结果后面
-        updateList(emptyList())
-        updateOverlay(Overlay.Loading)
-        startRound()
+        setState { copy(list = emptyList(), overlay = Overlay.Loading) }
+        // 经控制器起首轮：进入 Refreshing 的同时复位加载更多失败抑制（ADR-0062）。
+        refreshController.requestRefresh()
     }
 
     /**
      * 将搜索结果中的书籍加入书架，失败时发结论、不选文案。
      *
-     * 失败经共享槽 [findNotices] 分类成 [FindNotice]（分类口径与 `ChoiceBookViewModel` 同一处，
-     * 见 [FindNoticeSlot]）；**文案与上报出口都在页面**：`SearchActivity` 取走结论后仍走
-     * `reportFailure`，所以「会话过期只记日志、不重复提示」那条不变量没被这次改动换掉。
-     *
      * **传进去的是列表里那条书本身**：它的 `tag` 是**该书所属书源**的 URL（解析器写入），
      * 不是当前默认源——聚合结果混着多个站的条目，加错源会让这本书从此解析不出内容。
      */
-    fun addBookToShelf(searchBook: SearchBookEntity) {
-        updateOverlay(Overlay.Loading)
+    private fun addBookToShelf(searchBook: SearchBookEntity) {
+        setState { copy(overlay = Overlay.Loading) }
         viewModelScope.launch {
             bookShelfManager.addFromSearch(searchBook)
-                .onFailure { e -> findNotices.reportAddBookFailure(e) }
-            updateOverlay(Overlay.None)
+                .onFailure { e -> sendEffect(SearchEffect.ShowNotice(findNoticeOf(e))) }
+            setState { copy(overlay = Overlay.None) }
         }
     }
 
@@ -249,7 +275,8 @@ class SearchViewModel @Inject constructor(
      * 请求计划由 [AggregationSession.beginRound] 从**上一轮**的观测算出（页码、排除集），
      * 同时把本轮簿记整块换新；此后到达的结束信号都记在这一轮账上。
      */
-    private fun startRound() {
+    private fun startRound(isLoadMore: Boolean) {
+        currentRoundIsLoadMore = isLoadMore
         val plan = aggregation.beginRound()
         publishProgress()
         aggregateJob = viewModelScope.launch {
@@ -307,38 +334,50 @@ class SearchViewModel @Inject constructor(
     private fun mergeFresh(fresh: List<SearchBookEntity>) {
         if (fresh.isEmpty()) return
         bookShelfManager.markShelfStatus(fresh)
-        updateList(list.value + fresh)
-        // 第一条结果到手就别再用整屏加载态盖住：让用户看着结果一条条长出来，进度由进度条表达
-        if (uiState.value.overlay == Overlay.Loading) updateOverlay(Overlay.None)
+        setState {
+            copy(
+                list = list + fresh,
+                // 第一条结果到手就别再用整屏加载态盖住：让用户看着结果一条条长出来，进度由进度条表达
+                overlay = if (overlay == Overlay.Loading) Overlay.None else overlay,
+            )
+        }
     }
 
     /**
      * 一轮收尾：收覆盖层、报「还有没有更多」、必要时进错误态。
-     *
-     * [fatal] 非空表示整条流出问题（没有任何源给出可归因的事件）。错误态的判据由
-     * [AggregationSession.finishRound] 给出：「本轮参与的源**全部**失败」。部分失败时已有结果照常展示，
-     * 用户不该因为一个站点挂了就看到整屏错误页。全部失败时走 [reportFailure]（会话过期只记日志的
-     * 不变量由它收口），并置 [Overlay.NetworkError]——停在空列表等于假装搜索成功。
      */
     private fun finishRound(fatal: Throwable?) {
-        // **AllFinished 才是「本轮结束」的判据**，不是「Finished 计数 == Started 计数」：某一路协程被
-        // 取消时（真实现里 flatMapMerge 把整路丢弃，见 BookSourceManagerImplTest 的取消用例），该源
-        // 连 SourceFinished 都不会发，只数 Finished 会让进度永远差一格、UI 的进度行（isRunning）不消失。
-        // 收到 AllFinished 即意味着本轮不再有任何事件到达，进度在这里一次落定。
+        // **AllFinished 才是「本轮结束」的判据**（见旧说明）。
         val outcome = aggregation.finishRound(fatal)
-        _searchProgress.value = outcome.progress
         if (outcome.allFailed) {
-            updateOverlay(Overlay.NetworkError)
-            updateHasMoreData(false)
-        } else {
-            updateOverlay(Overlay.None)
-            // 「还有更多」= 还有没结束的源可翻；所有源都到底时置 false，footer 显示「没有更多」
-            updateHasMoreData(outcome.hasMore)
-        }
-        updateStopLoadMore(success = !outcome.allFailed)
-        if (outcome.allFailed) {
+            setState {
+                copy(
+                    searchProgress = outcome.progress,
+                    overlay = Overlay.NetworkError,
+                )
+            }
+            if (currentRoundIsLoadMore) {
+                refreshController.finishLoadMoreFailure()
+                refreshController.setHasMoreData(false)
+            } else {
+                // 首轮/换词失败也要结束 Refreshing，否则刷新态永远收不了尾
+                refreshController.finishRefreshSuccess(hasMoreData = false)
+            }
             // 整条流出问题时报它的根因；否则报「所有源都没结果」这句可行动的归因
-            reportFailure(fatal ?: AllSourcesFailedException(aggregation.keyword))
+            sendEffect(SearchEffect.ReportError(fatal ?: AllSourcesFailedException(aggregation.keyword)))
+        } else {
+            setState {
+                copy(
+                    searchProgress = outcome.progress,
+                    overlay = Overlay.None,
+                )
+            }
+            if (currentRoundIsLoadMore) {
+                refreshController.finishLoadMoreSuccess(hasMoreData = outcome.hasMore)
+            } else {
+                // 「还有更多」= 还有没结束的源可翻；所有源都到底时置 false，footer 显示「没有更多」
+                refreshController.finishRefreshSuccess(hasMoreData = outcome.hasMore)
+            }
         }
     }
 
@@ -348,7 +387,8 @@ class SearchViewModel @Inject constructor(
      * 源开始/结束与起轮走这里；收尾那一次由 [finishRound] 直接用 `outcome.progress` 落定。
      */
     private fun publishProgress() {
-        _searchProgress.value = aggregation.progress
+        val progress = aggregation.progress
+        setState { copy(searchProgress = progress) }
     }
 
     /**
@@ -361,9 +401,6 @@ class SearchViewModel @Inject constructor(
         Exception("所有书源都没有搜索到「$keyword」，可换个关键词或到书源管理页检查书源")
 
     // endregion
-
-    // 搜索页面无下拉刷新入口（刷新即重新搜索，由搜索按钮触发），基类抽象方法的空实现
-    override fun refreshData() {}
 
     companion object {
         /** 搜索历史类型：书籍搜索（对齐 SearchHistoryEntity.type 字段） */

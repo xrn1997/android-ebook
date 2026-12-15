@@ -144,7 +144,7 @@ Status: accepted
    - 代价与保留的实效：切回旧源要重拉一次目录（一次 HTTP，不是整本正文），而已读章节的正文命中盘上文件——reader 判的是 `BookStore.hasChapter(location, index)`，同一站点的章序稳定，重抓的目录 index 与既有文件名对得上。**这份「秒开」只在同一次进程内成立**：旧目录此刻正是启动对账（`BookStore.reconcile`，`liveBookIds` 取自 `book_shelf`）眼里的无主目录，下一次启动会回收它，而这本来就是那套目录既有的回收器。为保住跨启动的缓存而给 `book_shelf` 加一列「隐藏条目」已否掉：要走 schema 迁移 + 全链路查询都带过滤条件，换来的只是省一次目录请求。
    - 换源同时把旧 `noteUrl` 名下的在队下载任务一并删掉：服务按书架逐本取任务，旧 noteUrl 已不在架上，那些行从此谁也取不到，却仍撑着下载管理页一个 `totalChapters = 0` 的分组与不归零的角标。**不迁移**：任务里的章节地址属于旧站，换个归属重跑就是拿旧 URL 打新站。
    - 仓库侧两条守卫：换源目标与当前条目 `noteUrl` 相同时直接判失败，否则「先插新、后删旧」会把刚写进去的那行删掉，这本书就从书架上消失了；目标那条 `noteUrl` **本就是书架上另一个条目**时同样判失败（`BookAlreadyOnShelfException`）——放行不是「白换一次源」而是丢数据：`book_shelf` 主键是自然键 `note_url`，REPLACE 会抹掉那本书自己的阅读进度并把两本并成一册，而 `chapter_list` 按 `content_ref` 为主键、两个站的同一章互不覆盖，那一册里会混着两份目录。面板为这一档单出一句话（动作是「去读那一本」，不是「另选一本」）。
-   - 换源失败的提示出口在面板、不在弹层自己的 ViewModel：`SourceSwitchViewModel` 是弹层用 `hiltViewModel()` 起的第二个 ViewModel，而命令通道只绑宿主的 `BookReadViewModel`——它的 `sendToast` 没有任何收集方，写了不报错也不响。失败一律经状态与 `Result` 交出去，由面板内联渲染一句。
+   - 换源失败的提示出口在面板、不在弹层自己的 ViewModel：`SourceSwitchViewModel` 是弹层用 `hiltViewModel()` 起的第二个 ViewModel，与宿主 `BookReadViewModel` 分开，没有 Activity 侧收集它的副作用通道。失败一律经状态与 `Result` 交出去，由面板内联渲染一句。
 
 9. **书源设置页（`module_find`）**
    - `BookSourceManageActivity`，路由 `/ebook/find/book_source`（`KeyCode.Find.BOOK_SOURCE_PATH`）；页面与书城同模块，模块独立运行也直接可达（[ADR-0051](0051-book-source-management-lives-in-module-find.md)）。

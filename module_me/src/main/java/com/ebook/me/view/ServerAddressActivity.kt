@@ -19,7 +19,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -34,9 +33,12 @@ import com.ebook.common.event.KeyCode
 import com.ebook.common.ui.CommonUiTokens
 import com.ebook.me.R
 import com.ebook.me.mvvm.viewmodel.ServerAddressSaveOutcome
+import com.ebook.me.mvvm.viewmodel.SettingEffect
+import com.ebook.me.mvvm.viewmodel.SettingIntent
+import com.ebook.me.mvvm.viewmodel.SettingUiState
 import com.ebook.me.mvvm.viewmodel.SettingViewModel
 import com.therouter.router.Route
-import com.xrn1997.common.mvvm.compose.BaseMvvmActivity
+import com.xrn1997.common.mvi.compose.BaseMviComposeActivity
 import dagger.hilt.android.AndroidEntryPoint
 
 /**
@@ -47,7 +49,7 @@ import dagger.hilt.android.AndroidEntryPoint
  * 亮在锁屏/录屏里的东西，完整值得进本页看。
  *
  * 保存/清除配置即换址：写盘成功后清会话并弹不可取消的重启提示（[ServerAddressRestartDialog]），
- * 可见性由 [SettingViewModel.serverAddressState] 的 `pendingRestart` 驱动——转屏/离页绕不过。
+ * 可见性由 [com.ebook.me.mvvm.viewmodel.SettingUiState.serverAddressState] 的 `pendingRestart` 驱动——转屏/离页绕不过。
  * 写盘在途与待重启期间吞掉返回（工具栏箭头与系统返回都走 OnBackPressedDispatcher）：
  * 不给「地址已换、会话未清」留出口，也不给「先返回、稍后重启」留窗口（ADR-0052 决策 3）。
  *
@@ -56,7 +58,8 @@ import dagger.hilt.android.AndroidEntryPoint
  */
 @AndroidEntryPoint
 @Route(path = KeyCode.Me.SERVER_ADDRESS_PATH)
-class ServerAddressActivity : BaseMvvmActivity<SettingViewModel>() {
+class ServerAddressActivity :
+    BaseMviComposeActivity<SettingUiState, SettingIntent, SettingEffect, SettingViewModel>() {
     override val viewModel: SettingViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
@@ -65,19 +68,27 @@ class ServerAddressActivity : BaseMvvmActivity<SettingViewModel>() {
     }
 
     @Composable
-    override fun PageContent() {
-        val state by viewModel.serverAddressState.collectAsState()
-        val isBusy by viewModel.addressChangeInProgress.collectAsState()
-
+    override fun PageContent(state: SettingUiState) {
         ServerAddressScreen(
-            currentDisplay = state.display,
-            isConfigured = state.isConfigured,
-            pendingRestart = state.pendingRestart,
-            isBusy = isBusy,
-            onSave = viewModel::saveServerAddress,
-            onReset = viewModel::resetServerAddress,
+            currentDisplay = state.serverAddressState.display,
+            isConfigured = state.serverAddressState.isConfigured,
+            pendingRestart = state.serverAddressState.pendingRestart,
+            isBusy = state.addressChangeInProgress,
+            onSave = { raw, onOutcome ->
+                viewModel.dispatch(SettingIntent.SaveServerAddress(raw, onOutcome))
+            },
+            onReset = { onOutcome ->
+                viewModel.dispatch(SettingIntent.ResetServerAddress(onOutcome))
+            },
             onRestartApp = { restartApp(this) },
         )
+    }
+
+    override suspend fun handleEffect(effect: SettingEffect) {
+        when (effect) {
+            is SettingEffect.ShowToast -> showToast(effect.text)
+            SettingEffect.Finish -> finish()
+        }
     }
 }
 

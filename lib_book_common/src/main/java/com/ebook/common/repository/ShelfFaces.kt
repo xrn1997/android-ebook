@@ -5,7 +5,6 @@ import com.ebook.db.entity.BookGroupEntity
 import com.ebook.db.entity.BookShelfEntity
 import com.ebook.db.entity.ChapterListEntity
 import com.ebook.db.entity.SearchBookEntity
-import com.xrn1997.common.mvvm.model.BaseModel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharedFlow
 
@@ -30,50 +29,45 @@ import kotlinx.coroutines.flow.SharedFlow
  * 事件留在**写条目这一面**（[bookShelfEvents]）：「事件在提交后才发」是写事务的纪律
  * （`ShelfEntryStore`），发布者与写入者同面才不会出现两份事件流。
  *
- * 继承 [BaseModel] 不是本面的语义，而是泛型约束的落点：`BookListViewModel`（`BaseRefreshViewModel`
- * 的 model 位）、`BookDetailViewModel` 与 `BookReadViewModel`（`BaseViewModel` 的 model 位）
- * 的基类要求 `M : BaseModel`（见 com.xrn1997.common 的基类签名），所以书架面必须扛住这个约束；
- * 其余三面没有 model 位调方，保持纯净接口。**因此本面写成抽象类而不是接口**——
- * Kotlin 的接口不能继承类（`interface ShelfRepository : BaseModel` 编译不过），
- * 抽象类是「继承 BaseModel 的窄面」唯一的合法形态；对注入方而言用法与接口无异。
+ * 与其余三面同为纯接口（`lib_common 0.5.0` 的 `MviViewModel` 已移除 `BaseModel` 泛型约束）。
  */
-abstract class ShelfRepository : BaseModel() {
+interface ShelfRepository {
 
     /** 书架变化事件（Added/Removed/ProgressUpdated/ChaptersUpdated），提交后才发。 */
-    abstract val bookShelfEvents: SharedFlow<BookShelfEvent>
+    val bookShelfEvents: SharedFlow<BookShelfEvent>
 
     /** 获取所有书籍（简单列表，无关联数据）。 */
-    abstract suspend fun getAllBooks(): List<BookShelfEntity>
+    suspend fun getAllBooks(): List<BookShelfEntity>
 
     /** 观察书架全部数据（含书籍信息，按最后阅读时间倒序），响应式供数。 */
-    abstract fun observeBookShelf(): Flow<List<BookShelfEntity>>
+    fun observeBookShelf(): Flow<List<BookShelfEntity>>
 
     /** 获取所有书籍（含书籍信息和章节列表），孤立条目按「一个条目」清理。 */
-    abstract suspend fun getAllBooksWithDetails(): List<BookShelfEntity>
+    suspend fun getAllBooksWithDetails(): List<BookShelfEntity>
 
     /** 根据 URL 获取书架条目（裸行，无 bookInfo/chapterList）。 */
-    abstract suspend fun getBookByUrl(noteUrl: String): BookShelfEntity?
+    suspend fun getBookByUrl(noteUrl: String): BookShelfEntity?
 
     /** 按 URL 取「可直接交给阅读器/UI 的完整条目」；同时是 [ContentReader] 的恢复入口。 */
-    abstract suspend fun getBookWithDetails(noteUrl: String): BookShelfEntity?
+    suspend fun getBookWithDetails(noteUrl: String): BookShelfEntity?
 
     /** 保存阅读进度（只更新已在书架的行，落点钳到库内行数以内）。 */
-    abstract suspend fun saveProgress(bookShelf: BookShelfEntity)
+    suspend fun saveProgress(bookShelf: BookShelfEntity)
 
     /** 添加到书架：一个条目的四张表收进一次写事务，事件等提交返回之后再发。 */
-    abstract suspend fun addToShelf(bookShelf: BookShelfEntity)
+    suspend fun addToShelf(bookShelf: BookShelfEntity)
 
     /** 从书架移除（含关联数据清理：四表行 + 章文件 + 内存缓存）。 */
-    abstract suspend fun removeFromShelf(bookShelf: BookShelfEntity)
+    suspend fun removeFromShelf(bookShelf: BookShelfEntity)
 
     /** 阅读中换源（ADR-0016）：把书架条目原地替换成另一书源的同作品条目。 */
-    abstract suspend fun switchSource(
+    suspend fun switchSource(
         oldShelf: BookShelfEntity,
         newBook: SearchBookEntity,
     ): Result<BookShelfEntity>
 
     /** 导入判重命中「补章」处置：把新条目多出的尾部章节并入旧条目，新条目退场。 */
-    abstract suspend fun mergeTailChapters(newNoteUrl: String, oldNoteUrl: String): ImportMergeResult
+    suspend fun mergeTailChapters(newNoteUrl: String, oldNoteUrl: String): ImportMergeResult
 }
 
 /**

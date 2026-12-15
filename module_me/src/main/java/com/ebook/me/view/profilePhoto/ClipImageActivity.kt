@@ -47,7 +47,7 @@ import androidx.lifecycle.lifecycleScope
 import com.ebook.common.R as CommonR
 import com.ebook.common.ui.preview.AppPreview
 import com.ebook.me.R
-import com.xrn1997.common.mvvm.compose.BaseActivity
+import com.xrn1997.common.mvi.compose.BaseComposeActivity
 import com.xrn1997.common.util.BitmapUtil
 import com.xrn1997.common.util.FileUtil
 import kotlinx.coroutines.Dispatchers
@@ -67,7 +67,7 @@ import androidx.core.graphics.createBitmap
  * 与旧版（ClipViewLayout + ClipView 自绘 View）行为一致，但纯 Compose 实现，
  * 深色模式自动跟随主题（MyApplicationTheme），不再依赖 ViewBinding 主题。
  */
-class ClipImageActivity : BaseActivity() {
+class ClipImageActivity : BaseComposeActivity() {
 
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
         super.onCreate(savedInstanceState)

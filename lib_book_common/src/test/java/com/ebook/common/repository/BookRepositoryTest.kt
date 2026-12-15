@@ -43,9 +43,6 @@ import java.io.File
  * - 补章（前缀判定与索引洞）：[BookRepository.mergeTailChapters]
  * - 内容仓库对账：[BookRepository.reconcileContentStore]
  * - 主键与分组行查询：[BookRepository.getPrimaryKeyForBook] / [BookRepository.getBookGroupRows]
- *
- * 说明：[BookRepository] 继承 lib_common 的 `BaseModel`；本测试直接实例化，
- * 若 `BaseModel` 引入 Android 框架依赖会导致初始化失败——该风险由本测试类的可运行性本身兜底验证。
  */
 class BookRepositoryTest {
 
@@ -312,7 +309,7 @@ class BookRepositoryTest {
     }
 
     /**
-     * 「先查后写」之间仍可能被并发移出书架：写回必须用 `@Update`（主键不匹配即 no-op），
+     * 「先查后写」之间仍可能被并发移出书架：写回必须用 `UPDATE`（主键不匹配即 no-op），
      * 不能是 REPLACE——后者会把刚删掉的行重新插一条「有 `book_shelf`、无 `book_info`」的半行。
      * 这里让假 DAO 在存在性检查那一刻删行，锁住写回操作本身不会 upsert。
      */
@@ -589,6 +586,31 @@ class BookRepositoryTest {
         val rows = repository.getBookGroupRows("http://book")
         assertEquals(1, rows.size)
         assertEquals(CommentKey.compute("斗破苍穹", ""), rows[0].commentKey)
+    }
+
+    @Test
+    fun `校准匹配信息后通知书架且旧阅读快照保存进度不回滚校准`(): Unit = runTest {
+        val shelf = BookShelfEntity(noteUrl = "http://book").apply {
+            bookInfo = BookInfoEntity(name = "斗破苍穹", author = "天蚕土豆")
+        }
+        repository.addToShelf(shelf)
+        val stale = shelf.copy(durChapter = 2, durChapterPage = 3)
+        val events = mutableListOf<BookShelfEvent>()
+        backgroundScope.launch { repository.bookShelfEvents.toList(events) }
+        runCurrent()
+
+        repository.updateMatchMeta(shelf.noteUrl, "《斗破苍穹》", "天蚕土豆")
+        repository.updateMatchMeta(shelf.noteUrl, "斗破", "土豆")
+        runCurrent()
+        assertEquals(List(2) { BookShelfEvent.MatchMetaUpdated(shelf.noteUrl) }, events)
+
+        repository.saveProgress(stale)
+        val stored = requireNotNull(daos.shelf.getBookByUrl(shelf.noteUrl))
+        assertEquals("斗破", stored.matchName)
+        assertEquals("土豆", stored.matchAuthor)
+        assertEquals(2, stored.durChapter)
+        assertEquals(3, stored.durChapterPage)
+        assertTrue(stored.finalDate > 0)
     }
 
     @Test

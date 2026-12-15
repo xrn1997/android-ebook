@@ -15,7 +15,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -31,9 +30,12 @@ import com.ebook.common.R as CommonR
 import com.ebook.common.event.KeyCode
 import com.ebook.common.ui.preview.AppPreview
 import com.ebook.me.R
+import com.ebook.me.mvvm.viewmodel.ModifyEffect
+import com.ebook.me.mvvm.viewmodel.ModifyIntent
+import com.ebook.me.mvvm.viewmodel.ModifyState
 import com.ebook.me.mvvm.viewmodel.ModifyViewModel
 import com.therouter.router.Route
-import com.xrn1997.common.mvvm.compose.BaseMvvmActivity
+import com.xrn1997.common.mvi.compose.BaseMviComposeActivity
 import dagger.hilt.android.AndroidEntryPoint
 
 /** 昵称长度上限：与常见阅读 App 一致，防止过长破坏列表布局 */
@@ -43,14 +45,15 @@ private const val NICKNAME_MAX_LENGTH = 12
  * 修改昵称页：表单式布局（当前昵称 + 新昵称输入 + 确认按钮）。
  *
  * 交互规则：
- * - 展示当前昵称作参照（来自 [ModifyViewModel.profileState]，修改成功返回后刷新）
+ * - 展示当前昵称作参照（来自 [com.ebook.me.mvvm.viewmodel.ModifyState.profile]，修改成功返回后刷新）
  * - 输入校验：非空白、长度 ≤ [NICKNAME_MAX_LENGTH]，错误态在输入框下方提示
  * - 确认按钮仅在输入合法时可用；键盘 ImeAction.Done 直接提交
  * - 输入内容经 rememberSaveable 保留（旋转/进程重建不丢失）
  */
 @AndroidEntryPoint
 @Route(path = KeyCode.Me.MODIFY_NICKNAME_PATH, params = ["needLogin", "true"])
-class ModifyNicknameActivity : BaseMvvmActivity<ModifyViewModel>() {
+class ModifyNicknameActivity :
+    BaseMviComposeActivity<ModifyState, ModifyIntent, ModifyEffect, ModifyViewModel>() {
     override val viewModel: ModifyViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
@@ -59,12 +62,18 @@ class ModifyNicknameActivity : BaseMvvmActivity<ModifyViewModel>() {
     }
 
     @Composable
-    override fun PageContent() {
-        val profileState by viewModel.profileState.collectAsState()
+    override fun PageContent(state: ModifyState) {
         ModifyNicknameScreen(
-            currentNickname = profileState.nickname,
-            onSubmit = { nickname -> viewModel.modifyNickname(nickname) }
+            currentNickname = state.profile.nickname,
+            onSubmit = { nickname -> viewModel.dispatch(ModifyIntent.UpdateNickname(nickname)) }
         )
+    }
+
+    override suspend fun handleEffect(effect: ModifyEffect) {
+        when (effect) {
+            is ModifyEffect.ShowToast -> showToast(effect.text)
+            ModifyEffect.Finish -> finish()
+        }
     }
 }
 

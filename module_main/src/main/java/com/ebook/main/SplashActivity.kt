@@ -70,7 +70,7 @@ import kotlin.time.Duration.Companion.milliseconds
  * - 「跳过」按钮旁路等待立即决定落点（会话加载随之取消，与原实现一致）。
  *   恢复判定不随跳过被跳掉：它与"等不等会话加载"无关。
  *
- * 独立宿主行为对齐基类（本页不继承 BaseActivity）：
+ * 独立宿主行为对齐基类（本页不继承 BaseComposeActivity）：
  * 主题经装配点 [AppTheme.Content] 取用（裸 MaterialTheme 是固定浅紫 baseline，会与主页动态取色/深色跟随分裂；
  * 装配点与基类同一主题源，品牌策略变更自动跟随）、
  * `enableEdgeToEdge()` + [setStatusBarColor]（欢迎图延伸到状态栏后的沉浸式观感）。

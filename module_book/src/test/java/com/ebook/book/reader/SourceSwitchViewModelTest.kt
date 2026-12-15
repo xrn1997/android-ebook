@@ -53,10 +53,10 @@ import org.junit.Test
  *    也要在 AllFinished 时收满（P3-b 已确立的契约）；
  * 6. `switchSource` 把仓库的 Result 原样交回调用方，并把「旧进度 / 新目录长度」包进 [SourceSwitchOutcome]；
  * 7. **整条聚合流出问题**时加载态照收、进度按已登记的源收满，失败原因留在 `searchFailure` 里
- *    供面板内联渲染（本 VM 的命令通道无人收集，不进状态就等于什么也没说）。
+ *    供面板内联渲染（本 VM 声明 `NoEffect`、不通过 `UiEffect` 上报，不进状态就等于什么也没说）。
  *
  * 纯 JVM：本 VM 不取字符串资源——失败提示的出口在面板，见 [SourceSwitchViewModel] 的类 KDoc；
- * 换源结果以 `Result<SourceSwitchOutcome>` 原样交回调用方，路径上不碰 `BaseApplication.context`，
+ * 换源结果以 `Result<SourceSwitchOutcome>` 原样交回调用方，路径上不碰 Android `Context`，
  * 故不需要 Robolectric 提供 Android 运行时。
  * 仓库用真 [BookRepository] 配白名单 DAO 替身：本组用例锁 VM 的编排与交回，
  * 换源事务本身的落库范围由 `BookRepositorySwitchSourceTest` 锁，不在这里重做。
@@ -208,14 +208,14 @@ class SourceSwitchViewModelTest {
         )
         val viewModel = viewModelWith(manager)
 
-        viewModel.searchCandidates(NAME, AUTHOR, excludeSourceUrl = SOURCE_A)
+        viewModel.dispatch(SourceSwitchIntent.SearchCandidates(NAME, AUTHOR, excludeSourceUrl = SOURCE_A))
         advanceUntilIdle()
 
         val request = manager.requests.single()
         assertEquals("当前源不该被再请求一次", setOf(SOURCE_A), request.skip)
         assertEquals(NAME, request.keyword)
         assertEquals("换源面板只要最像的几条，固定第 1 页", 1, request.page)
-        assertEquals("当前源的一条候选都不该出现在结果里", listOf("$NEW_URL"), viewModel.candidates.value.map { it.noteUrl })
+        assertEquals("当前源的一条候选都不该出现在结果里", listOf("$NEW_URL"), viewModel.uiState.value.candidates.map { it.noteUrl })
     }
 
     // ===== 3. 排序 =====
@@ -250,12 +250,12 @@ class SourceSwitchViewModelTest {
         )
         val viewModel = viewModelWith(manager)
 
-        viewModel.searchCandidates(NAME, AUTHOR, excludeSourceUrl = "")
+        viewModel.dispatch(SourceSwitchIntent.SearchCandidates(NAME, AUTHOR, excludeSourceUrl = ""))
         advanceUntilIdle()
 
         assertEquals(
             listOf("https://b.example/3", "https://a.example/2", "https://c.example/4", "https://a.example/1"),
-            viewModel.candidates.value.map { it.noteUrl },
+            viewModel.uiState.value.candidates.map { it.noteUrl },
         )
     }
 
@@ -273,11 +273,11 @@ class SourceSwitchViewModelTest {
         )
         val viewModel = viewModelWith(manager)
 
-        viewModel.searchCandidates(NAME, AUTHOR, excludeSourceUrl = "")
+        viewModel.dispatch(SourceSwitchIntent.SearchCandidates(NAME, AUTHOR, excludeSourceUrl = ""))
         advanceUntilIdle()
 
-        assertEquals(1, viewModel.candidates.value.size)
-        assertEquals(shared, viewModel.candidates.value.single().noteUrl)
+        assertEquals(1, viewModel.uiState.value.candidates.size)
+        assertEquals(shared, viewModel.uiState.value.candidates.single().noteUrl)
     }
 
     // ===== 5. 进度收尾 =====
@@ -293,14 +293,14 @@ class SourceSwitchViewModelTest {
         )
         val viewModel = viewModelWith(manager)
 
-        viewModel.searchCandidates(NAME, AUTHOR, excludeSourceUrl = "")
+        viewModel.dispatch(SourceSwitchIntent.SearchCandidates(NAME, AUTHOR, excludeSourceUrl = ""))
         advanceUntilIdle()
 
-        val progress = viewModel.progress.value
+        val progress = viewModel.uiState.value.progress
         assertEquals("本轮参与的两条源都要登记进分母", 2, progress.total)
         assertEquals("收尾以 AllFinished 为准，不能数 Finished", 2, progress.finished)
         assertFalse("本轮已结束，进度不该还在跑", progress.isRunning)
-        assertFalse("发起的搜索已结束，加载态必须收掉", viewModel.isSearching.value)
+        assertFalse("发起的搜索已结束，加载态必须收掉", viewModel.uiState.value.isSearching)
     }
 
     @Test
@@ -312,12 +312,12 @@ class SourceSwitchViewModelTest {
         )
         val viewModel = viewModelWith(manager)
 
-        viewModel.searchCandidates(NAME, AUTHOR, excludeSourceUrl = "")
+        viewModel.dispatch(SourceSwitchIntent.SearchCandidates(NAME, AUTHOR, excludeSourceUrl = ""))
         advanceUntilIdle()
 
-        assertEquals(emptyList<SearchBookEntity>(), viewModel.candidates.value)
-        assertEquals(1, viewModel.progress.value.finished)
-        assertFalse(viewModel.isSearching.value)
+        assertEquals(emptyList<SearchBookEntity>(), viewModel.uiState.value.candidates)
+        assertEquals(1, viewModel.uiState.value.progress.finished)
+        assertFalse(viewModel.uiState.value.isSearching)
     }
 
     @Test
@@ -329,16 +329,16 @@ class SourceSwitchViewModelTest {
         )
         val viewModel = viewModelWith(manager)
 
-        viewModel.searchCandidates(NAME, AUTHOR, excludeSourceUrl = "")
+        viewModel.dispatch(SourceSwitchIntent.SearchCandidates(NAME, AUTHOR, excludeSourceUrl = ""))
         advanceUntilIdle()
 
-        val progress = viewModel.progress.value
-        assertFalse("流出问题也要收掉加载态，否则面板永远转圈", viewModel.isSearching.value)
+        val progress = viewModel.uiState.value.progress
+        assertFalse("流出问题也要收掉加载态，否则面板永远转圈", viewModel.uiState.value.isSearching)
         assertEquals("AllFinished 根本不会发出，进度仍要按已登记的源收满", progress.total, progress.finished)
         assertSame(
-            "失败原因留在状态里供面板内联渲染——本 VM 的命令通道无人收集，不写进状态就等于什么也没说",
+            "失败原因留在状态里供面板内联渲染",
             failure,
-            viewModel.searchFailure.value,
+            viewModel.uiState.value.searchFailure,
         )
     }
 
@@ -354,7 +354,7 @@ class SourceSwitchViewModelTest {
         val old = BookShelfEntity(noteUrl = "https://a.example/book/1.html", tag = SOURCE_A, durChapter = 10)
         val results = mutableListOf<Result<SourceSwitchOutcome>>()
 
-        viewModel.switchSource(old, book(NAME, AUTHOR, NEW_URL, tag = SOURCE_B)) { results += it }
+        viewModel.dispatch(SourceSwitchIntent.SwitchSource(old, book(NAME, AUTHOR, NEW_URL, tag = SOURCE_B)) { results += it })
         awaitUntil("换源已回到调用方") { results.isNotEmpty() }
 
         val outcome = results.single().getOrThrow()
@@ -373,7 +373,7 @@ class SourceSwitchViewModelTest {
         val old = BookShelfEntity(noteUrl = "https://a.example/book/1.html", tag = SOURCE_A, durChapter = 4)
         val results = mutableListOf<Result<SourceSwitchOutcome>>()
 
-        viewModel.switchSource(old, book(NAME, AUTHOR, NEW_URL, tag = SOURCE_B)) { results += it }
+        viewModel.dispatch(SourceSwitchIntent.SwitchSource(old, book(NAME, AUTHOR, NEW_URL, tag = SOURCE_B)) { results += it })
         awaitUntil("失败已回到调用方") { results.isNotEmpty() }
 
         val error = results.single().exceptionOrNull()

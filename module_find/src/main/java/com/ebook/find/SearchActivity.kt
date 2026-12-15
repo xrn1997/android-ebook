@@ -25,7 +25,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -38,12 +37,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -77,18 +76,21 @@ import com.ebook.common.ui.preview.AppPreview
 import com.ebook.common.ui.preview.sampleSearchHistories
 import com.ebook.common.util.reportFailure
 import com.ebook.db.entity.SearchHistoryEntity
+import com.ebook.find.mvvm.viewmodel.SearchEffect
+import com.ebook.find.mvvm.viewmodel.SearchIntent
+import com.ebook.find.mvvm.viewmodel.SearchState
 import com.ebook.find.mvvm.viewmodel.SearchViewModel
 import com.ebook.find.search.SearchProgress
 import com.ebook.find.view.SearchBookItem
 import com.ebook.find.view.findNoticeText
 import com.therouter.TheRouter
 import com.therouter.router.Route
-import com.xrn1997.common.mvvm.compose.BaseMvvmRefreshActivity
+import com.xrn1997.common.mvi.compose.BaseMviComposeActivity
 import com.xrn1997.common.ui.ExplodeOverlay
 import com.xrn1997.common.ui.ExplodeState
-import com.xrn1997.common.ui.LoadMoreFooter
+import com.xrn1997.common.ui.RefreshableList
+import com.xrn1997.common.ui.loadMoreFooterItem
 import com.xrn1997.common.ui.rememberExplodeState
-import com.xrn1997.common.ui.theme.MyApplicationTheme
 import dagger.hilt.android.AndroidEntryPoint
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -132,7 +134,7 @@ private const val KEYBOARD_SHOW_GRACE_MS = 600L
  */
 @AndroidEntryPoint
 @Route(path = KeyCode.Find.SEARCH_PATH)
-class SearchActivity : BaseMvvmRefreshActivity<SearchViewModel>() {
+class SearchActivity : BaseMviComposeActivity<SearchState, SearchIntent, SearchEffect, SearchViewModel>() {
     override val viewModel: SearchViewModel by viewModels()
 
     /** 输入框文本（纯 View 状态，不进 VM——对齐 SearchViewModel 的状态划分约定） */
@@ -155,9 +157,21 @@ class SearchActivity : BaseMvvmRefreshActivity<SearchViewModel>() {
 
     override fun enableToolbar(): Boolean = false
 
-    override fun enableLoadMore(): Boolean = true
+    override fun onOverlayRetry() {
+        viewModel.dispatch(SearchIntent.Retry)
+    }
 
-    override fun enableRefresh(): Boolean = false
+    override suspend fun handleEffect(effect: SearchEffect) {
+        when (effect) {
+            is SearchEffect.ShowNotice -> {
+                val text = findNoticeText(this, effect.notice)
+                reportFailure(TAG, effect.notice.cause, text) { showToast(it) }
+            }
+            is SearchEffect.ReportError -> {
+                reportFailure(TAG, effect.error) { showToast(it) }
+            }
+        }
+    }
 
     /**
      * 自定义页面骨架：顶部搜索栏 + 基类列表区（含三层覆盖层）+ 覆盖在列表区之上的历史面板。
@@ -172,6 +186,7 @@ class SearchActivity : BaseMvvmRefreshActivity<SearchViewModel>() {
     @OptIn(ExperimentalLayoutApi::class)
     @Composable
     override fun HomePage(modifier: Modifier) {
+        val state by viewModel.uiState.collectAsStateWithLifecycle()
         val imeVisible = WindowInsets.isImeVisible
         keyboardController = LocalSoftwareKeyboardController.current
         val focusRequester = remember { FocusRequester() }
@@ -189,7 +204,7 @@ class SearchActivity : BaseMvvmRefreshActivity<SearchViewModel>() {
         // 进入即加载全量历史（对齐旧 initView 末尾的 querySearchHistory("")，
         // 取该类型全部历史，语义见 ADR-0005）；随后聚焦弹键盘，宽限期后仍无键盘则兜底开面板
         LaunchedEffect(Unit) {
-            viewModel.querySearchHistory()
+            viewModel.dispatch(SearchIntent.QueryHistory)
             delay(100.milliseconds)
             focusRequester.requestFocus()
             keyboardController?.show()
@@ -223,6 +238,7 @@ class SearchActivity : BaseMvvmRefreshActivity<SearchViewModel>() {
                 HistoryPanelWithReveal(
                     modifier = Modifier.matchParentSize(),
                     historyVisible = historyVisible,
+                    histories = state.historyList,
                 )
                 Image(
                     painter = painterResource(CommonR.drawable.bg_shadow),
@@ -240,68 +256,61 @@ class SearchActivity : BaseMvvmRefreshActivity<SearchViewModel>() {
     }
 
     /**
-     * 搜索结果列表（与迁移前一致：复用基类 LazyListState 保证触底检测正确）。
+     * 搜索结果列表（与迁移前一致：使用 [RefreshableList] 关闭下拉刷新、保留触底加载更多）。
      *
      * 列表上方是聚合搜索的书源进度（[SourceProgressRow]）：它钉在列表外而不是做成首个 item，
      * 因为「已收到 X/Y」说的就是「还在等多久」，跟着列表滚走等于在最需要的时候消失。
      */
     @Composable
-    override fun PageContent(state: LazyListState) {
-        val books by viewModel.list.collectAsState()
-        val progress by viewModel.searchProgress.collectAsState()
-        val notice by viewModel.findNotice.collectAsState()
-        // 加载更多底部状态：由基类渲染镜像推导，失败可点重试
-        val loadingMore by remember { isLoadingMoreState }
-        val loadMoreFailed by remember { loadMoreFailedState }
-        val hasMore by remember { hasMoreDataState }
-        // 文案在组合期解析好再交给一次性上报（LaunchedEffect 不是 Composable 上下文）
-        val pendingNotice = notice?.let { it to findNoticeText(it) }
-        // 加书架失败：VM 只给结论，句子在这里取、上报仍走共享的 reportFailure
-        // （「A0230 会话过期已由网络层全局处置、这里只记日志不重复提示」由它收口，见 ADR-0061）
-        LaunchedEffect(pendingNotice) {
-            pendingNotice?.let { (conclusion, text) ->
-                viewModel.reportFailure(conclusion.cause, text)
-                viewModel.consumeFindNotice()
-            }
-        }
+    override fun PageContent(state: SearchState) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            if (progress.isRunning) {
-                SourceProgressRow(progress)
+            if (state.searchProgress.isRunning) {
+                SourceProgressRow(state.searchProgress)
             }
-            LazyColumn(
-                state = state,
+            RefreshableList(
+                isRefreshing = false,
+                isLoadingMore = state.refresh.isLoadingMore,
+                onRefresh = {},
+                onLoadMore = { viewModel.dispatch(SearchIntent.LoadMore) },
+                enableRefresh = false,
+                enableLoadMore = state.canLoadMore,
+                loadMoreFailed = state.refresh.loadMoreFailed,
+                hasMoreData = state.refresh.hasMoreData,
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
-                contentPadding = PaddingValues(
-                    start = CommonUiTokens.pagePadding,
-                    top = CommonUiTokens.sectionSpacing,
-                    end = CommonUiTokens.pagePadding,
-                    bottom = CommonUiTokens.pagePadding
-                ),
-                // 条目改为独立圆角卡片（见 SearchBookItem），用间距分隔替代条目内分割线
-                verticalArrangement = Arrangement.spacedBy(CommonUiTokens.listSpacing)
-            ) {
-                // key 必须是 noteUrl：聚合结果跨源追加，同一条目重复出现时内容相等而 key 重复会让 LazyColumn 直接抛异常
-                items(books, key = { it.noteUrl }) { searchBook ->
-                    SearchBookItem(
-                        searchBook = searchBook,
-                        onItemClick = {
-                            TheRouter.build(KeyCode.Book.DETAIL_PATH)
-                                .withInt("from", FROM_SEARCH)
-                                .withObject("data", searchBook)
-                                .navigation(this@SearchActivity)
-                        },
-                        onAddShelf = { viewModel.addBookToShelf(searchBook) }
-                    )
-                }
-                // 触底加载反馈：加载中 / 失败重试 / 没有更多
-                item {
-                    LoadMoreFooter(
-                        isLoadingMore = loadingMore,
-                        loadMoreFailed = loadMoreFailed,
-                        hasMoreData = hasMore,
-                        onRetry = { retryLoadMore() },
+            ) { listState ->
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(
+                        start = CommonUiTokens.pagePadding,
+                        top = CommonUiTokens.sectionSpacing,
+                        end = CommonUiTokens.pagePadding,
+                        bottom = CommonUiTokens.pagePadding
+                    ),
+                    // 条目改为独立圆角卡片（见 SearchBookItem），用间距分隔替代条目内分割线
+                    verticalArrangement = Arrangement.spacedBy(CommonUiTokens.listSpacing)
+                ) {
+                    // key 必须是 noteUrl：聚合结果跨源追加，同一条目重复出现时内容相等而 key 重复会让 LazyColumn 直接抛异常
+                    items(state.list, key = { it.noteUrl }) { searchBook ->
+                        SearchBookItem(
+                            searchBook = searchBook,
+                            onItemClick = {
+                                TheRouter.build(KeyCode.Book.DETAIL_PATH)
+                                    .withInt("from", FROM_SEARCH)
+                                    .withObject("data", searchBook)
+                                    .navigation(this@SearchActivity)
+                            },
+                            onAddShelf = { viewModel.dispatch(SearchIntent.AddBookToShelf(searchBook)) }
+                        )
+                    }
+                    // 触底加载反馈：加载中 / 失败重试 / 没有更多
+                    loadMoreFooterItem(
+                        isLoadingMore = state.refresh.isLoadingMore,
+                        loadMoreFailed = state.refresh.loadMoreFailed,
+                        hasMoreData = state.refresh.hasMoreData,
+                        onRetry = { viewModel.dispatch(SearchIntent.RetryLoadMore) },
                     )
                 }
             }
@@ -317,8 +326,11 @@ class SearchActivity : BaseMvvmRefreshActivity<SearchViewModel>() {
      * @param modifier 必须由 BoxScope 调用方传入 matchParentSize（面板覆盖整个列表区）
      */
     @Composable
-    private fun HistoryPanelWithReveal(modifier: Modifier, historyVisible: Boolean) {
-        val histories by viewModel.successEvent.collectAsState(initial = emptyList())
+    private fun HistoryPanelWithReveal(
+        modifier: Modifier,
+        historyVisible: Boolean,
+        histories: List<SearchHistoryEntity>,
+    ) {
         val explodeState = rememberExplodeState()
         // ⚠️ 仅在 Shape lambda（布局期）内读取 .value；组合期读取会导致逐帧重组
         val revealFraction = remember { Animatable(0f) }
@@ -361,7 +373,7 @@ class SearchActivity : BaseMvvmRefreshActivity<SearchViewModel>() {
                     query = history.content
                     toSearch()
                 },
-                onClean = { viewModel.cleanSearchHistory() },
+                onClean = { viewModel.dispatch(SearchIntent.CleanHistory) },
             )
         }
     }
@@ -385,13 +397,17 @@ class SearchActivity : BaseMvvmRefreshActivity<SearchViewModel>() {
         }
         hasSearched = true
         panelForcedOpen = false
-        viewModel.insertSearchHistory(key)
+        viewModel.dispatch(SearchIntent.InsertHistory(key))
         keyboardController?.hide()
         lifecycleScope.launch {
             delay(SEARCH_AFTER_KEYBOARD_HIDE_DELAY_MS.milliseconds)
             // 不再由页面重置页码：聚合搜索的分页游标按源住在 AggregationSession 里
-            viewModel.toSearchBooks(key)
+            viewModel.dispatch(SearchIntent.Search(key))
         }
+    }
+
+    private companion object {
+        private const val TAG = "SearchActivity"
     }
 }
 
@@ -645,7 +661,7 @@ private fun HistoryPanel(
 @Preview(showBackground = true, widthDp = 360)
 @Composable
 private fun SearchBarRowPreview() {
-    MyApplicationTheme {
+    AppPreview {
         SearchBarRow(
             query = "",
             onQueryChange = {},
@@ -663,7 +679,7 @@ private fun SearchBarRowPreview() {
 @Preview(showBackground = true, widthDp = 360, heightDp = 320)
 @Composable
 private fun HistoryPanelPreview() {
-    MyApplicationTheme {
+    AppPreview {
         HistoryPanel(
             modifier = Modifier.fillMaxSize(),
             histories = List(3) { i -> SearchHistoryEntity(2, "示例历史 ${i + 1}", 0L) },

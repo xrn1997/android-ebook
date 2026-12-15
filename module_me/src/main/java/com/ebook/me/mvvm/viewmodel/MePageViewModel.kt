@@ -6,14 +6,14 @@ import com.ebook.common.domain.ThemeModeManager
 import com.ebook.common.domain.UserSessionManager
 import com.ebook.common.repository.ProfileRepository
 import com.ebook.common.repository.ShelfRepository
-import com.xrn1997.common.mvvm.model.NoOpModel
-import com.xrn1997.common.mvvm.viewmodel.BaseViewModel
+import com.xrn1997.common.mvi.MviViewModel
+import com.xrn1997.common.mvi.NoEffect
+import com.xrn1997.common.mvi.NoIntent
+import com.xrn1997.common.mvi.UiState
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 /**
@@ -46,25 +46,18 @@ data class ReadingStats(
     val recentBookName: String? = null,
 )
 
+/** 我的页整体状态快照（个人信息 + 阅读概览 + 外观主题模式）。 */
+data class MePageState(
+    val meState: MeUiState = MeUiState(),
+    val readingStats: ReadingStats = ReadingStats(),
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+) : UiState
+
 /**
  * 我的页（Compose）ViewModel。
  *
  * 页面经 TheRouter 的 ServiceProvider 暴露（非 Hilt 创建），无法直接 @Inject，
  * 因此把页面依赖（个人资料 + 登录态 + 书架数据 + 外观主题模式）收进 ViewModel 注入，页面经 hiltViewModel() 获取。
- *
- * 继承 [BaseViewModel] 对齐全仓 ViewModel 约定（见 docs/architecture.md「Hilt 与 Application」）；Model 用 [NoOpModel] 占位——
- * 本页依赖直接注入三个仓库（UseCase 式），没有也不需要一个 Model 门面类。
- *
- * 状态分三条流：
- * - [meState]：登录态（[UserSessionManager]）+ 资料（[ProfileRepository]）合并，
- *   页面只收集一个状态流，避免在 Composable 里散落多条 collectAsState 与回退判断
- *   （命名避开基类的 uiState，后者专驱加载/错误覆盖层，与 BookDetailViewModel/CacheManageViewModel 同约定）
- * - [readingStats]：书架本地数据（[ShelfRepository.observeBookShelf]），Room 失效追踪自动推送，
- *   阅读 App 的「我的」页核心内容，无后端也真实可读
- * - [themeMode]：当前外观主题模式，转发 [ThemeModeManager.themeMode]（与 `SettingViewModel.themeMode`
- *   同一个来源），供头部渐变按深浅色适配
- *
- * WhileSubscribed(5s)：切走 Tab 停止合并，切回立即用缓存值，兼顾省电与即时刷新。
  */
 @HiltViewModel
 class MePageViewModel @Inject constructor(
@@ -72,48 +65,46 @@ class MePageViewModel @Inject constructor(
     userSessionManager: UserSessionManager,
     bookShelfRepository: ShelfRepository,
     themeModeManager: ThemeModeManager,
-) : BaseViewModel<NoOpModel>(NoOpModel()) {
+) : MviViewModel<MePageState, NoIntent, NoEffect>(
+    MePageState(themeMode = themeModeManager.themeMode.value)
+) {
 
-    val meState: StateFlow<MeUiState> = combine(
-        userSessionManager.isLoggedIn,
-        userSessionManager.currentUser,
-        profileRepository.nickname,
-        profileRepository.pictureUrl,
-    ) { isLoggedIn, user, nickname, pictureUrl ->
-        MeUiState(
-            isLoggedIn = isLoggedIn,
-            nickname = nickname.ifEmpty { user?.nickname.orEmpty() },
-            username = user?.username.orEmpty(),
-            avatarUrl = pictureUrl.ifEmpty { user?.avatar.orEmpty() },
-        )
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = MeUiState(),
-    )
-
-    /** 书架统计：observeBookShelf 按 finalDate 倒序，first 即最近在读 */
-    val readingStats: StateFlow<ReadingStats> = bookShelfRepository.observeBookShelf()
-        .map { books ->
-            ReadingStats(
-                shelfCount = books.size,
-                recentBookName = books.firstOrNull()?.bookInfo?.name,
-            )
+    init {
+        viewModelScope.launch {
+            combine(
+                userSessionManager.isLoggedIn,
+                userSessionManager.currentUser,
+                profileRepository.nickname,
+                profileRepository.pictureUrl,
+            ) { isLoggedIn, user, nickname, pictureUrl ->
+                MeUiState(
+                    isLoggedIn = isLoggedIn,
+                    nickname = nickname.ifEmpty { user?.nickname.orEmpty() },
+                    username = user?.username.orEmpty(),
+                    avatarUrl = pictureUrl.ifEmpty { user?.avatar.orEmpty() },
+                )
+            }.collect { me ->
+                setState { copy(meState = me) }
+            }
         }
-        .stateIn(
-            scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(5_000),
-            initialValue = ReadingStats(),
-        )
+        viewModelScope.launch {
+            bookShelfRepository.observeBookShelf()
+                .map { books ->
+                    ReadingStats(
+                        shelfCount = books.size,
+                        recentBookName = books.firstOrNull()?.bookInfo?.name,
+                    )
+                }
+                .collect { stats ->
+                    setState { copy(readingStats = stats) }
+                }
+        }
+        viewModelScope.launch {
+            themeModeManager.themeMode.collect { mode ->
+                setState { copy(themeMode = mode) }
+            }
+        }
+    }
 
-    /**
-     * 当前外观主题模式（浅色 / 深色 / 跟随系统），转发 [ThemeModeManager.themeMode]。
-     *
-     * 页面读的是这一条而不是 `ThemeModeManager.instance?.themeMode`：同一份状态只能有一个访问路径，
-     * 而伴生对象那条路**在 Application 装好单例前会静默降级成 [ThemeMode.SYSTEM]**（可空 + `?:`），
-     * 用户设的深色会被悄悄忽略、还不报错；经 Hilt 注入的单例没有这层可空性。
-     * 也不在 VM 里另存一份 StateFlow（`stateIn` 复制）：那会让「设置页写、我的页读」出现两个值，
-     * 转发同一实例才是单源。与 `SettingViewModel.themeMode` 同为转发，两页永远看到同一个值。
-     */
-    val themeMode: StateFlow<ThemeMode> = themeModeManager.themeMode
+    override fun handleIntent(intent: NoIntent) = Unit
 }

@@ -31,7 +31,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,13 +54,16 @@ import com.ebook.common.ui.InfoChip
 import com.ebook.common.ui.SectionLabel
 import com.ebook.common.ui.preview.AppPreview
 import com.ebook.me.R
+import com.ebook.me.mvvm.viewmodel.SettingEffect
+import com.ebook.me.mvvm.viewmodel.SettingIntent
+import com.ebook.me.mvvm.viewmodel.SettingUiState
 import com.ebook.me.mvvm.viewmodel.SettingViewModel
 import com.ebook.me.mvvm.viewmodel.UpdateState
 import com.ebook.me.util.normalizeVersionTag
 import com.therouter.TheRouter
 import com.therouter.router.Route
 import com.therouter.router.matchRouteMap
-import com.xrn1997.common.mvvm.compose.BaseMvvmActivity
+import com.xrn1997.common.mvi.compose.BaseMviComposeActivity
 import com.xrn1997.common.util.ToastUtil
 import dagger.hilt.android.AndroidEntryPoint
 
@@ -75,7 +77,7 @@ import dagger.hilt.android.AndroidEntryPoint
  * - 「夜间模式跟随系统」为开关型条目（右侧 Switch，默认开）：开启时跟随系统深色状态；
  *   关闭后下方展开「日间模式 / 夜间模式」子菜单，选中项带勾选标记
  * - 「清除缓存」「书源管理」带箭头进各自的二级页（本页不直接执行清理，也不改书源清单；
- *   书源行的副标题是当前书源总数，来自 [SettingViewModel.sourcesCount]）
+ *   书源行的副标题是当前书源总数，来自 [com.ebook.me.mvvm.viewmodel.SettingUiState.sourcesCount]）
  * - 「版本」为动作型条目（点击触发真实更新检查，无箭头）：主动检查即时弹结果
  *   （检查中/已是最新/发现新版本可下载/检查失败）；进页时另有 7 天限频的静默刷新，
  *   有新版时版本号旁展示「新版」角标（不弹窗）
@@ -85,7 +87,8 @@ import dagger.hilt.android.AndroidEntryPoint
  */
 @AndroidEntryPoint
 @Route(path = KeyCode.Me.SETTING_PATH)
-class SettingActivity : BaseMvvmActivity<SettingViewModel>() {
+class SettingActivity :
+    BaseMviComposeActivity<SettingUiState, SettingIntent, SettingEffect, SettingViewModel>() {
     override val viewModel: SettingViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
@@ -96,21 +99,14 @@ class SettingActivity : BaseMvvmActivity<SettingViewModel>() {
     override fun onResume() {
         super.onResume()
         // 缓存管理页返回后：入口行大小要与实际清理结果同步
-        viewModel.refreshCacheSize()
+        viewModel.dispatch(SettingIntent.RefreshCacheSize)
         // 角标按「当前装机版本 vs 上次检查到的 tag」现场派生：用户可能装着新版本就回到本页，
         // 不重算会让「新版」一直挂着（VM 比页面活得久，构造时算一次不够）
-        viewModel.refreshUpdateBadge()
+        viewModel.dispatch(SettingIntent.RefreshUpdateBadge)
     }
 
     @Composable
-    override fun PageContent() {
-        val cacheSize by viewModel.cacheSize.collectAsState()
-        val isLoggedIn by viewModel.isLoggedIn.collectAsState()
-        val updateState by viewModel.updateState.collectAsState()
-        val hasUpdateAvailable by viewModel.hasUpdateAvailable.collectAsState()
-        val themeMode by viewModel.themeMode.collectAsState()
-        val sourcesCount by viewModel.sourcesCount.collectAsState()
-        val serverAddress by viewModel.serverAddressState.collectAsState()
+    override fun PageContent(state: SettingUiState) {
         // 书源管理页住在 module_find：集成态有这条路由，module_me 独立运行时没有。
         // 不在独立态留一个点了没反应的入口（ADR-0026 的既有处置口径）。
         val showBookSource = remember {
@@ -118,20 +114,20 @@ class SettingActivity : BaseMvvmActivity<SettingViewModel>() {
         }
 
         SettingScreen(
-            cacheSize = cacheSize,
-            sourcesCount = sourcesCount,
+            cacheSize = state.cacheSize,
+            sourcesCount = state.sourcesCount,
             showBookSource = showBookSource,
             // 版本号经 VM 转发：与「是否有新版」的比较基准同源（ReleaseStateStore）
             appVersion = viewModel.appVersionName,
-            isLoggedIn = isLoggedIn,
-            hasUpdateAvailable = hasUpdateAvailable,
-            updateState = updateState,
-            themeMode = themeMode,
+            isLoggedIn = state.isLoggedIn,
+            hasUpdateAvailable = state.hasUpdateAvailable,
+            updateState = state.updateState,
+            themeMode = state.themeMode,
             onCheckUpdate = {
-                viewModel.checkUpdate()
+                viewModel.dispatch(SettingIntent.CheckUpdate)
             },
             onDismissUpdateDialog = {
-                viewModel.consumeUpdateDialog()
+                viewModel.dispatch(SettingIntent.ConsumeUpdateDialog)
             },
             onOpenCacheManage = {
                 TheRouter.build(KeyCode.Me.CACHE_PATH).navigation()
@@ -143,21 +139,28 @@ class SettingActivity : BaseMvvmActivity<SettingViewModel>() {
                 TheRouter.build(KeyCode.Me.ABOUT_PATH).navigation()
             },
             onThemeSelected = { mode ->
-                viewModel.setThemeMode(mode)
+                viewModel.dispatch(SettingIntent.SetThemeMode(mode))
             },
             onLogout = {
                 // 页面只发起。登出要先挂一个网络请求，收尾若放在本页作用域里，
                 // 用户在请求回来前转屏就会把「清本地会话」一起取消掉；整条链改由 VM 跑完，
-                // 提示与关页经基类命令通道下发（见 SettingViewModel.runLogout）
-                viewModel.logout()
+                // 提示与关页经副作用流下发
+                viewModel.dispatch(SettingIntent.Logout)
             },
-            isServerAddressConfigured = serverAddress.isConfigured,
-            isServerRestartPending = serverAddress.pendingRestart,
+            isServerAddressConfigured = state.serverAddressState.isConfigured,
+            isServerRestartPending = state.serverAddressState.pendingRestart,
             onOpenServerAddress = {
                 TheRouter.build(KeyCode.Me.SERVER_ADDRESS_PATH).navigation()
             },
             onRestartApp = { restartApp(this) },
         )
+    }
+
+    override suspend fun handleEffect(effect: SettingEffect) {
+        when (effect) {
+            is SettingEffect.ShowToast -> showToast(effect.text)
+            SettingEffect.Finish -> finish()
+        }
     }
 }
 

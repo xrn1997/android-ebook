@@ -1,6 +1,7 @@
 package com.ebook.find.booksource
 
 import android.content.ContentResolver
+import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -44,8 +45,6 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -79,7 +78,7 @@ import com.ebook.common.ui.preview.sampleNativeSource
 import com.ebook.common.ui.preview.sampleScriptSource
 import com.ebook.find.R
 import com.therouter.router.Route
-import com.xrn1997.common.mvvm.compose.BaseMvvmActivity
+import com.xrn1997.common.mvi.compose.BaseMviComposeActivity
 import com.xrn1997.common.util.ToastUtil
 import dagger.hilt.android.AndroidEntryPoint
 import java.text.SimpleDateFormat
@@ -110,7 +109,12 @@ import kotlinx.coroutines.withContext
  */
 @AndroidEntryPoint
 @Route(path = KeyCode.Find.BOOK_SOURCE_PATH)
-class BookSourceManageActivity : BaseMvvmActivity<BookSourceViewModel>() {
+class BookSourceManageActivity : BaseMviComposeActivity<
+    BookSourceViewModel.BookSourcePageState,
+    BookSourceIntent,
+    BookSourceEffect,
+    BookSourceViewModel,
+    >() {
     override val viewModel: BookSourceViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
@@ -118,9 +122,15 @@ class BookSourceManageActivity : BaseMvvmActivity<BookSourceViewModel>() {
         toolbarTitle.value = getString(R.string.book_source_title)
     }
 
+    override suspend fun handleEffect(effect: BookSourceEffect) {
+        when (effect) {
+            is BookSourceEffect.ShowNotice -> showToast(noticeMessage(this, effect.notice))
+            is BookSourceEffect.ShowToast -> showToast(effect.text)
+        }
+    }
+
     @Composable
-    override fun PageContent() {
-        val state by viewModel.bookSourceState.collectAsState()
+    override fun PageContent(state: BookSourceViewModel.BookSourcePageState) {
         val context = LocalContext.current
         val resolver = context.contentResolver
         // 协程作用域跟着组合走：SAF 回调回来时页面仍在栈顶，读写完的 Toast 也发得到
@@ -131,15 +141,6 @@ class BookSourceManageActivity : BaseMvvmActivity<BookSourceViewModel>() {
         val exportEmptyText = stringResource(R.string.book_source_export_empty)
         val exportSuccessText = stringResource(R.string.book_source_export_success)
         val exportFailedText = stringResource(R.string.book_source_export_failed)
-        val noticeText = state.notice?.let { noticeMessage(it) }
-
-        // 一次性提示：弹完立刻清零，否则页面重组（如清单再来一帧）会把同一条 Toast 再弹一遍
-        LaunchedEffect(state.notice) {
-            if (noticeText != null) {
-                ToastUtil.showShort(context, noticeText)
-                viewModel.consumeNotice()
-            }
-        }
 
         // 待写入的导出内容：SAF 的 CreateDocument 只回一个用户选定的 Uri，「要写哪一份」得自己存住。
         // 用页面状态而不是 ViewModel，是因为它纯粹属于这次文件对话框的往返，
@@ -190,8 +191,10 @@ class BookSourceManageActivity : BaseMvvmActivity<BookSourceViewModel>() {
                     }
                 }
             },
-            onSetDefault = { url -> viewModel.setDefaultSource(url) },
-            onToggleEnabled = { url, enabled -> viewModel.setEnabled(url, enabled) },
+            onSetDefault = { url -> viewModel.dispatch(BookSourceIntent.SetDefaultSource(url)) },
+            onToggleEnabled = { url, enabled ->
+                viewModel.dispatch(BookSourceIntent.SetEnabled(url, enabled))
+            },
             onExportSource = { item ->
                 // null = ViewModel 按出身拒了（脚本行的导出随 Plan 2 补，它自己记了日志）：
                 // 页面本就不给脚本行渲染这个入口，这里只是不让越界的调用去弹一个「最后写不出东西」的文件对话框
@@ -201,9 +204,9 @@ class BookSourceManageActivity : BaseMvvmActivity<BookSourceViewModel>() {
                     exportLauncher.launch(buildExportFileName(item.rule.name))
                 }
             },
-            onDelete = { url -> viewModel.removeSource(url) },
-            onConfirmImport = { items -> viewModel.confirmImport(items) },
-            onDismissPreview = { viewModel.dismissPreview() },
+            onDelete = { url -> viewModel.dispatch(BookSourceIntent.RemoveSource(url)) },
+            onConfirmImport = { items -> viewModel.dispatch(BookSourceIntent.ConfirmImport(items)) },
+            onDismissPreview = { viewModel.dispatch(BookSourceIntent.DismissPreview) },
         )
     }
 }
@@ -763,15 +766,14 @@ private fun scriptWarningRes(warning: ScriptWarning): Int = when (warning) {
  * ViewModel 侧的 [BookSourceViewModel.Notice] 只带语义与数字，资源解析放在这里，
  * 于是「导入结果统计」这类带参文案的模板也留在 `strings.xml` 里可译。
  */
-@Composable
-private fun noticeMessage(notice: BookSourceViewModel.Notice): String = when (notice) {
+private fun noticeMessage(context: Context, notice: BookSourceViewModel.Notice): String = when (notice) {
     BookSourceViewModel.Notice.ImportUnreadable ->
-        stringResource(R.string.book_source_import_unreadable)
+        context.getString(R.string.book_source_import_unreadable)
 
     BookSourceViewModel.Notice.DeleteMissing ->
-        stringResource(R.string.book_source_delete_missing)
+        context.getString(R.string.book_source_delete_missing)
 
-    is BookSourceViewModel.Notice.Imported -> stringResource(
+    is BookSourceViewModel.Notice.Imported -> context.getString(
         R.string.book_source_import_result,
         notice.success,
         notice.overwritten,

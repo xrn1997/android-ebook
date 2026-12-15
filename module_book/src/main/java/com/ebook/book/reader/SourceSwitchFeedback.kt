@@ -97,14 +97,9 @@ enum class SwitchFailureHint {
 /**
  * 异常 → 提示档。
  *
- * 为什么面板要自己显示失败而不是靠 ViewModel 的 `reportFailure`：后者经基类的一次性命令通道
- * （`sendToast`）出口，而该通道只有**被 `MvvmBinder` 绑定的那个 ViewModel** 会被收集
- * （本宿主绑的是 `BookReadViewModel`，`SourceSwitchViewModel` 不在其中）——它的命令只会堆在
- * Channel 里随 VM 销毁丢弃（不报错、不闪退，只是永远不响）。
- * **面板内联因此是本条链路上唯一的提示出口**：`SourceSwitchViewModel` 里那条 `reportFailure`
- * 已于 2026-09-08 删除（写了等于没写），失败原因一律经 VM 状态与 `Result` 交到这里。
+ * 失败原因一律经 VM 状态与 `Result` 交到这里由面板内联渲染（`SourceSwitchViewModel` 不发 Toast）。
  * 另：`SearchFailed` 不走本函数——它由「候选那一轮出了失败状态」这一事实直接给出，
- * 与异常类型无关（能整流出问题的异常种类不值得为它分文案）。
+ * 与异常类型无关。
  */
 internal fun switchFailureHintOf(e: Throwable): SwitchFailureHint = when (e) {
     is BookSourceNotFoundException -> SwitchFailureHint.SourceInvalid

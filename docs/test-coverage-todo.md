@@ -40,9 +40,7 @@
   `?page=` 查询式与页码段在中段的模板不裁；`module_find/src/test/.../mvvm/viewmodel/BookPageMergeTest.kt`
   （5 例，纯 JVM）锁死「按 noteUrl 去重」与「本页无新条目 = 到底」（站点越界页以 HTTP 200 重复返回首页
   书目，只看空页判不到底；重复条目还会撞 `LazyColumn` 的 item key 而抛异常）。
-  **已收口（2026-11-01 分页会话单主，ADR-0057）**：ViewModel 侧的页码递增、在途闸门与信号时序
-  收进 `PageSession` 后，协议本身由 `PageSessionTest`（11 例，纯 JVM）锁住，宿主接线由
-  `ChoiceBookViewModelTest`（Robolectric + 假仓库：连点触底只向仓库发一笔请求）锁住
+  **已收口（ADR-0057，后由 ADR-0062 迁入 `lib_common` 0.5.0）**：`PageSession` 已随 MVI 迁移退场，分页与刷新状态机改由上游 `PaginationController` + `RefreshController` 收口；`ChoiceBookViewModelTest` 仍以 Robolectric 运行（用例通过真实 `Dispatchers.IO` 轮询），翻页接线用真 `BookSourceRepository` / `BookShelfManager`、只替换 parser 与 resolver/书架仓库假件来锁定。
 - [x] 为导入判重与处置添加回归测试（ADR-0023）
   —— 判重口径由 `lib_book_common/src/test/.../domain/DuplicateBookDetectorTest.kt` 锁死（6 例，纯 JVM）：
   同名同作者命中、**同名不同作者不命中**（命中即给删除入口，误判等于删掉另一本书）、作者占位词两边归空、
@@ -81,8 +79,9 @@
   —— 该模块原先 8 个测试是 7 个 `LoginScreensRenderTest` 渲染冒烟 + 1 个示例，发码倒计时的 60 秒口径只靠
   页面断言间接覆盖。倒计时抽成 `CodeResendCountdown` 后，时间口径由 `CodeResendCountdownTest`（5 例，纯 JVM，
   虚拟时间）锁住：启动即 60、每秒递减、60 秒归零、重启不叠加、宿主 scope 取消后不再写状态；注册/验证/改密
-  四屏的渲染仍由 `LoginScreensRenderTest` 覆盖。**仍未覆盖**：两个 VM 的发码/注册/改密请求编排与页面级 Toast
-  （需要 `UserRepository` 假件与命令通道观测），只能人工装机验证。
+  四屏的渲染仍由 `LoginScreensRenderTest` 覆盖。**已补（ADR-0062）**：`LoginViewModelTest`、`RegisterViewModelTest`、
+  `ModifyPwdViewModelTest` 以假账号窄面 + `uiEffect` 收集锁住登录/注册/改密的副作用顺序与各请求入口的 A0230 静默；
+  发码请求编排本身仍只能人工装机验证。
 - [x] 为下载中心的焦点章派生与刷新编排（`DownloadCenterSession`）添加回归测试（架构深化 C8，2026-11-01，ADR-0060）
   —— `module_book/src/test/.../download/DownloadCenterSessionTest.kt`（4 例，纯 JVM，无 Android 依赖）锁住会话单主：
   一级卡片与二级选章**同读** `activeChapter(tasks)` 得到同一个焦点章（旧写法两处各算、靠「与一级卡片同口径」
@@ -100,9 +99,7 @@
   （不依赖服务端 total）、page/pageSize 透传、非成功业务码与数据源异常的失败翻译、
   data=null 兜底。页合并（去重 + 全局时间倒序）由 module_book 的 `MergeCommentPageTest` 锁住；
   mock 聚合查询的切页契约（页间不重叠、并集覆盖全集）补进 `CommentNetworkTestTest`。
-  **已收口（2026-11-01 分页会话单主，ADR-0057）**：翻页状态机接线（游标推进、在途闸门、信号时序）
-  收进 `PageSession` 后，协议由 `PageSessionTest` 锁住，宿主接线由 `BookCommentsViewModelTest`
-  （Robolectric + 假仓库：刷新后第一次触底取第 2 页、连点只放行一笔）锁住
+  **已收口（ADR-0057，后由 ADR-0062 迁入 `lib_common` 0.5.0）**：`PageSession` 已随 MVI 迁移退场，翻页控制改为上游 `PaginationController(initialPage = 1)` + `RefreshController`，`BookCommentsViewModelTest` 现已脱离 Robolectric 改为纯 JVM 测试。
 - [ ] 为 Compose 页面添加 UI 测试
   —— 首个样例已落地：`module_book/src/test/.../shelf/DownloadQueueActionRenderTest.kt`，
   锁住书架顶栏下载角标在 1/2/3/4 位剩余数下都被完整画出（回归的是 material3 1.4.0 起
@@ -119,7 +116,7 @@
   在架查询命中/未命中；加架（含挂起期间换书不标记新书、追更换目录实例不误判换书）；追更收口：末章判定、`tag` 归属门、单飞、回读目录整体替换、
   回读期间换书即作废；换源 `adoptAfterSourceSwitch` 整行收下并把位置复位到新条目；三个收书入口写阅读会话标记
   （`openFromStore` 取不到行时不写、`saveProgress` 不碰它）。
-  `ReadingProgressFlowTest`（6 例，Robolectric）改为经会话读写，仍是真 ViewModel + 真仓库 + Room 内存库跑真 SQL 的端到端。
+  `ReadingProgressFlowTest`（7 例，Robolectric）以真 ViewModel + 真仓库 + Room 内存库跑真 SQL 的端到端；既有用例经会话读写，新增用例锁「页面只读 `uiState`、只发 `BookReadIntent`」的 MVI 接线。
 - [x] 聚合搜索的轮次协议收进单一会话（`AggregationSession`）后的回归
   —— `module_find/src/test/.../search/AggregationSessionTest.kt`（16 例，纯 JVM）锁协议：
   `startSearch` 整块重置（游标、结束集、已见条目）、`beginRound` 从上一轮观测算请求（活跃源最小游标 +
@@ -297,8 +294,7 @@ push 到设备后供第 2 项的 EPUB 入口使用。
 
 ### 8. module_me 登出收尾、一次性操作闸门与缓存页书籍行（C1、C6，2026-09-06 架构评审轮）
 
-登出的顺序、失败容错、闸门与覆盖层已由 `SettingViewModelTest` 锁死；剩下的正是自动化够不到的
-两面——命令通道（`sendToast`/`sendFinish` 在 lib_common 侧是 internal，测试读不到）与旋转本身。
+登出的顺序、失败容错、闸门与加载态已由 `SettingViewModelTest` 锁死；迁入 MVI 后 `SettingEffect`（`ShowToast` / `Finish`）可经 `uiEffect` 直接收集断言（本组用例仍只锁顺序/闸门/覆盖层，未引入 Turbine）。仍需真机验证的是宿主消费 `SettingEffect` 的 UI 表现与旋转本身。
 
 1. 登录后「我的 → 设置」点「退出登录」并确认：期望等待态转起 → Toast「退出登录成功」→ 页面关闭 →
    「我的」页回到未登录态，昵称与头像一并清掉（不留上一身份）。
@@ -910,7 +906,7 @@ lib_ebook_api 37 / lib_ebook_db 35 / module_login 8 / module_main 4），手写�
 
 **已知待观察（ReaderSession 接线遗留）**：
 
-- 每次翻页都会更新 `readerState.pageIndex`，逐页重组对滚屏顺滑度的影响需装机观察。
+- 每次翻页都会更新 `BookReadState.pageIndex`（投影在 `uiState`），逐页重组对滚屏顺滑度的影响需装机观察。
 - 非末章的进度上报会起一个立即返回的协程（当前按设计接受）。
 
 **评审发现的既有风险（不在本轮修）**：

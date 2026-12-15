@@ -1,11 +1,13 @@
 package com.ebook.common
 
+import android.app.Application
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.collectAsState
 import com.ebook.api.config.ServerAddressStore
 import com.ebook.common.domain.ThemeMode
 import com.ebook.common.domain.ThemeModeManager
 import com.ebook.common.domain.UserSessionManager
+import com.ebook.common.util.SPUtil
 import com.ebook.source.sandbox.SandboxProcess
 import com.xrn1997.common.BaseApplication
 import com.xrn1997.common.ui.theme.AppTheme
@@ -21,6 +23,7 @@ private const val TAG = "BookApplication"
 open class BookApplication : BaseApplication() {
     override fun onCreate() {
         super.onCreate()
+        instance = this
         // 进程门：隔离进程里框架仍会实例化本类（ActivityThread 在隔离进程上只跳过 setupGraphicsSupport、
         // TrafficStats.init 与字体预加载，不跳过 makeApplicationInner）。下面两件事在沙箱里既没用处也做不成：
         // 主题装配不为一个不画 UI 的进程服务，而 ThemeModeManager 的持久化要读 SharedPreferences——
@@ -30,6 +33,7 @@ open class BookApplication : BaseApplication() {
             Logger.i(TAG, "沙箱进程：跳过应用级初始化")
             return
         }
+        SPUtil.init(applicationContext)
         // 启动兜底：换址/清除配置在盘上留下 session_reset_pending。设置页的 NonCancellable
         // 只保住本进程内的「写盘 → 清会话」，而协程在 IO 提交期间被取消、进程被杀、
         // 重启前在旧地址重新登录这三条窗口只能在这里补清。必须赶在首个请求之前：
@@ -95,6 +99,20 @@ open class BookApplication : BaseApplication() {
     interface ServerAddressSessionEntryPoint {
         fun serverAddressStore(): ServerAddressStore
         fun userSessionManager(): UserSessionManager
+    }
+
+    companion object {
+        @Volatile
+        private var instance: Application? = null
+
+        /**
+         * 返回已初始化的 [Application] 实例。
+         *
+         * 供非 Hilt 托管的 TheRouter 服务（如 `LoginProvider`）在延迟初始化时获取应用上下文；
+         * 不在 `BookApplication` 上挂静态 `context` 字段的理由：保留显式初始化门与可空守卫。
+         */
+        fun requireApplication(): Application =
+            checkNotNull(instance) { "BookApplication has not been initialized" }
     }
 }
 

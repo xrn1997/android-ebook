@@ -7,17 +7,31 @@ import com.ebook.common.analyze.source.SourceAdmin
 import com.ebook.common.analyze.source.SourceCatalog
 import com.ebook.common.analyze.source.SourceCodec
 import com.ebook.common.util.reportFailure
-import com.xrn1997.common.mvvm.model.NoOpModel
-import com.xrn1997.common.mvvm.viewmodel.BaseViewModel
+import com.xrn1997.common.mvi.MviViewModel
+import com.xrn1997.common.mvi.UiEffect
+import com.xrn1997.common.mvi.UiIntent
+import com.xrn1997.common.mvi.UiState
+import com.xrn1997.common.mvi.UiText
 import com.xrn1997.common.util.Logger
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
+
+/** 书源管理页用户意图。 */
+sealed interface BookSourceIntent : UiIntent {
+    data class SetDefaultSource(val url: String) : BookSourceIntent
+    data class SetEnabled(val url: String, val enabled: Boolean) : BookSourceIntent
+    data class RemoveSource(val url: String) : BookSourceIntent
+    data class ConfirmImport(val items: List<ImportPreviewItem>) : BookSourceIntent
+    data object DismissPreview : BookSourceIntent
+}
+
+/** 书源管理页一次性副作用。 */
+sealed interface BookSourceEffect : UiEffect {
+    data class ShowNotice(val notice: BookSourceViewModel.Notice) : BookSourceEffect
+    data class ShowToast(val text: UiText) : BookSourceEffect
+}
 
 /**
  * 书源管理页 ViewModel（ADR-0016 第 9 条 / 路线图 P2）。
@@ -42,17 +56,8 @@ import javax.inject.Inject
  * - [SourceAdmin.setDefaultSource] **会顺带启用目标源**，所以「设为默认」不需要
  *   先拨开关，两步走反而会把「点了没换」的现象暴露给用户。
  *
- * 继承 [BaseViewModel] 而非裸 `ViewModel`（docs/architecture.md「Hilt 与 Application」的 VM 基类约定）：本页没有 Model 门面
- * （依赖直接注入 `SourceCatalog` / `SourceAdmin` / `SourceCodec` 三个窄面与导入管线 [SourceImportPlan]），
- * 故用 [NoOpModel] 占位。状态流命名避开基类的 `uiState`（那个只驱加载/错误覆盖层）。
- *
- * **一次性提示为什么不塞进状态流的字符串字段、也不直接 sendToast**：
- * [Notice] 只带语义与数字，文案留给 UI 层经字符串资源解析——中文文案集中在 `strings.xml`
- * 是 domain/VM 层的既有分界（[ValidationResult] 同理）。而它又必须可断言：`sendToast` 走的
- * 命令通道在 lib_common 里是 internal，测试观测不到（`SettingViewModelTest` 已记过这条），
- * 只记日志的失败会「页面没反应、测试也看不出」。故提示进状态流、由 UI 消费后
- * [consumeNotice] 清零；**写库异常这类没有专属文案的失败仍走共享的
- * [reportFailure]**（会话过期只记日志、不重复提示那条不变量由它收口）。
+ * [MviViewModel] 持有 [BookSourcePageState]（清单 + 默认源 + 预览）；一次性提示与写库失败
+ * 经 [BookSourceEffect] 发给页面消费（页面负责翻译文案并弹 Toast），共用 [reportFailure] 统一静默策略。
  */
 @HiltViewModel
 class BookSourceViewModel @Inject constructor(
@@ -60,7 +65,9 @@ class BookSourceViewModel @Inject constructor(
     private val sourceAdmin: SourceAdmin,
     private val sourceCodec: SourceCodec,
     private val importPlan: SourceImportPlan,
-) : BaseViewModel<NoOpModel>(NoOpModel()) {
+) : MviViewModel<BookSourceViewModel.BookSourcePageState, BookSourceIntent, BookSourceEffect>(
+    BookSourcePageState()
+) {
 
     /** 页面一次性提示（只带语义与参数，文案由 UI 层经字符串资源解析） */
     sealed interface Notice {
@@ -96,8 +103,7 @@ class BookSourceViewModel @Inject constructor(
         val sources: List<BookSourceItem> = emptyList(),
         val defaultSourceUrl: String? = null,
         val preview: List<ImportPreviewItem>? = null,
-        val notice: Notice? = null,
-    ) {
+    ) : UiState {
         /**
          * 「共 X 个书源，已启用 Y 个」里的 Y。
          *
@@ -109,39 +115,37 @@ class BookSourceViewModel @Inject constructor(
         val enabledCount: Int get() = sources.count { it.rule.enabled }
     }
 
-    private val _preview = MutableStateFlow<List<ImportPreviewItem>?>(null)
-    private val _notice = MutableStateFlow<Notice?>(null)
+    init {
+        viewModelScope.launch {
+            combine(
+                sourceCatalog.observeSources(),
+                sourceCatalog.observeDefaultSource(),
+            ) { sources, defaultSource ->
+                sources to defaultSource?.sourceUrl
+            }.collect { (sources, defaultUrl) ->
+                setState {
+                    copy(
+                        sources = sources,
+                        defaultSourceUrl = defaultUrl,
+                    )
+                }
+            }
+        }
+    }
 
-    val bookSourceState: StateFlow<BookSourcePageState> = combine(
-        sourceCatalog.observeSources(),
-        sourceCatalog.observeDefaultSource(),
-        _preview,
-        _notice,
-    ) { sources, defaultSource, preview, notice ->
-        BookSourcePageState(
-            sources = sources,
-            defaultSourceUrl = defaultSource?.sourceUrl,
-            preview = preview,
-            notice = notice,
-        )
-    }.stateIn(
-        scope = viewModelScope,
-        // Eagerly 而不是 MePageViewModel 的 WhileSubscribed(5s)：SourceCatalog 的两个流都是**冷流**
-        // （收集时才查 Room、不做共享），Eagerly 让这份查询在 VM 构造时就开始，
-        // 页面首帧组合完即可读到已合并的清单；WhileSubscribed 下无订阅者时不发射，
-        // 只会把同一个查询推到首帧之后。
-        started = SharingStarted.Eagerly,
-        initialValue = BookSourcePageState(),
-    )
-
-    /** 提示已被 UI 取走并展示：清零，避免页面重组时重复弹同一条 */
-    fun consumeNotice() {
-        _notice.value = null
+    override fun handleIntent(intent: BookSourceIntent) {
+        when (intent) {
+            is BookSourceIntent.SetDefaultSource -> setDefaultSource(intent.url)
+            is BookSourceIntent.SetEnabled -> setEnabled(intent.url, intent.enabled)
+            is BookSourceIntent.RemoveSource -> removeSource(intent.url)
+            is BookSourceIntent.ConfirmImport -> confirmImport(intent.items)
+            BookSourceIntent.DismissPreview -> dismissPreview()
+        }
     }
 
     /** 收起导入预览弹层：用户取消预览时由页面调用（[confirmImport] 收尾时也会自己收起） */
-    fun dismissPreview() {
-        _preview.value = null
+    private fun dismissPreview() {
+        setState { copy(preview = null) }
     }
 
     /**
@@ -150,7 +154,7 @@ class BookSourceViewModel @Inject constructor(
      * `SourceAdmin.setDefaultSource` 对库里不存在的 URL 只记日志、静默忽略；本页清单本就来自同一个 Room，
      * 传进不存在的 URL 只可能是竞态，不必额外提示用户。禁用源会被顺带启用（见类注释）。
      */
-    fun setDefaultSource(url: String) {
+    private fun setDefaultSource(url: String) {
         viewModelScope.launch { sourceAdmin.setDefaultSource(url) }
     }
 
@@ -161,7 +165,7 @@ class BookSourceViewModel @Inject constructor(
      * [SourceCatalog.observeSources] 驱动——真没写进去时开关会保持原状，
      * 比「弹一条与界面变化对不上的错误提示」更准。
      */
-    fun setEnabled(url: String, enabled: Boolean) {
+    private fun setEnabled(url: String, enabled: Boolean) {
         viewModelScope.launch { sourceAdmin.setEnabled(url, enabled) }
     }
 
@@ -177,11 +181,17 @@ class BookSourceViewModel @Inject constructor(
      * [reportFailure]（只记日志），现象是「点了删除，界面不提示也没反应」。而分流所需的事实
      * 本页自己就有。
      */
-    fun removeSource(url: String) {
+    private fun removeSource(url: String) {
         viewModelScope.launch {
             sourceAdmin.removeSource(url).onFailure { e ->
-                val rowStillListed = bookSourceState.value.sources.any { it.rule.url == url }
-                if (rowStillListed) reportFailure(e) else _notice.value = Notice.DeleteMissing
+                val rowStillListed = currentState.sources.any { it.rule.url == url }
+                if (rowStillListed) {
+                    reportFailure(TAG, e) { msg ->
+                        sendEffect(BookSourceEffect.ShowToast(UiText.Raw(msg)))
+                    }
+                } else {
+                    sendEffect(BookSourceEffect.ShowNotice(Notice.DeleteMissing))
+                }
             }
         }
     }
@@ -197,13 +207,13 @@ class BookSourceViewModel @Inject constructor(
     suspend fun parseImportJson(jsonStr: String): List<ImportPreviewItem> =
         when (val result = importPlan.parse(jsonStr)) {
             is SourceImportPlan.ParseResult.Parsed -> {
-                _preview.value = result.items
+                setState { copy(preview = result.items) }
                 result.items
             }
 
             SourceImportPlan.ParseResult.Unreadable -> {
-                _preview.value = null
-                _notice.value = Notice.ImportUnreadable
+                setState { copy(preview = null) }
+                sendEffect(BookSourceEffect.ShowNotice(Notice.ImportUnreadable))
                 emptyList()
             }
         }
@@ -215,15 +225,23 @@ class BookSourceViewModel @Inject constructor(
      * [reportFailure] 上报、清空预览并转发统计。中途某条写失败不提前退出——用户看到的清单是一整包，
      * 只告诉他「这一包导入的结果」比「第一笔失败就不管了」更贴合预期。
      */
-    fun confirmImport(items: List<ImportPreviewItem>) {
+    private fun confirmImport(items: List<ImportPreviewItem>) {
         viewModelScope.launch {
             val result = importPlan.commit(items)
-            result.failures.forEach { reportFailure(it) }
-            _preview.value = null
-            _notice.value = Notice.Imported(
-                success = result.success,
-                overwritten = result.overwritten,
-                failed = result.failed,
+            result.failures.forEach { failure ->
+                reportFailure(TAG, failure) { msg ->
+                    sendEffect(BookSourceEffect.ShowToast(UiText.Raw(msg)))
+                }
+            }
+            setState { copy(preview = null) }
+            sendEffect(
+                BookSourceEffect.ShowNotice(
+                    Notice.Imported(
+                        success = result.success,
+                        overwritten = result.overwritten,
+                        failed = result.failed,
+                    )
+                )
             )
         }
     }

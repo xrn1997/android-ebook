@@ -328,7 +328,7 @@ interface CommentDataSource {
 class CommentRepository @Inject constructor(
     private val dataSource: CommentDataSource,
     private val coroutineAdapter: CoroutineAdapter
-) : BaseModel() {
+) {
 
     // 查询评论（并集读取）：传入聚合键列表即可——章评键（含 #N）或作品键由调用方拼装，
     // 服务端是同一个 comment_keys 过滤端点，客户端不再拆成两个仅键形态不同的方法。

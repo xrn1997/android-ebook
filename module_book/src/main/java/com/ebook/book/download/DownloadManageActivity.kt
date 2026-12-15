@@ -1,5 +1,6 @@
 package com.ebook.book.download
 
+import android.content.Context
 import android.os.Bundle
 import androidx.activity.compose.BackHandler
 import androidx.activity.viewModels
@@ -27,8 +28,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,7 +53,7 @@ import com.ebook.common.ui.preview.sampleDownloadChapter
 import com.ebook.common.util.reportFailure
 import com.permissionx.guolindev.PermissionX
 import com.therouter.router.Route
-import com.xrn1997.common.mvvm.compose.BaseMvvmActivity
+import com.xrn1997.common.mvi.compose.BaseMviComposeActivity
 import dagger.hilt.android.AndroidEntryPoint
 
 /**
@@ -72,18 +71,16 @@ import dagger.hilt.android.AndroidEntryPoint
  */
 @AndroidEntryPoint
 @Route(path = KeyCode.Book.DOWNLOAD_PATH)
-class DownloadManageActivity : BaseMvvmActivity<DownloadManageViewModel>() {
+class DownloadManageActivity : BaseMviComposeActivity<
+    DownloadManageState,
+    DownloadManageIntent,
+    DownloadManageEffect,
+    DownloadManageViewModel,
+    >() {
     override val viewModel: DownloadManageViewModel by viewModels()
 
     /**
      * 阅读器直达的一本书（仅在冷启动消费一次）。
-     *
-     * 旋转重建（savedInstanceState != null）时 ViewModel 已持有 bookSheet 现场，
-     * 不重放直达参数，避免把已退回一级列表的用户硬拽回二级选章。
-     *
-     * [pickParams] 消费后保持非空，作为「本次会话从阅读器直达」的返回语义标记：
-     * 直达态下二级的返回直接退出本页（见 DownloadCenterScreen 的 BackHandler），
-     * 经显式导航（取消本书后回一级）才清空退出直达态。
      */
     internal class PickBookParams(
         val noteUrl: String,
@@ -95,6 +92,7 @@ class DownloadManageActivity : BaseMvvmActivity<DownloadManageViewModel>() {
     internal var pickParams: PickBookParams? = null
 
     companion object {
+        private const val TAG = "DownloadManageActivity"
         const val EXTRA_NOTE_URL = "extra_note_url"
         const val EXTRA_TAG = "extra_tag"
         const val EXTRA_FOCUS_CHAPTER = "extra_focus_chapter"
@@ -104,25 +102,58 @@ class DownloadManageActivity : BaseMvvmActivity<DownloadManageViewModel>() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         toolbarTitle.value = getString(R.string.download_manage_title)
-        // 阅读器直达只该发生在冷启动：旋转重建（savedInstanceState != null）时 ViewModel 已
-        // 持有 bookSheet 现场，不重放直达参数，避免用户退回一级后旋转被硬拽回二级选章。
         if (savedInstanceState == null && intent.getBooleanExtra(EXTRA_OPEN_PICK, false)) {
             val params = PickBookParams(
                 noteUrl = intent.getStringExtra(EXTRA_NOTE_URL) ?: "",
                 tag = intent.getStringExtra(EXTRA_TAG) ?: "",
                 focusChapter = intent.getIntExtra(EXTRA_FOCUS_CHAPTER, -1)
             )
-            // 直达切换在 onCreate 同步执行：首帧即二级选章，不给一级列表闪一帧
-            // 「暂无下载任务」的机会（组合作用域里再切就晚于首帧了）。pickParams
-            // 保持非空作为「直达态」标记，返回语义见 DownloadCenterScreen 的 BackHandler。
             pickParams = params
-            viewModel.openBook(params.noteUrl, params.tag, params.focusChapter)
+            viewModel.dispatch(
+                DownloadManageIntent.OpenBook(params.noteUrl, params.tag, params.focusChapter)
+            )
+        }
+    }
+
+    override suspend fun handleEffect(effect: DownloadManageEffect) {
+        when (effect) {
+            is DownloadManageEffect.ShowNotice -> {
+                val text = downloadNoticeText(this, effect.notice)
+                when (val notice = effect.notice) {
+                    DownloadCenterNotice.StartRestricted -> showToast(text)
+                    is DownloadCenterNotice.LoadFailed ->
+                        reportFailure(TAG, notice.cause, text) { showToast(it) }
+                }
+            }
         }
     }
 
     @Composable
-    override fun PageContent() {
-        DownloadCenterScreen(activity = this, viewModel = viewModel)
+    override fun PageContent(state: DownloadManageState) {
+        DownloadCenterContent(
+            step = state.step,
+            groups = state.groups,
+            bookSheet = state.bookSheet,
+            isDirectFromReader = pickParams != null,
+            onBackToBooks = { viewModel.dispatch(DownloadManageIntent.BackToBooks) },
+            onFinish = ::finish,
+            onOpenBook = { group ->
+                viewModel.dispatch(DownloadManageIntent.OpenBook(group.noteUrl, group.tag))
+            },
+            onConfirmDownload = { selected ->
+                requestDownloadPermission {
+                    viewModel.dispatch(DownloadManageIntent.ConfirmDownload(selected))
+                }
+            },
+            onPauseBook = { noteUrl -> viewModel.dispatch(DownloadManageIntent.PauseBook(noteUrl)) },
+            onResumeBook = { noteUrl -> viewModel.dispatch(DownloadManageIntent.ResumeBook(noteUrl)) },
+            onCancelBook = { selection ->
+                pickParams = null
+                viewModel.dispatch(DownloadManageIntent.CancelBook(selection.noteUrl))
+                viewModel.dispatch(DownloadManageIntent.BackToBooks)
+            },
+            onRetry = { viewModel.dispatch(DownloadManageIntent.RefreshSelection) },
+        )
     }
 
     /**
@@ -144,10 +175,9 @@ class DownloadManageActivity : BaseMvvmActivity<DownloadManageViewModel>() {
  *
  * `when` 不带 `else`：新增一档结论时这里编译不过，而不是运行时静默少弹一条。
  */
-@Composable
-private fun downloadNoticeText(notice: DownloadCenterNotice): String = when (notice) {
-    DownloadCenterNotice.StartRestricted -> stringResource(R.string.download_start_restricted)
-    is DownloadCenterNotice.LoadFailed -> stringResource(R.string.download_center_load_failed)
+private fun downloadNoticeText(context: Context, notice: DownloadCenterNotice): String = when (notice) {
+    DownloadCenterNotice.StartRestricted -> context.getString(R.string.download_start_restricted)
+    is DownloadCenterNotice.LoadFailed -> context.getString(R.string.download_center_load_failed)
 }
 
 /**
@@ -245,79 +275,6 @@ internal fun DownloadCenterContent(
             }
         }
     }
-}
-
-/**
- * 下载中心两级编排的**壳层**：状态流收集、进度驱动的刷新、Activity 侧的动作都在这里。
- *
- * `activity` 在这页只用于三件事，全部换成根组件收得下的窄口径（行为逐字不变）：
- * - [DownloadManageActivity.pickParams] 的**当前值** → `isDirectFromReader`（返回语义分流）
- * - [DownloadManageActivity.requestDownloadPermission] → 包在 `onConfirmDownload` 里，
- *   权限问完仍然照原样继续（通知只是展示渠道，不作为下载前置门槛）
- * - `finish()` 与清标记 → 两个回调，动作本身没被搬进 UI
- *
- * `LaunchedEffect` 留在这一层：它绑的是 ViewModel 的状态流，而根组件不该认识 ViewModel。
- */
-@Composable
-private fun DownloadCenterScreen(
-    activity: DownloadManageActivity,
-    viewModel: DownloadManageViewModel,
-) {
-    val step by viewModel.step.collectAsState()
-    val groups by viewModel.groups.collectAsState()
-    // 二级当前书的装载结果（null = 还没有结论，根组件按「加载中」渲染）
-    val bookSheet by viewModel.bookSheet.collectAsState()
-    val notice by viewModel.notice.collectAsState()
-
-    // 结论 → 文案在这一层做：VM 只发 [DownloadCenterNotice]（ADR-0061）。
-    // 文案先在组合期解析好再交给一次性上报——LaunchedEffect 不是 Composable 上下文。
-    val pendingNotice = notice?.let { it to downloadNoticeText(it) }
-    LaunchedEffect(pendingNotice) {
-        val (conclusion, text) = pendingNotice ?: return@LaunchedEffect
-        // 分支不带 else：新增一档结论时这里编译不过，不会静默少弹一条。
-        // 装载失败仍是「失败」：会话过期只记日志、不重复提示那条不变量由 reportFailure 收口。
-        // 启动受限不是失败（无异常、无会话过期语义），按一次性提示展示即可。
-        when (conclusion) {
-            DownloadCenterNotice.StartRestricted -> viewModel.sendToast(text)
-            is DownloadCenterNotice.LoadFailed -> viewModel.reportFailure(conclusion.cause, text)
-        }
-        viewModel.consumeNotice()
-    }
-
-    // 状态驱动刷新：进度每推进一章，一级分组与（若在二级）该书状态标签同步刷新；
-    // 打开页面时若队列有任务则自动续跑（对齐原弹窗 initWait，见 resumeIfPending）。
-    // 「结局→该刷哪一面」的编排不在这层——collect 直接把结局交给 ViewModel，
-    // 由 DownloadCenterSession 推进下载态并返回刷新路由（见 ViewModel.onDownloadState，ADR-0060）。
-    LaunchedEffect(Unit) {
-        viewModel.loadGroups()
-        viewModel.resumeIfPending()
-        viewModel.downloadState.collect(viewModel::onDownloadState)
-    }
-
-    DownloadCenterContent(
-        step = step,
-        groups = groups,
-        bookSheet = bookSheet,
-        isDirectFromReader = activity.pickParams != null,
-        onBackToBooks = viewModel::backToBooks,
-        onFinish = activity::finish,
-        onOpenBook = { group -> viewModel.openBook(group.noteUrl, group.tag) },
-        // 先问通知权限再落任务：无论授予与否都继续（见 requestDownloadPermission）。
-        // 服务侧的「先入库再拉服务」顺序在 confirmDownload 里面，这层不碰（见 ADR-0018）
-        onConfirmDownload = { selected ->
-            activity.requestDownloadPermission { viewModel.confirmDownload(selected) }
-        },
-        onPauseBook = { noteUrl -> viewModel.pauseBook(noteUrl) },
-        onResumeBook = { noteUrl -> viewModel.resumeBook(noteUrl) },
-        onCancelBook = { selection ->
-            // 取消后回一级是显式导航（非返回）：退出直达态，
-            // 此后二级返回恢复「回一级」的常规栈语义
-            activity.pickParams = null
-            viewModel.cancelBook(selection.noteUrl)
-            viewModel.backToBooks()
-        },
-        onRetry = { viewModel.refreshSelection() },
-    )
 }
 
 /**

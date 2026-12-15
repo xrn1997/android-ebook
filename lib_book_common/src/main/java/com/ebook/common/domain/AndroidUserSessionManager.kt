@@ -7,7 +7,6 @@ import com.ebook.common.event.KeyCode
 import com.ebook.common.repository.ProfileRepository
 import com.ebook.common.util.SPUtil
 import com.xrn1997.common.di.TokenHolder
-import com.xrn1997.common.mvvm.model.BaseModel
 import com.xrn1997.common.util.Logger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -34,7 +33,7 @@ class AndroidUserSessionManager @Inject constructor(
     application: Application,
     private val tokenHolder: TokenHolder,
     private val profileRepository: ProfileRepository,
-) : BaseModel(), UserSessionManager {
+) : UserSessionManager {
 
     private val sp by lazy {
         application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

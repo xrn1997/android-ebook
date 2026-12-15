@@ -4,7 +4,6 @@ import android.app.Application
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.ebook.db.entity.LocBookShelfEntity
-import com.xrn1997.common.mvvm.model.BaseModel
 import java.io.File
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -28,7 +27,7 @@ import javax.inject.Singleton
 class BookImportRepository @Inject constructor(
     private val application: Application,
     private val importer: LocalBookImporter,
-) : BaseModel() {
+) {
 
     /** 从 Uri 导入：先把 Uri 内容拷进保住源文件真名的暂存目录，再走 File 路径。 */
     suspend fun import(uri: Uri): LocBookShelfEntity {

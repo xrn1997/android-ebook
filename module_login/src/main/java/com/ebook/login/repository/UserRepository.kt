@@ -10,7 +10,6 @@ import com.ebook.api.service.user.AccountSignIn
 import com.ebook.api.service.user.missingPayloadAs
 import com.ebook.common.domain.UserSession
 import com.ebook.common.mapper.toUserSession
-import com.xrn1997.common.mvvm.model.BaseModel
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
@@ -36,7 +35,7 @@ import javax.inject.Singleton
 class UserRepository @Inject constructor(
     private val accountSignIn: AccountSignIn,
     private val accountPassword: AccountPassword,
-) : BaseModel() {
+) {
 
     /**
      * 注册发码（注册专用端点，与忘记密码发码分离）
