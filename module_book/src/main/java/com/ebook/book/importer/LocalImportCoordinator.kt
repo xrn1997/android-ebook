@@ -11,6 +11,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -54,6 +56,15 @@ sealed class ImportDuplicateState {
 
 /** 一批导入的收尾结果，供 UI 提示（成功走轻提示，有失败走结果文案） */
 data class ImportBatchOutcome(val successCount: Int, val failCount: Int)
+
+internal sealed interface RestoreOutcome {
+    data object Busy : RestoreOutcome
+    data object Skipped : RestoreOutcome
+    data object Imported : RestoreOutcome
+    data object AlreadyPresent : RestoreOutcome
+    data object OriginalConflict : RestoreOutcome
+    data class Merged(val notice: ImportNotice) : RestoreOutcome
+}
 
 /** 一批导入的实时进度：[done] 是已处理完的文件数（含失败与跳过） */
 data class ImportBatchProgress(val running: Boolean, val done: Int, val total: Int)
@@ -158,13 +169,42 @@ class LocalImportCoordinator @Inject constructor(
         }
     }
 
+    /**
+     * 下载的原件只在调用方的临时目录里有效。与本地批次争用同一个入口，挂起到处置完成，
+     * 处置框和结果只交给发起恢复的调用方，不能与本地批次共享判重门。
+     */
+    internal suspend fun restore(
+        file: File,
+        sha256: String,
+        choose: suspend (ImportDuplicateState.Detected) -> DuplicateResolution,
+    ): RestoreOutcome {
+        if (!running.compareAndSet(false, true)) return RestoreOutcome.Busy
+        return try {
+            // 补章保留了旧的本地键。先确认原件，避免让用户误以为可以覆盖其他同名书。
+            when (importer.existingOriginal(file, sha256)) {
+                OriginalMatch.VERIFIED -> RestoreOutcome.AlreadyPresent
+                OriginalMatch.DIFFERENT -> RestoreOutcome.OriginalConflict
+                OriginalMatch.ABSENT -> importWithDuplicateCheck(file, choose)
+            }
+        } finally {
+            running.set(false)
+        }
+    }
+
     private suspend fun runBatch(files: List<File>) {
         _progress.value = ImportBatchProgress(running = true, done = 0, total = files.size)
         var successCount = 0
         var failCount = 0
         for ((i, file) in files.withIndex()) {
             try {
-                if (importWithDuplicateCheck(file)) successCount++ else Logger.i(TAG, "用户跳过: ${file.name}")
+                when (val result = importWithDuplicateCheck(file)) {
+                    RestoreOutcome.Skipped -> Logger.i(TAG, "用户跳过: ${file.name}")
+                    is RestoreOutcome.Merged -> {
+                        notices.tryEmit(result.notice)
+                        successCount++
+                    }
+                    else -> successCount++
+                }
             } catch (e: Exception) {
                 Logger.e(TAG, "导入失败: ${file.name}", e)
                 failCount++
@@ -175,29 +215,38 @@ class LocalImportCoordinator @Inject constructor(
     }
 
     /**
-     * 导入单个文件，返回是否真的落了库（用户选择跳过时 false）。
+     * 导入单个文件。判重和处置结果都只交给发起操作的一方。
      *
      * 顺序是**先导入、后处置**：三种处置都需要新条目已作为一份完整的书存在——补章要读它的
      * 章文件，覆盖要在删旧之前确认新的确实在架。反过来「先删旧再导新」一旦导入抛异常
      * （切不出章节、严格解码失败），旧条目已被删、新条目没进来，用户两头空且只看到一行日志。
      */
-    private suspend fun importWithDuplicateCheck(file: File): Boolean {
+    private suspend fun importWithDuplicateCheck(
+        file: File,
+        choose: (suspend (ImportDuplicateState.Detected) -> DuplicateResolution)? = null,
+    ): RestoreOutcome {
         val meta = importer.parseMetadata(file)
         val matches = duplicateBookDetector.findMatchesFor(meta)
         val resolution = if (matches.isEmpty()) {
             DuplicateResolution.KEEP_BOTH
         } else {
-            awaitDisposition(file, meta, matches)
+            val detected = ImportDuplicateState.Detected(file, meta, matches)
+            val decision = choose?.invoke(detected) ?: awaitDisposition(detected)
+            if (decision !in detected.available) return RestoreOutcome.Skipped
+            decision
         }
-        if (resolution == DuplicateResolution.CANCEL) return false
+        if (resolution == DuplicateResolution.CANCEL) return RestoreOutcome.Skipped
+        currentCoroutineContext().ensureActive()
 
         val entry = ParsingBook(id = UUID.randomUUID().toString(), title = meta.title)
         _parsingBooks.update { it + entry }
         try {
             val imported = importer.import(file)
             Logger.i(TAG, "导入完成（新书=${imported.new}）")
+            currentCoroutineContext().ensureActive()
+            if (choose != null && !imported.new) return RestoreOutcome.OriginalConflict
             when (resolution) {
-                DuplicateResolution.MERGE -> applyMerge(imported, matches)
+                DuplicateResolution.MERGE -> applyMerge(imported, matches)?.let { return RestoreOutcome.Merged(it) }
                 DuplicateResolution.OVERWRITE -> applyOverwrite(imported, matches)
                 DuplicateResolution.KEEP_BOTH -> Unit
             }
@@ -206,7 +255,7 @@ class LocalImportCoordinator @Inject constructor(
             // 取消（页面不再可能，但作用域被外部取消时）同样不能把"解析中"留在架上
             _parsingBooks.update { list -> list.filterNot { it.id == entry.id } }
         }
-        return true
+        return RestoreOutcome.Imported
     }
 
     /**
@@ -215,14 +264,10 @@ class LocalImportCoordinator @Inject constructor(
      * `finally` 里复位状态：处置完（或作用域被取消）都不能让框留在架上，否则下一个文件的
      * 检测状态会被上一个残留的 Detected 盖住。
      */
-    private suspend fun awaitDisposition(
-        file: File,
-        meta: ParsedBookMeta,
-        matches: List<DuplicateBookDetector.ImportMatch>,
-    ): DuplicateResolution {
+    private suspend fun awaitDisposition(detected: ImportDuplicateState.Detected): DuplicateResolution {
         val gate = CompletableDeferred<DuplicateResolution>()
         duplicateGate.set(gate)
-        _duplicateState.value = ImportDuplicateState.Detected(file, meta, matches)
+        _duplicateState.value = detected
         return try {
             gate.await()
         } finally {
@@ -242,18 +287,16 @@ class LocalImportCoordinator @Inject constructor(
     private suspend fun applyMerge(
         imported: LocBookShelfEntity,
         matches: List<DuplicateBookDetector.ImportMatch>,
-    ) {
-        if (!imported.new) return
-        val target = matches.firstOrNull { it.isLocal } ?: return
-        when (val outcome = bookShelfRepository.mergeTailChapters(imported.bookShelf.noteUrl, target.noteUrl)) {
+    ): ImportNotice? {
+        if (!imported.new) return null
+        val target = matches.firstOrNull { it.isLocal } ?: return null
+        return when (val outcome = bookShelfRepository.mergeTailChapters(imported.bookShelf.noteUrl, target.noteUrl)) {
             is ImportMergeResult.Merged ->
-                notices.tryEmit(
-                    if (outcome.appendedChapters > 0) ImportNotice.MergeAppended(outcome.appendedChapters)
-                    else ImportNotice.MergeEquivalent
-                )
-            ImportMergeResult.Diverged -> notices.tryEmit(ImportNotice.MergeDiverged)
-            ImportMergeResult.TargetNotLocal -> notices.tryEmit(ImportNotice.MergeTargetNotLocal)
-            ImportMergeResult.EntryMissing -> notices.tryEmit(ImportNotice.MergeEntryMissing)
+                if (outcome.appendedChapters > 0) ImportNotice.MergeAppended(outcome.appendedChapters)
+                else ImportNotice.MergeEquivalent
+            ImportMergeResult.Diverged -> ImportNotice.MergeDiverged
+            ImportMergeResult.TargetNotLocal -> ImportNotice.MergeTargetNotLocal
+            ImportMergeResult.EntryMissing -> ImportNotice.MergeEntryMissing
         }
     }
 

@@ -174,6 +174,12 @@ fun BookCommentsContent(
                 onDelete = onDelete
             )
         }
+        Text(
+            text = stringResource(R.string.chapter_comments_visibility),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = CommonUiTokens.pagePadding),
+        )
         CommentInputBar(
             text = inputText,
             onTextChange = onTextChange,

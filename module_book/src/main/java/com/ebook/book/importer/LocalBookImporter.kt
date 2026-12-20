@@ -21,10 +21,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.security.DigestInputStream
 import java.security.MessageDigest
 import javax.inject.Inject
 import javax.inject.Singleton
+
+internal enum class OriginalMatch { ABSENT, VERIFIED, DIFFERENT }
 
 /**
  * 本地书籍导入流水线（spec §6）。
@@ -49,7 +50,7 @@ class LocalBookImporter @Inject constructor(
 ) {
 
     /**
-     * @return `new = false` 表示同一份内容已在书架上，此时不产生任何写入
+     * @return `new = false` 表示文件键已在书架上，可能已补章。跨端恢复另用 existingOriginal 校验
      */
     suspend fun import(source: File): LocBookShelfEntity =
         withContext(Dispatchers.IO) {
@@ -58,7 +59,7 @@ class LocalBookImporter @Inject constructor(
             val staged = File(scratchDir, "src-${System.nanoTime()}.${format.extension}")
             staged.parentFile?.mkdirs()
             try {
-                val md5 = copyAndHash(source, staged)
+                val (md5, sha256) = identify(source, staged)
                 val existing = bookShelfDao.getBookByUrl(md5)
                 if (existing != null) {
                     // chapterList/bookInfo 是 @Ignore 字段，不回填会让阅读器算出 0 页（旧实现同样的理由）
@@ -70,21 +71,18 @@ class LocalBookImporter @Inject constructor(
                 val charset = reader.probeCharset(staged)
                 val meta = reader.readMetadata(BookSourceFile(source, charset))
                 val staging = bookStore.beginImport(md5)
-                reader.extractCover(BookSourceFile(staged, charset), staging)
                 val chapters = try {
-                    reader.buildChapters(BookSourceFile(staged, charset), sink(staging, md5))
+                    reader.extractCover(BookSourceFile(staged, charset), staging)
+                    val entries = reader.buildChapters(BookSourceFile(staged, charset), sink(staging, md5))
                         .toList()
                         .map { it.toRow(md5) }
+                    check(entries.isNotEmpty()) { "未能从 ${source.name} 切出任何章节" }
+                    bookStore.commitImport(staging, md5)
+                    entries
                 } catch (t: Throwable) {
                     bookStore.abortImport(staging)
                     throw t
                 }
-                if (chapters.isEmpty()) {
-                    bookStore.abortImport(staging)
-                    throw IllegalStateException("未能从 ${source.name} 切出任何章节")
-                }
-
-                bookStore.commitImport(staging, md5)
                 val coverUrl = bookStore.bookDir(BookLocation(md5, format, BookShelfEntity.LOCAL_TAG))
                     .listFiles { f -> f.isFile && f.name.startsWith("cover.") }
                     ?.firstOrNull()?.absolutePath ?: String()
@@ -94,6 +92,7 @@ class LocalBookImporter @Inject constructor(
                     finalDate = System.currentTimeMillis(),
                     bookFormat = format.name,
                     textCharset = charset,
+                    originalSha256 = sha256,
                 )
                 val info = BookInfoEntity(
                     name = meta.title,
@@ -172,15 +171,58 @@ class LocalBookImporter @Inject constructor(
         tag = BookShelfEntity.LOCAL_TAG,
     )
 
-    /** 单遍流式拷贝并顺手算 MD5：省掉旧实现那次独立的全文件读 */
-    private fun copyAndHash(from: File, to: File): String {
-        val digest = MessageDigest.getInstance("MD5")
-        from.inputStream().buffered(BUFFER_BYTES).use { input ->
-            DigestInputStream(input, digest).use { digested ->
-                to.outputStream().buffered(BUFFER_BYTES).use(digested::copyTo)
+    /**
+     * 旧书架只有旧文件键，不能据此推断用户是否补过章。按原编码重切下载的原件，
+     * 逐章核对目录、正文和文件键，确认一致才补摘要。此路径从不覆盖切章文件。
+     */
+    internal suspend fun verifyOriginal(source: File, expectedSha256: String): Boolean =
+        existingOriginal(source, expectedSha256) == OriginalMatch.VERIFIED
+
+    internal suspend fun existingOriginal(source: File, expectedSha256: String): OriginalMatch =
+        withContext(Dispatchers.IO) {
+            val (format, reader) = readerFor(source)
+            val (md5, sha256) = identify(source)
+            if (sha256 != expectedSha256) return@withContext OriginalMatch.DIFFERENT
+            val shelf = bookShelfDao.getBookByUrl(md5) ?: return@withContext OriginalMatch.ABSENT
+            if (shelf.tag != BookShelfEntity.LOCAL_TAG || shelf.bookFormat != format.name) return@withContext OriginalMatch.DIFFERENT
+            if (shelf.originalSha256 != null) {
+                return@withContext if (shelf.originalSha256 == sha256) OriginalMatch.VERIFIED else OriginalMatch.DIFFERENT
+            }
+            val chapters = chapterListDao.getChaptersForBook(md5)
+            if (chapters.isEmpty()) return@withContext OriginalMatch.DIFFERENT
+            val location = BookLocation(md5, format, BookShelfEntity.LOCAL_TAG)
+            var matched = true
+            val validator = object : ChapterSink {
+                override suspend fun write(index: Int, paragraphs: List<String>): String {
+                    val stored = bookStore.chapterFile(location, index)
+                    if (!stored.isFile || stored.readText() != paragraphs.joinToString("\n")) matched = false
+                    return bookStore.chapterRef(md5, index)
+                }
+            }
+            val file = BookSourceFile(source, shelf.textCharset ?: reader.probeCharset(source))
+            val parsed = reader.buildChapters(file, validator).toList().map { it.toRow(md5) }
+            val confirmed = matched && parsed == chapters &&
+                bookShelfDao.bindOriginal(md5, format.name, chapters.size, sha256) == 1
+            if (confirmed) OriginalMatch.VERIFIED else OriginalMatch.DIFFERENT
+        }
+
+    /** 原有本地键和跨端原件摘要在一次读取中计算。导入时同时暂存，验证时仅计算摘要。 */
+    private fun identify(from: File, copy: File? = null): Pair<String, String> {
+        val md5 = MessageDigest.getInstance("MD5")
+        val sha256 = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(BUFFER_BYTES)
+        from.inputStream().use { input ->
+            copy?.outputStream().use { output ->
+                while (true) {
+                    val size = input.read(buffer)
+                    if (size < 0) break
+                    md5.update(buffer, 0, size)
+                    sha256.update(buffer, 0, size)
+                    output?.write(buffer, 0, size)
+                }
             }
         }
-        return digest.digest().joinToString("") { "%02x".format(it) }
+        return md5.digest().toHexString() to sha256.digest().toHexString()
     }
 
     private companion object {

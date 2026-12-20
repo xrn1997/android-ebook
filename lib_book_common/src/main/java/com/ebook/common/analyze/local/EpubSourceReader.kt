@@ -9,9 +9,28 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
 import java.util.zip.ZipFile
 import javax.inject.Inject
+
+class EpubSizeLimitException : IOException("EPUB entry exceeds reader limit")
+
+/** ZIP 目录的声明长度只用于提前拒绝。实际读取最多比限额多一个字节。 */
+internal fun InputStream.readEpubBytes(limit: Int): ByteArray {
+    val output = ByteArrayOutputStream()
+    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+    var remaining = limit
+    while (true) {
+        val count = read(buffer, 0, minOf(buffer.size, remaining + 1))
+        if (count < 0) return output.toByteArray()
+        if (count > remaining) throw EpubSizeLimitException()
+        output.write(buffer, 0, count)
+        remaining -= count
+    }
+}
 
 /**
  * EPUB 格式的 [SourceReader]（spec §7，M3）。
@@ -39,17 +58,20 @@ class EpubSourceReader @Inject constructor(
             val zip = ZipFile(source.file)
             zip.use { zip ->
                 val opfPath = parseContainerXml(zip)
-                val opfBytes = zip.readEntryBytes(opfPath)
+                val opfBytes = zip.readEntryBytes(opfPath, MAX_OPF_BYTES)
                     ?: throw IllegalStateException("EPUB 缺少 OPF 文件：$opfPath")
                 val opfDoc = Jsoup.parse(opfBytes.toString(Charsets.UTF_8))
                 val (manifest, spineIds) = parseManifestAndSpine(opfDoc, opfPath)
 
                 var index = 0
+                var remaining = MAX_TEXT_BYTES
                 for (itemId in spineIds) {
                     val item = manifest[itemId] ?: continue
                     if (!isHtmlMediaType(item.mediaType)) continue
 
-                    val xhtmlBytes = zip.readEntryBytes(item.resolvedPath) ?: continue
+                    val xhtmlBytes = zip.readEntryBytes(item.resolvedPath, minOf(remaining, MAX_CHAPTER_BYTES))
+                        ?: continue
+                    remaining -= xhtmlBytes.size
                     val xhtml = xhtmlBytes.toString(Charsets.UTF_8)
                     val doc = Jsoup.parse(xhtml)
 
@@ -85,7 +107,7 @@ class EpubSourceReader @Inject constructor(
         val zip = ZipFile(source.file)
         zip.use { zip ->
             val opfPath = parseContainerXml(zip)
-            val opfBytes = zip.readEntryBytes(opfPath) ?: return
+            val opfBytes = zip.readEntryBytes(opfPath, MAX_OPF_BYTES) ?: return
             val opfDoc = Jsoup.parse(opfBytes.toString(Charsets.UTF_8))
             val (manifest, _) = parseManifestAndSpine(opfDoc, opfPath)
 
@@ -94,9 +116,10 @@ class EpubSourceReader @Inject constructor(
                 ?: return
 
             val item = manifest[coverItemId] ?: return
-            val bytes = zip.readEntryBytes(item.resolvedPath) ?: return
+            val bytes = zip.readEntryBytes(item.resolvedPath, MAX_COVER_BYTES) ?: return
 
             val ext = item.resolvedPath.substringAfterLast('.', "jpg")
+                .takeIf { it.matches(Regex("[a-zA-Z0-9]{1,8}")) } ?: "jpg"
             store.writeCover(targetDir, ext, bytes)
         }
     }
@@ -109,9 +132,9 @@ class EpubSourceReader @Inject constructor(
      * EPUB 规范要求 `container.xml` 存在且含 `<rootfile full-path="...">` 指向 OPF。
      */
     private fun parseContainerXml(zip: ZipFile): String {
-        val entry = zip.getEntry("META-INF/container.xml")
+        val bytes = zip.readEntryBytes("META-INF/container.xml", MAX_CONTAINER_BYTES)
             ?: throw IllegalStateException("非法 EPUB：缺少 META-INF/container.xml")
-        val xml = zip.getInputStream(entry).bufferedReader().use { it.readText() }
+        val xml = bytes.toString(Charsets.UTF_8)
         val doc = Jsoup.parse(xml, org.jsoup.parser.Parser.xmlParser())
         return doc.select("rootfile").attr("full-path")
             .ifEmpty { throw IllegalStateException("container.xml 缺少 rootfile full-path") }
@@ -126,7 +149,7 @@ class EpubSourceReader @Inject constructor(
         val zip = ZipFile(file)
         zip.use { zip ->
             val opfPath = parseContainerXml(zip)
-            val opfBytes = zip.readEntryBytes(opfPath)
+            val opfBytes = zip.readEntryBytes(opfPath, MAX_OPF_BYTES)
                 ?: return null to null
             val opfDoc = Jsoup.parse(opfBytes.toString(Charsets.UTF_8))
             val title = opfDoc.selectFirst("metadata title")?.text()?.ifBlank { null }
@@ -211,15 +234,22 @@ class EpubSourceReader @Inject constructor(
 
     private data class ManifestItem(val id: String, val resolvedPath: String, val mediaType: String)
 
-    private fun ZipFile.readEntryBytes(entryPath: String): ByteArray? {
+    private fun ZipFile.readEntryBytes(entryPath: String, limit: Int): ByteArray? {
         val entry = getEntry(entryPath) ?: return null
-        return getInputStream(entry).use { it.readBytes() }
+        if (entry.size > limit) throw EpubSizeLimitException()
+        return getInputStream(entry).use { it.readEpubBytes(limit) }
     }
 
     private fun isHtmlMediaType(mediaType: String): Boolean =
         mediaType in HTML_MEDIA_TYPES
 
     companion object {
+        private const val MAX_CONTAINER_BYTES = 256 * 1024
+        private const val MAX_OPF_BYTES = 4 * 1024 * 1024
+        private const val MAX_CHAPTER_BYTES = 4 * 1024 * 1024
+        private const val MAX_TEXT_BYTES = 256 * 1024 * 1024
+        private const val MAX_COVER_BYTES = 8 * 1024 * 1024
+
         private val HEADING_TAGS = listOf("h1", "h2", "h3", "h4", "h5", "h6")
         private val HTML_MEDIA_TYPES = setOf(
             "application/xhtml+xml",

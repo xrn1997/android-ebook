@@ -14,6 +14,8 @@ import org.junit.Test
 class ReaderNavigationTest {
 
     private class FakePaged : ReaderTurnController {
+        val visible = ReaderPageUi.Loaded("章", 1, 1, 5, "翻页")
+        override fun displayedPage() = visible
         var position: Pair<Int, Int>? = null
         var reported: Boolean? = null
         var next = 0
@@ -34,6 +36,8 @@ class ReaderNavigationTest {
     }
 
     private class FakeScroll : ReaderTurnController {
+        val visible = ReaderPageUi.Loaded("章", 1, 2, 7, "滚屏")
+        override fun displayedPage() = visible
         var position: Pair<Int, Int>? = null
         var reported: Boolean? = null
         var scrolls = mutableListOf<Boolean>()
@@ -61,6 +65,31 @@ class ReaderNavigationTest {
         val nav = ReaderNavigation(initialMode = mode, onProgress = onProgress)
         nav.attach(paged, scroll)
         return Triple(nav, paged, scroll)
+    }
+
+    @Test
+    fun `保存进度只采纳活跃模式当前显示的正文`() {
+        val (nav, paged, scroll) = navigation()
+        assertSame(paged.visible, nav.displayedPage())
+        nav.setMode(ReaderTurnMode.SCROLL)
+        assertSame(scroll.visible, nav.displayedPage())
+    }
+
+    @Test
+    fun `启动定位和模式切换期间不把预热页记为已显示`() {
+        var ready = false
+        val nav = ReaderNavigation(ReaderTurnMode.PAGED, { _, _ -> }, { ready })
+        val paged = FakePaged()
+        val scroll = FakeScroll()
+        nav.attach(paged, scroll)
+        assertNull(nav.displayedPage())
+        ready = true
+        assertSame(paged.visible, nav.displayedPage())
+        ready = false
+        nav.setMode(ReaderTurnMode.SCROLL)
+        assertNull(nav.displayedPage())
+        ready = true
+        assertSame(scroll.visible, nav.displayedPage())
     }
 
     @Test

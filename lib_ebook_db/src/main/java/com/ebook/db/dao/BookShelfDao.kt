@@ -80,9 +80,23 @@ interface BookShelfDao {
     /** 只写进度，旧阅读快照不能覆盖校准信息。行已移出时返回 0，不重建条目。 */
     @Query(
         "UPDATE book_shelf SET dur_chapter = :chapter, dur_chapter_page = :page, " +
+            "progress_ref = :progressRef, progress_offset = :offset, progress_context = :context, " +
             "final_date = :finalDate WHERE note_url = :noteUrl"
     )
-    suspend fun updateProgress(noteUrl: String, chapter: Int, page: Int, finalDate: Long): Int
+    suspend fun updateProgress(
+        noteUrl: String, chapter: Int, page: Int, finalDate: Long,
+        progressRef: String?, offset: Int?, context: String?,
+    ): Int
+
+    /** 旧条目验证原件后仅补摘要。校验后若发生补章、删除或重新导入，放弃这次关联。 */
+    @Query(
+        "UPDATE book_shelf SET original_sha256 = :sha256 WHERE note_url = :noteUrl " +
+            "AND tag = 'loc_book' AND book_format = :format AND original_sha256 IS NULL " +
+            "AND (SELECT COUNT(*) FROM chapter_list WHERE note_url = :noteUrl) = :chapterCount"
+    )
+    suspend fun bindOriginal(
+        noteUrl: String, format: String, chapterCount: Int, sha256: String,
+    ): Int
 
     @Query("UPDATE book_shelf SET match_name = :name, match_author = :author WHERE note_url = :noteUrl")
     suspend fun updateMatchMeta(noteUrl: String, name: String, author: String): Int

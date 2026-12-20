@@ -189,6 +189,16 @@ object DatabaseModule {
         }
     }
 
+    /** 原件和章内位置均不能由旧页号推算，保留 null 直到有真实来源。 */
+    internal val MIGRATION_8_9 = object : Migration(8, 9) {
+        override suspend fun migrate(connection: SQLiteConnection) {
+            connection.execSQL("ALTER TABLE book_shelf ADD COLUMN original_sha256 TEXT")
+            connection.execSQL("ALTER TABLE book_shelf ADD COLUMN progress_ref TEXT")
+            connection.execSQL("ALTER TABLE book_shelf ADD COLUMN progress_offset INTEGER")
+            connection.execSQL("ALTER TABLE book_shelf ADD COLUMN progress_context TEXT")
+        }
+    }
+
     @Provides
     @Singleton
     fun provideAppDatabase(@ApplicationContext context: Context): AppDatabase {
@@ -204,6 +214,7 @@ object DatabaseModule {
             MIGRATION_5_6,
             MIGRATION_6_7,
             MIGRATION_7_8,
+            MIGRATION_8_9,
         ).setDriver(BundledSQLiteDriver()).build()
     }
 

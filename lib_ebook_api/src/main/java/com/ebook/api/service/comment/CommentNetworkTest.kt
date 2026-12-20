@@ -4,8 +4,8 @@ import com.xrn1997.common.dto.RespDTO
 import com.ebook.api.entity.Comment
 import com.ebook.api.entity.CommentMigrateResponse
 import com.ebook.api.entity.CommentPage
-import com.ebook.api.entity.LoginDTO
 import com.ebook.api.entity.User
+import com.ebook.api.service.user.loginFixture
 import com.ebook.api.utils.TestAssetManager
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -216,7 +216,7 @@ class CommentNetworkTest @Inject constructor(
     /** mock 当前登录用户：复用 user_login.json（与 UserNetworkTest 同一事实源），避免两份 mock 身份漂移。 */
     private suspend fun mockCurrentUser(): User {
         if (synchronized(this) { mockUser } == null) {
-            val user = getDataFromJsonFile<LoginDTO>(USER_LOGIN).data?.user
+            val user = withContext(Dispatchers.IO) { assets.loginFixture(networkJson) }
                 ?: User(id = MOCK_USER_ID, username = MOCK_USERNAME)
             synchronized(this) { mockUser = mockUser ?: user }
         }
@@ -237,7 +237,6 @@ class CommentNetworkTest @Inject constructor(
     companion object {
         private const val USER_COMMENTS = "user_comments.json"
         private const val CHAPTER_COMMENTS = "chapter_comments.json"
-        private const val USER_LOGIN = "user_login.json"
 
         /** mock 分配 id 的起点：高于两份评论资产里的全部种子 id，避免撞列表 key */
         private const val MOCK_ID_BASE = 9001L

@@ -176,6 +176,11 @@ internal class FakeBookSourceManager(
     }
 
     /** 出身查询：两种格式的行在这里平等（原生清单 → NATIVE，脚本导入 → SCRIPT），都没命中才 null */
+    override suspend fun getDefinition(url: String): SourceDefinition? =
+        rows[url]?.let { SourceDefinition.Native(it) } ?: scriptSources[url]?.let { raw ->
+            SourceDefinition.Script(raw, JSONObject(raw).getString("bookSourceName"), url)
+        }
+
     override suspend fun getFormatByUrl(url: String): SourceFormat? = when {
         url in rows -> SourceFormat.NATIVE
         url in scriptSources -> SourceFormat.SCRIPT

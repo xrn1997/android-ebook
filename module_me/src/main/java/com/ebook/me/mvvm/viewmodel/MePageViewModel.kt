@@ -33,6 +33,7 @@ data class MeUiState(
     val username: String = "",
     /** 头像 URL，为空时 UI 回退默认头像 */
     val avatarUrl: String = "",
+    val userId: Long = 0,
 )
 
 /**
@@ -82,6 +83,7 @@ class MePageViewModel @Inject constructor(
                     nickname = nickname.ifEmpty { user?.nickname.orEmpty() },
                     username = user?.username.orEmpty(),
                     avatarUrl = pictureUrl.ifEmpty { user?.avatar.orEmpty() },
+                    userId = if (isLoggedIn) user?.userId ?: 0L else 0L,
                 )
             }.collect { me ->
                 setState { copy(meState = me) }

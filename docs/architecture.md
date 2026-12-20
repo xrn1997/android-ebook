@@ -114,13 +114,15 @@ class XxxActivity : BaseMviComposeActivity<XxxState, XxxIntent, XxxEffect, XxxVi
 
 **写「一个书架条目」的四张表一律收在同一笔写事务里**（由 `ShelfEntryStore` 的 `add`/`replaceRows`/`appendTailAndRemove` 经 `WriteTransactionRunner` 落地；`BookRepository` 的加书架、换源、导入与智能合并都委托它，事件在事务返回后才发）：逐张提交会留出窗口，让并发读方 `getAllBooksWithDetails` 看到「书架行已在、章节还没写完」的半截条目，而它把「取不到 `book_info`」的行当孤立记录**删掉**——半截状态不只被读到，还会被写实。该不变量由 `ShelfEntryStoreTest` 与 `BookRepositoryTest` 的 `addToShelf 把整个条目收进一次写事务并在提交后才发事件` 在纯 JVM 侧锁住。
 
-- **阅读进度不是新条目**：`saveProgress` 只更新已存在的 `book_shelf` 行的章节、页码和最后阅读时间。匹配名和作者由 `updateMatchMeta` 单独更新，事务提交后发 `MatchMetaUpdated` 触发书架重读，即使评论键等价也刷新；未加书架先读不写库（否则会造出没有 `book_info` 的半行，被书架读面带成「在架」并留下孤儿），在阅读器里点加书架时由 `ReaderSession` 用实时位置整笔写入。孤立条目的对账由 `ShelfEntryStore.deleteOrphan` 删四表，不只删 `book_shelf`。
+- **阅读进度不是新条目**：`saveProgress` 只更新已存在的 `book_shelf` 行的章节、页码、正文位置和最后阅读时间。匹配名和作者由 `updateMatchMeta` 单独更新，事务提交后发 `MatchMetaUpdated` 触发书架重读，即使评论键等价也刷新；未加书架先读不写库（否则会造出没有 `book_info` 的半行，被书架读面带成「在架」并留下孤儿），在阅读器里点加书架时由 `ReaderSession` 用实时位置整笔写入。孤立条目的对账由 `ShelfEntryStore.deleteOrphan` 删四表，不只删 `book_shelf`。
 - **「取源建条目」（按 `tag` 取 parser、拉详情与目录）与「新条目必带 `book_info`」的守卫收在单一主人 `ShelfEntryFetcher`**：加书架（`BookShelfManager.addFromSearch`）与换源（`BookRepository.switchSource`）共用它，守卫置于任何写之前（parser 脏返回 = 一行不写）；四表落库仍归 `ShelfEntryStore` 的同一笔写事务（[ADR-0054](adr/0054-shelf-entry-builder-single-owner.md)）。
 - **书架仓库按调用方切四个窄面**：`ShelfRepository`（条目读写/进度/换源/书架事件）、`ContentReader`（正文读取）、`ChapterTocSync`（目录重抓与追加）、`CommentKeys`（`book_group` 读并集/写主键/修键），生产注入点只注实际用到的面；四面 `@Binds @Singleton` 到同一个 `BookRepository`，聚合类型只留给测试与启动对账（`reconcileContentStore` 不进任何面）（[ADR-0055](adr/0055-book-repository-narrow-faces.md)）。
 
 ### 4.2 Schema 演进
 
 改实体必须接迁移链：version +1、在链上追加紧邻的 `MIGRATION_n_n+1`（不跳版、不删旧迁移）、提交 Room 生成的新 schema JSON；禁止启用 `fallbackToDestructiveMigration`。
+
+v9 的 `book_shelf` 增加 `original_sha256` 和 `progress_ref`、`progress_offset`、`progress_context`，四列可空。遗留条目的章页保留，尚未核实的摘要与位置留空。原件列由导入、显式校验和合并路径维护；阅读器只写进度列。
 
 ### 4.3 目录事实源与追更
 
@@ -148,6 +150,14 @@ class XxxActivity : BaseMviComposeActivity<XxxState, XxxIntent, XxxEffect, XxxVi
 - ebook-server 基址的唯一读取口是 `lib_ebook_api` 的 `ServerAddressStore`：应用**不内置服务器地址**（构建期不注入主机值，[ADR-0053](adr/0053-no-builtin-server-address.md)），用户在「设置 → 服务器地址」自行配置并持久化，未配置时服务端调用以 `ServerAddressNotConfiguredException` 快速失败、阅读/书源/下载不受影响；**重启后生效**（Retrofit 基址与 token 白名单都读 store 构造时冻结的进程快照 `effective()`，不读 SP 现值——读现值时「谁先被注入」会决定结果，两者能分到两个主机上；不做热切换），**换址/清除配置即清会话**——旧服务器的 refresh token 不得发往新主机；`save`/`reset` 以 `commit()` 返回值为准（失败不推进配置面、不清会话，UI 提示重试），并在同一笔 commit 落 `session_reset_pending` 标记。应用启动时在首个请求发出前先清会话再清标记；清会话落盘失败或抛异常时标记保留、下次启动重试，异常不阻断启动（覆盖协程取消、进程被杀与重启前重新登录）。基址只含 http(s) + 主机 + 端口，不带路径与凭据；非回环 http 地址在服务器地址页提示明文风险，设置行只显示「未配置/自定义」状态、不显示地址值（[ADR-0052](adr/0052-runtime-server-address-override.md)）。**本地调试地址**：Android 17（targetSdk 37）起 `10.0.0.0/8`、`192.168.0.0/16` 等算「本地网络」，访问需 `ACCESS_LOCAL_NETWORK` 运行时权限；本项目不申请该权限，真机/模拟器连本机后端一律用 `adb reverse tcp:9090 tcp:9090` 后在 App 内把服务器地址填 `127.0.0.1:9090`（回环不属本地网络），或直接用公网 IP。
 - **发码倒计时只有一个主人**：注册发码与忘记密码发码共用 `module_login` 的 `CodeResendCountdown`（internal），60 秒窗口对齐服务端频控（A0241）；`start(scope)` 同步置 60 再逐秒递减，重启先取消旧任务，状态留在 ViewModel 侧使旋转不丢。两个 VM 只转发 `codeCountdown`，不各写递减循环（[ADR-0061](adr/0061-semantic-notice-layering.md)）。
 - **用户会话有三处镜像**（① `user_session` SP 文件；② `spUtils` 的 `SP_IS_LOGIN` 等兼容键；③ `ProfileRepository` 的内存 StateFlow，装着昵称/头像供「我的」页渲染）。**清会话一律只调 `userSessionManager.clearSession()`**，三处由它内部一并覆盖；**禁止调用方自行「成对」补调 `ProfileRepository` 的清理方法**——旧约定是 SP 镜像尚未收进 `clearSession()` 时的写法，如今既多余、又会掩盖真正容易漏的内存镜像。「清完即走」的调用点（登出/改密/会话过期/调试宿主）走挂起出口 `userSessionManager.endSession()`——它在接口内包好「IO 派发 + NonCancellable + 落盘失败只记日志」三条契约（[ADR-0056](adr/0056-session-end-suspend-exit.md)）；需要布尔返回值门控的换址/清除配置与启动兜底仍直调 `clearSession()`。
+
+### 5.1 自建书库
+
+- 真实版 `LibraryNetwork` 通过 `RetrofitBuilder.libraryRetrofit` 复用认证、会话刷新与连接池，关闭请求体日志和重定向。规则、专用密码及原件走自建实例连接。第三方书源请求继续走受控出口。`MockLibrarySync` 提供进程内模拟书库。协议见[同步书库](specs/library-sync-v1.md)，取舍见 [ADR-0063](adr/0063-optional-library-sync.md)。
+- 设置入口经 TheRouter 分发。`module_find` 的 `SourceSyncPlan` 对比来源、修订与本机状态，借用 `SourceImportPlan` 预览和写入。原生规则用当前解析模型序列化，脚本保留原文。设备的启停、默认源和排序偏好不作为独立协议字段。历史恢复将选定内容按当前修订重新提交。删除服务器书源需要当前修订号，引用未解除时拒绝删除。
+- `module_book` 的 `LibraryFiles` 使用系统文档选择器读写原件。下载校验后复用 `LocalImportCoordinator`，与本机导入共享互斥入口、判重和处置顺序。书库的处置回调仅随本次恢复挂起，不能消费本机批次的处置。文件键命中时先核对原件，已补章的条目不被覆盖。网络版按来源进入详情页。书库讨论、授权名单、撤权和服务器书籍删除由 `LibrarySyncViewModel` 管理。控件按 `owned` 展示，最终权限由服务端裁定。
+- `LibraryProgressViewModel` 按账号和书籍 ID 展示私有进度。执行确认前复读服务器书目、位置与对应的本机条目，旧快照失效。`ChapterPosition` 校验版本和章节，`ReaderResume` 经进程内暂存区交给阅读器，详情见 [ADR-0064](adr/0064-library-reading-position.md)。
+- `module_me` 的 `LibraryAccessViewModel` 管理只读凭据与 ZIP 导出。凭据只在创建弹窗展示，关闭或更换账号即清除。导出先验证缓存归档，再复制到用户选择的文件。进度与原件等数据只随用户操作交换。
 
 ## 6. 书源与内容获取
 
@@ -255,7 +265,7 @@ class XxxActivity : BaseMviComposeActivity<XxxState, XxxIntent, XxxEffect, XxxVi
   - **item 必须带稳定且全局唯一的 key，且 key 只由 `(章, 块)` 构成、不含扁平序号**（LazyColumn 靠 key 在「锚点上方插入 item」时保住画面，而扁平序号会随插入整体平移；重复 key 会锚到另一项、位置静默跳变）。
   - **锚点存 `(章, 块)` 语义值而不是 item 序号**（存序号等于相邻章段一展开就把进度写偏一屏）。
   - **单次上方插入不超过约 100 项**（平台的 key→index 映射只索引锚点附近一个窗口，超窗即锚定失败且不自愈）。
-- 阅读进度只在 `onPause` 落库（`initData` 那次会话尚未收下书架，空转），且只更新已在架的行（未加书架先读不写库，见 §4.1）；前台 force-stop 与崩溃时 `onPause`/`onDestroy` 都不执行——所以「异常关闭后恢复」的判据只能是**标记残留**，不能靠进度本身。
+- 阅读进度只在 `onPause` 落库（`ReaderNavigation` 只观察当前模式已显示的屏或滚屏锚定块。`ReaderSession` 在内存保留同一本书最近一次核对成功的位置，翻向未缓存章失败时沿用它。未显示过正文时跳过写入，换书和换源清空快照），且只更新已在架的行（未加书架先读不写库，见 §4.1）；前台 force-stop 与崩溃时 `onPause`/`onDestroy` 都不执行——所以「异常关闭后恢复」的判据只能是**标记残留**，不能靠进度本身。
 
 ## 9. 本地书导入
 

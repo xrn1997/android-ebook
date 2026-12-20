@@ -163,6 +163,16 @@ class AppDatabaseSchemaTest {
     }
 
     @Test
+    fun `v9 仅给书架新增四列可空信息`() {
+        assertEquals(tableNamesOf(8), tableNamesOf(9))
+        val shelf = fieldsOf(9, "book_shelf")
+        val extra = setOf("original_sha256", "progress_ref", "progress_offset", "progress_context")
+        assertEquals(fieldsOf(8, "book_shelf").keys + extra, shelf.keys)
+        extra.forEach { assertFalse(shelf.getValue(it).optBoolean("notNull", false)) }
+        assertEquals("INTEGER", shelf.getValue("progress_offset").getString("affinity"))
+    }
+
+    @Test
     fun `v8 相对 v7 只多出 paused_book 一张表`() {
         val before = tableNamesOf(7)
         val after = tableNamesOf(8)
@@ -215,7 +225,7 @@ class AppDatabaseSchemaTest {
         const val MODULE_DIR = "lib_ebook_db"
 
         /** 期望的最新 schema 版本；[AppDatabase] 的 @Database(version) 升版时同步改这里 */
-        const val SCHEMA_LATEST_VERSION = 8
+        const val SCHEMA_LATEST_VERSION = 9
 
         const val TABLE_BOOK_SOURCE = "book_source"
 

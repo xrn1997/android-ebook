@@ -37,6 +37,9 @@ internal class FakeSourceCatalog(
 
     override suspend fun getAllSources(): List<BookSourceRule> = sortedRows()
 
+    override suspend fun getDefinition(url: String): SourceDefinition? =
+        getAllSources().find { it.url == url }?.let { SourceDefinition.Native(it) }
+
     override suspend fun getFormatByUrl(url: String): SourceFormat? =
         rows[url]?.let { SourceFormat.NATIVE }
 

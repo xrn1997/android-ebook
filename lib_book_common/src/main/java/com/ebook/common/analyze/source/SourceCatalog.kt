@@ -15,7 +15,7 @@ import kotlinx.coroutines.flow.Flow
  *
  * **读面返回的类型按「谁消费」分工，这个不对称是刻意的**：
  * [getAllSources] 这类**规则类型化读面**只给 [BookSourceRule]，
- * [observeDefaultSource] 给 [SourceDefinition]?（默认源不限于原生规则，理由见下段），
+ * [observeDefaultSource] 与用户手动同步用的 [getDefinition] 给 [SourceDefinition]?（两种格式都可用），
  * 而面向书源管理页的 [observeSources] 给 [BookSourceItem]（规则 + `format`）。
  * 理由一句话：**解析链路只关心规则，只有面向用户的管理页需要出身元数据**——页面要先看 `format`
  * 才知道这一行该渲染成什么（脚本行没有可用规则、要不要给导出入口也看它），而那个事实只住在
@@ -29,7 +29,8 @@ import kotlinx.coroutines.flow.Flow
  * 静默零条目；同名不同形的键直接抛解码异常），理由见 [BookSourceManagerImpl.toRule]。
  * 但**默认源不再是原生专属**：[observeDefaultSource] 以 [SourceDefinition] 为载体，脚本行同样有
  * 资格被立为默认源；脚本书源仍在 [observeSources]（条目带 `format`）、[SourceResolver.resolveSource]
- * （真解析器）、[getFormatByUrl]（出身查询）与 [SourceResolver.getExploreEntries]（分类条目）四处现身。
+ * （真解析器）、[getFormatByUrl]（出身查询）、[getDefinition]（单条备份）和
+ * [SourceResolver.getExploreEntries]（分类条目）中可见。
  *
  * **关于「有没有可用默认源」只有一个答案**：Room 里没有任何 enabled 行（用户把源全禁用了）时
  * [observeDefaultSource] 发 null。调用方（书城）此时应展示「请先启用或导入书源」的引导态；
@@ -59,6 +60,9 @@ interface SourceCatalog {
      * 本方法读的是 Room 真值。
      */
     suspend fun getFormatByUrl(url: String): SourceFormat?
+
+    /** 用户明确选择单条备份时按归属取完整定义。脚本返回原文，不从清单的展示壳反推。 */
+    suspend fun getDefinition(url: String): SourceDefinition?
 
     /**
      * 订阅书源清单（含禁用），供书源管理页渲染。

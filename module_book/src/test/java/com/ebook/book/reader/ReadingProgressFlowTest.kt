@@ -235,6 +235,12 @@ class ReadingProgressFlowTest {
         advanceUntilIdle()
     }
 
+    private suspend fun ReaderSession.pauseOnFirstPage() {
+        val index = state.value.chapterIndex
+        val chapter = checkNotNull(chapterAt(index))
+        saveProgress(ReaderPageUi.Loaded(chapter.durChapterName, index, 0, 1, "正文", chapter.contentRef))
+    }
+
     @Test
     fun `从搜索进详情读到末章跳最新，书架读至仍指得到那一章`(): Unit = runTest(mainDispatcher) {
         // 本地 3 行、源上 5 章 —— 用户报的那本追更书就是这个形状
@@ -260,7 +266,7 @@ class ReadingProgressFlowTest {
         assertEquals("为落库不该再翻一遍目录页", 1, chapterListCalls)
         assertEquals("库里已长到 5 行", 5, runBlocking { repository.getStoredChapters(NOTE_URL).size })
 
-        reader.session.saveProgress()
+        reader.session.pauseOnFirstPage()
         awaitUntil("进度已落库") { readToChapter()?.durChapterName == "第5章" }
 
         val shelf = runBlocking { repository.getAllBooksWithDetails().single() }
@@ -286,7 +292,7 @@ class ReadingProgressFlowTest {
         assertEquals("追更后内存与库同一份目录", 5, reader.session.state.value.chapterCount)
 
         reader.session.updateProgress(reader.session.state.value.chapterCount - 1, 0)
-        reader.session.saveProgress()
+        reader.session.pauseOnFirstPage()
         awaitUntil("进度已落库") { readToChapter()?.durChapterName == "第5章" }
         assertEquals(4, runBlocking { repository.getAllBooksWithDetails().single().durChapter })
         assertNotNull(reader.session.chapterAt(reader.session.state.value.chapterIndex))
@@ -306,7 +312,7 @@ class ReadingProgressFlowTest {
             session.adopt(carrier.copy(chapterList = (0 until 100).map { chapter(SOURCE_A, it) }))
         }
         reader.session.updateProgress(99, 0)
-        reader.session.saveProgress()
+        reader.session.pauseOnFirstPage()
         assertNull("未加书架不写半行：进度行不能先于 book_info 出现在库里", shelfRow())
 
         reader.session.addToShelf()
@@ -424,6 +430,25 @@ class ReadingProgressFlowTest {
     }
 
     @Test
+    fun `读完一章再翻向无缓存的章，暂停时仍保存上次成功显示的正文`() = runTest(mainDispatcher) {
+        seedLocal(localIndices = listOf(0, 1, 2))
+        val shelf = runBlocking { repository.getAllBooksWithDetails().single() }
+        val reader = BookReadViewModel(repository, repository, repository)
+        reader.dispatch(BookReadIntent.AdoptBook(shelf))
+        reader.dispatch(BookReadIntent.UpdateProgress(1, 3))
+        val anchor = checkNotNull(ReaderTextAnchor.at("示例正文", 2))
+        val page = ReaderPageUi.Loaded("章", 1, 3, 5, "正文", shelf.chapterList[1].contentRef, anchor)
+        reader.dispatch(BookReadIntent.PageDisplayed(page))
+        reader.dispatch(BookReadIntent.UpdateProgress(2, 0))
+        assertEquals(0, shelfRow()?.durChapter)
+        reader.dispatch(BookReadIntent.SaveProgress(null))
+        awaitUntil("上次读到的正文应该落库") { shelfRow()?.durChapter == 1 }
+        assertEquals(3, shelfRow()?.durChapterPage)
+        assertEquals(2, shelfRow()?.progressOffset)
+        assertEquals(2, reader.uiState.value.chapterIndex)
+    }
+
+    @Test
     fun `阅读器 UI 状态经 Intent 推进并保存进度落库`(): Unit = runTest(mainDispatcher) {
         seedLocal(localIndices = listOf(0, 1, 2))
         val shelf = runBlocking { repository.getAllBooksWithDetails().single() }
@@ -436,9 +461,20 @@ class ReadingProgressFlowTest {
         assertEquals("实时章号进入 MVI 状态", 1, reader.uiState.value.chapterIndex)
         assertEquals("实时页码进入 MVI 状态", 3, reader.uiState.value.pageIndex)
 
-        reader.dispatch(BookReadIntent.SaveProgress)
+        val anchor = checkNotNull(ReaderTextAnchor.at("示例正文", 2))
+        val ref = shelf.chapterList[1].contentRef
+        val page = ReaderPageUi.Loaded("标题", 1, 3, 8, "正文", ref, anchor)
+        // 过期的预取结果（位置或章节定位符不一致）不能写入进度。
+        reader.session.saveProgress(page.copy(durPageIndex = 4))
+        reader.session.saveProgress(page.copy(contentRef = "elsewhere"))
+        assertNull(shelfRow()?.progressOffset)
+        reader.dispatch(BookReadIntent.SaveProgress(page))
         awaitUntil("MVI 状态里的进度应落库") {
             shelfRow()?.durChapter == 1 && shelfRow()?.durChapterPage == 3
         }
+        val row = checkNotNull(shelfRow())
+        assertEquals(ref, row.progressRef)
+        assertEquals(2, row.progressOffset)
+        assertEquals(anchor.contextSha256, row.progressContext)
     }
 }

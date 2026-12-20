@@ -151,7 +151,7 @@ chapter_list - has_cache
   的 Flow 虽天然可逐章上报（§7），那只是能力供给，不代表 UI 必须逐章消费。
 - **入库时从文件名解析书名与作者**（当前是 `BookImportManager.kt:81` 直接把文件名去扩展名当书名、`:87` 硬写作者占位）。这一步是作品身份的前提：`comment_key` 由书名+作者算出（§9），作者恒为占位会让键**既误并又分裂**——两本同名不同作者的书算出同一个键，而同一本书的两种文件名写法（`星辰变.txt` 与 `《星辰变》我吃西红柿.txt`）算出两个键。解析模式参照常见命名（`书名《X》作者：Y`、`X 作者：Y`、`X by Y`），全部落空才退到占位。
   **必须在本期做**：键一旦开始积累评论数据，事后补解析只能改善新书，旧数据的桶已经错了。
-- MD5 在拷贝那一次读里顺便算完，省掉当前那次独立的全文件读。
+- 拷贝时同时计算本机文件键 MD5 和原件 SHA-256，不额外通读原文件。后者用于[自建书库校验](library-sync-v1.md)，不改变本机目录命名、判重或评论归属。智能合并实际补入尾章后，原件摘要随该次写事务清空。
 - 批量写用 `RoomDatabase.withWriteTransaction`（`androidx.room3` 3.0.0 提供，room3-runtime sources `RoomDatabase.kt:662`）。全仓业务代码目前零使用事务，这是第一处。
 - 重复检测两级：**精确 = 内容 md5**（同一份文件重导由 `LocalBookImporter` 短路，不产生任何写入）；**模糊 = `comment_key` 命中书架某条目的当前主键** → 在导入时点弹四动作处置框（继续添加 / 智能合并 / 覆盖 / 跳过），不再做事后 SnackBar。处置一律**先导入新条目、后处置旧条目**（反过来时导入抛异常就是两头空），覆盖删旧之前先 `absorbGroupKeys` 吸收旧条目的关联键。语义与取舍见 §9.4 与 ADR-0023。
 - **性能数字目前只有量级推演，没有实测**（6000 次事务 → 1 次事务 + 顺序文件写）。M1a 的第一个任务是在真机上量出改前/改后基线，回填本节。夹具规格：2000 章 / 约 6MB UTF-8 TXT，走真实导入链路。**改前**夹具随旧链路（`BookImportManager`）留在 develop_book 分支（提交 2f248fa）；本分支的 `module_book/src/androidTest/java/com/ebook/book/ImportBaselineTest.kt` 是**改后**侧（新流水线，同规格夹具、同名测试）。两者均**待人工执行** `./gradlew :module_book:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.ebook.book.ImportBaselineTest`（改前数字须切到 develop_book 跑）并从输出的 `BASELINE elapsed=… chapters=… fileKb=… memDeltaKb=…` 行回填。回填时注意口径：旧夹具只包住 `importBook`、量不到调用方那遍「导入后再 `addToShelf` 全量重写」的热点；新链路的级联写入（含 `book_group`）已由 `BookRepository.addToShelf` 内部的 `ShelfEntryStore` 收在一笔事务里、不存在第二个热点，本节在此之前不填任何具体数字。
@@ -182,6 +182,8 @@ ChapterContent(title: String, paragraphs: List<String>)
 ```
 
 实现：`TxtSourceReader`、`EpubSourceReader`（M3）、`JsoupSourceReader`（由现有 `JsoupBookParser` 的目录与正文部分改造）。
+
+EPUB 的本机解析按实际解压字节数设上限。容器描述为 256 KiB，OPF 和单章 XHTML 各为 4 MiB，封面为 8 MiB，整本按阅读顺序处理的 XHTML 合计为 256 MiB。元数据读取、封面提取和正文切章都使用同一限量读取逻辑。超限中止解析并清理尚未提交的暂存目录。服务器保管及另存原件独立于本机解析。上传 EPUB 时如果读取元数据超限，使用文件名解析出的书名和作者上传原件。
 
 - **"书源规则"与"本地格式"在这里是同一件事**：都是"从哪读、怎么读出来"的构造参数。发现类能力（搜索/分类/书城）不属于本接口，留在 `BookParser`——所以 **M1b** 的动作是把 `BookParser` 的 7 个方法**拆成「发现」与「内容」两半**，本地来源只实现后者（M1a 只新增接口与本地实现，不动 `BookParser`）。
 - `readChapter` 返回**段落列表**而非裸 String：EPUB 的 `<p>`、PDF 的文本块、TXT 的 `\n` 段都能自然映射，段评锚点也直接挂在这里。签名若是 `String`，接 EPUB 时就得先破签名。

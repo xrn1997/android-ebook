@@ -986,6 +986,20 @@ class BookSourceManagerImplTest {
     }
 
     @Test
+    fun `按归属备份给出脚本原文和原生有效列，不偷换成默认书源`(): Unit = runTest {
+        val manager = newManager()
+        val url = "https://native.example"
+        val raw = scriptSourceJson()
+        manager.addSource(rule(url)).getOrThrow()
+        manager.addScriptSource(raw).getOrThrow()
+        manager.setEnabled(url, false)
+
+        assertEquals(SourceDefinition.Script(raw, "脚本源A", SCRIPT_URL), manager.getDefinition(SCRIPT_URL))
+        assertEquals(SourceDefinition.Native(rule(url, enabled = false)), manager.getDefinition(url))
+        assertEquals(null, manager.getDefinition("https://missing.example"))
+    }
+
+    @Test
     fun `addScriptSource 重导同 URL 覆盖原始 JSON`(): Unit = runTest {
         val url = "https://a.example.com"
         val manager = newManager()

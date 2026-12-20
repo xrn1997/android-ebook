@@ -563,7 +563,7 @@ private fun BookSourceActionSheet(
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ImportPreviewSheet(
+internal fun ImportPreviewSheet(
     items: List<ImportPreviewItem>,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
@@ -634,7 +634,7 @@ private fun ImportPreviewSheet(
  * 由数据类给一处派生值，本行就不必先判格式再决定读哪个字段（判漏一次就是渲染出一条空名字）。
  */
 @Composable
-private fun ImportPreviewRow(item: ImportPreviewItem) {
+internal fun ImportPreviewRow(item: ImportPreviewItem, showOverwrite: Boolean = true) {
     val isValid = item.isValid
     Row(
         modifier = Modifier
@@ -666,7 +666,7 @@ private fun ImportPreviewRow(item: ImportPreviewItem) {
                     Spacer(modifier = Modifier.width(8.dp))
                     InfoChip(text = stringResource(R.string.book_source_script_badge))
                 }
-                if (item.willOverwrite) {
+                if (showOverwrite && item.willOverwrite) {
                     Spacer(modifier = Modifier.width(8.dp))
                     InfoChip(
                         text = overwriteText(item),

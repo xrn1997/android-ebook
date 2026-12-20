@@ -13,7 +13,10 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -24,6 +27,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -103,6 +107,7 @@ class ReadBookActivity : BaseMviComposeActivity<BookReadState, BookReadIntent, B
      * 由组合期挂入、离开时置空。
      */
     internal var navigation: ReaderNavigation? = null
+    private var requestedAnchor: ReaderTextAnchor? = null
 
     /**
      * 分页唯一状态机：视口测量、整章排版缓存、页码换算与切片。
@@ -137,8 +142,6 @@ class ReadBookActivity : BaseMviComposeActivity<BookReadState, BookReadIntent, B
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // 对齐原实现：进入即保存一次进度（防止异常退出丢失）
-        viewModel.dispatch(BookReadIntent.SaveProgress)
         // 恢复已持久化的手动亮度（窗口亮度不跨生命周期，见 ReaderBrightness.restore）
         ReaderBrightness.restore(this)
     }
@@ -165,7 +168,9 @@ class ReadBookActivity : BaseMviComposeActivity<BookReadState, BookReadIntent, B
         }
         val data = BitIntentDataManager.getData(key)
         BitIntentDataManager.cleanData(key)
-        val bookShelf = data as? BookShelfEntity
+        val resume = data as? ReaderResume
+        val bookShelf = resume?.shelf ?: data as? BookShelfEntity
+        requestedAnchor = resume?.anchor
         if (bookShelf == null) {
             Logger.e(TAG, "openBookFromApp: data missing or type mismatch")
             ToastUtil.showShort(this, getString(R.string.reader_load_failed))
@@ -286,6 +291,11 @@ class ReadBookActivity : BaseMviComposeActivity<BookReadState, BookReadIntent, B
     suspend fun loadPage(chapterIndex: Int, pageIndex: Int): ReaderPageUi.Loaded? =
         pageLoader.load(chapterIndex, pageIndex)
 
+    internal suspend fun initialPage(state: BookReadState): AnchorLocateResult {
+        val anchor = requestedAnchor ?: return AnchorLocateResult.Found(state.pageIndex)
+        return pageLoader.locate(state.chapterIndex, anchor)
+    }
+
     /**
      * 音量键按下拦截：系统在 key down 即触发音量调整，必须在此消费音量键事件，
      * 否则翻页的同时还会调整音量；翻页动作放在 [onKeyUp]（对齐原实现，避免长按重复翻页）。
@@ -318,7 +328,8 @@ class ReadBookActivity : BaseMviComposeActivity<BookReadState, BookReadIntent, B
 
     override fun onPause() {
         super.onPause()
-        viewModel.dispatch(BookReadIntent.SaveProgress)
+        // 当前页还没加载好时由会话取最近显示过的位置，首屏未就绪则不写库。
+        navigation?.let { viewModel.dispatch(BookReadIntent.SaveProgress(it.displayedPage())) }
     }
 
     /**
@@ -433,6 +444,9 @@ private fun ReadBookScreen(
         if (!menuVisible) sliderPreview = null
     }
     var pagerStarted by remember { mutableStateOf(false) }
+    var pendingTurnModeSwitch by remember { mutableStateOf(false) }
+    var resumeFailure by remember { mutableStateOf<AnchorLocateResult?>(null) }
+    var resumeRetryTick by remember { mutableIntStateOf(0) }
     var importingBook by remember { mutableStateOf(false) } // 外部打开文本的导入遮罩
     var addShelfDialogVisible by remember { mutableStateOf(false) }
     // 正文区测量尺寸（Compose 状态，驱动首屏分页启动）；
@@ -499,9 +513,10 @@ private fun ReadBookScreen(
     val navigation = remember {
         ReaderNavigation(
             initialMode = turnModeOf(turnModeIndex),
+            ready = { pagerStarted && !pendingTurnModeSwitch },
             onProgress = { c, p ->
                 // 两种方式唯一的进度出口：位置落会话（标题、滑条、章数都从它派生）+ 末章追更。
-                // p 为翻页目标的页码（可能为哨兵），与原实现一致直接落库。
+                // p 为目标页码（可能是哨兵）。实际显示的正文由下方观察，暂停时才落库。
                 viewModel.dispatch(BookReadIntent.UpdateProgress(c, p))
                 currentSyncAtTailChapter()
             },
@@ -547,6 +562,11 @@ private fun ReadBookScreen(
         navigation.attach(controller, scrollController)
         activity.navigation = navigation
         onDispose { activity.navigation = null }
+    }
+    LaunchedEffect(navigation, bookShelf?.noteUrl, bookShelf?.tag, turnModeIndex) {
+        snapshotFlow { navigation.displayedPage() }.collect { visible ->
+            if (visible != null) viewModel.dispatch(BookReadIntent.PageDisplayed(visible))
+        }
     }
 
     /**
@@ -601,15 +621,66 @@ private fun ReadBookScreen(
 
     // 书籍就绪 + 正文区完成测量 → 测算行数并启动翻页（两者先后顺序不定，均在此汇合）。
     // 就绪判据是会话的 shelfChecked：打开路径落定归属的那一步，不再另设事件。
-    LaunchedEffect(readerState.shelfChecked, bodyHeight) {
-        if (readerState.shelfChecked && !pagerStarted && bodyHeight > 0) {
-            pagerStarted = true
+    LaunchedEffect(readerState.shelfChecked, bookShelf?.noteUrl, bodyWidth, bodyHeight, typesetter, resumeRetryTick) {
+        if (readerState.shelfChecked && !pagerStarted && bodyHeight > 0 && bodyWidth > 0) {
             activity.rePaginate(typesetter, startFromCurrent = false)
             val state = viewModel.uiState.value
+            val page = when (val located = activity.initialPage(state)) {
+                is AnchorLocateResult.Found -> located.page
+                AnchorLocateResult.Mismatch, AnchorLocateResult.Unavailable -> {
+                    resumeFailure = located
+                    return@LaunchedEffect
+                }
+            }
+            resumeFailure = null
+            pagerStarted = true
             // 两侧一起收敛：另一侧此刻没有渲染，不预热落点就带着「章号 0、块数 0」的初值躺着，
             // 用户一换模式、新容器成形的那一帧落点就是错的（pendingTurnModeSwitch 的换算在那一帧之后）
-            navigation.converge(state.chapterIndex, state.pageIndex)
+            navigation.converge(state.chapterIndex, page)
         }
+    }
+
+    resumeFailure?.let { failure ->
+        val isUnavailable = failure == AnchorLocateResult.Unavailable
+        AlertDialog(
+            onDismissRequest = { activity.finish() },
+            title = {
+                Text(
+                    stringResource(
+                        if (isUnavailable) R.string.library_progress_unavailable_title
+                        else R.string.library_progress_mismatch_title,
+                    ),
+                )
+            },
+            text = {
+                Text(
+                    stringResource(
+                        if (isUnavailable) R.string.library_progress_unavailable_body
+                        else R.string.library_progress_mismatch,
+                    ),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    resumeFailure = null
+                    if (isUnavailable) {
+                        resumeRetryTick++
+                    } else {
+                        pagerStarted = true
+                        navigation.converge(readerState.chapterIndex, DBCode.BookContentView.DUR_PAGE_INDEX_BEGIN)
+                    }
+                }) {
+                    Text(
+                        stringResource(
+                            if (isUnavailable) R.string.retry else R.string.library_progress_start,
+                        ),
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { activity.finish() }) { Text(stringResource(android.R.string.cancel)) }
+            },
+        )
     }
 
     // 排版上下文换实例（字号/段距变化，或密度变化）→ 按新行高重分页并停在当前页。
@@ -622,7 +693,6 @@ private fun ReadBookScreen(
     // 翻页方式切换：新容器要等重组后才成形、新视口尺寸才回报得上来，因此换算不能在面板回调里
     // 立刻做（那会拿旧视口量新布局），而是等 bodyHeight 落到新模式的那一份之后再算。
     // 与「字号变化由 LaunchedEffect(typesetter) 接力」是同一条时序纪律。
-    var pendingTurnModeSwitch by remember { mutableStateOf(false) }
     // 切换前的行数必须在点击时快照：效应要等新容器的 bodyHeight 回报后才跑，中间可能已经
     // 发生过一次 rePaginate（末章追加/字号变化），那时 pagination.pageLineCount 已是新模式的。
     var modeSwitchOldLineCount by remember { mutableIntStateOf(0) }

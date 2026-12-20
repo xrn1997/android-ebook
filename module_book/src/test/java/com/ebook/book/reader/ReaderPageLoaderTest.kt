@@ -46,6 +46,19 @@ class ReaderPageLoaderTest {
     ) = ReaderPageLoader(chapterSource, pagination) { failures += it }
 
     @Test
+    fun `一台设备读到的页首可在另一排版下解析到包含它的屏`() = runTest {
+        val first = loader({ chapter() })
+        val loaded = requireNotNull(first.load(0, DBCode.BookContentView.DUR_PAGE_INDEX_END))
+        val anchor = requireNotNull(loaded.anchor)
+        assertEquals("c1", loaded.contentRef)
+        assertEquals(5, anchor.offset)
+        val changed = readyPagination().apply { measure(FakeEngine(listOf(0, 2, 4, 6, 8))) }
+        assertEquals(AnchorLocateResult.Found(2), loader({ chapter() }, changed).locate(0, anchor))
+        assertEquals(AnchorLocateResult.Mismatch, loader({ chapter("abcdeXghij") }).locate(0, anchor))
+        assertEquals(AnchorLocateResult.Unavailable, loader({ null }).locate(0, anchor))
+    }
+
+    @Test
     fun `正常路径按哨兵解析页码并切片`() = runTest {
         val loader = loader({ chapter() })
 

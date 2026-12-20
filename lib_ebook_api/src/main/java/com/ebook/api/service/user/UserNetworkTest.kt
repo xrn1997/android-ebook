@@ -100,7 +100,7 @@ class UserNetworkTest @Inject constructor(
             if (probeRejected(request.nickname, request.avatar, request.email, request.username)) {
                 rejectedEnvelope()
             } else {
-                val current = getDataFromJsonFile<LoginDTO>(USER_LOGIN).data?.user ?: User()
+                val current = assets.loginFixture(networkJson) ?: User()
                 RespDTO(
                     code = ErrorCode.SUCCESS.code,
                     error = "",
@@ -174,7 +174,7 @@ class UserNetworkTest @Inject constructor(
         /** mock 头像上传回的占位 URL（文件不真实存储）。 */
         const val MOCK_AVATAR_URL = "file:///android_asset/avatar.png"
 
-        private const val USER_LOGIN = "user_login.json"
+        internal const val USER_LOGIN = "user_login.json"
         private const val USER_REGISTER = "user_register.json"
         private const val USER_REFRESH_TOKEN = "user_refresh_token.json"
         private const val USER_LOGOUT = "user_logout.json"

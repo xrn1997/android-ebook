@@ -398,7 +398,7 @@ private fun ImportBookScreen(
  * - 点框外不关闭：四个动作语义差别太大，误触的代价不对等。
  */
 @Composable
-private fun DuplicateDispositionDialog(
+internal fun DuplicateDispositionDialog(
     detected: ImportDuplicateState.Detected,
     onKeepBoth: () -> Unit,
     onMerge: () -> Unit,

@@ -231,12 +231,16 @@ class BookRepository @Inject constructor(
                         "原 durChapter=${bookShelf.durChapter} 钳后=$clamped 库内行数=$storedChapters",
                 )
                 bookShelf.durChapter = clamped
+                bookShelf.progressRef = null
+                bookShelf.progressOffset = null
+                bookShelf.progressContext = null
             }
         }
         bookShelf.finalDate = System.currentTimeMillis()
-        // 只写章、页和时间，避免旧会话覆盖刚校准的匹配信息。
+        // 章、页、正文位置和时间一起写，避免旧会话覆盖刚校准的匹配信息或原件摘要。
         val updated = bookShelfDao.updateProgress(
             bookShelf.noteUrl, bookShelf.durChapter, bookShelf.durChapterPage, bookShelf.finalDate,
+            bookShelf.progressRef, bookShelf.progressOffset, bookShelf.progressContext,
         )
         if (updated == 0) {
             Logger.w(TAG, "阅读进度未落库：书架行已在检查之后消失（并发移出书架）: ${bookShelf.noteUrl}")

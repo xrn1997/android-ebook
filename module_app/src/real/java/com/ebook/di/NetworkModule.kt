@@ -1,5 +1,7 @@
 package com.ebook.di
 
+import com.ebook.api.library.LibraryNetwork
+import com.ebook.api.library.LibrarySync
 import com.ebook.api.service.user.AccountPassword
 import com.ebook.api.service.user.AccountProfile
 import com.ebook.api.service.user.AccountSignIn
@@ -51,6 +53,9 @@ internal interface NetworkModule {
 
     @Binds
     fun bindComment(impl: CommentNetwork): CommentDataSource
+
+    @Binds
+    fun bindLibrary(impl: LibraryNetwork): LibrarySync
 
     @Binds
     fun bindRelease(impl: ReleaseNetwork): ReleaseDataSource

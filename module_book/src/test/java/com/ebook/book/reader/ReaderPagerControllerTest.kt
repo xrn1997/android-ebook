@@ -49,9 +49,11 @@ class ReaderPagerControllerTest {
 
         assertNull("书首页无上一页", controller.prevKey)
         assertEquals(ReaderPageKey(0, 1), controller.nextKey)
+        assertEquals(0, controller.displayedPage()?.durPageIndex)
 
         turnNext(controller)
         assertEquals(ReaderPageKey(0, 1), controller.durKey)
+        assertEquals(1, controller.displayedPage()?.durPageIndex)
         assertEquals(ReaderPageKey(0, 0), controller.prevKey)
         assertEquals(ReaderPageKey(0, 2), controller.nextKey)
 

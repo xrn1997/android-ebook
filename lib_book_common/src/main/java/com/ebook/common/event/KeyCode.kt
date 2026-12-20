@@ -49,6 +49,8 @@ interface KeyCode {
 
             /** 下载管理页（书架下载图标入口，管理队列进度，见 DownloadManageActivity） */
             const val DOWNLOAD_PATH = BASE_PATH + "download"
+            const val LIBRARY_SYNC_PATH = BASE_PATH + "library_sync"
+            const val LIBRARY_PROGRESS_PATH = BASE_PATH + "library_progress"
 
             /** 修键面板（长按书架书籍 → 编辑匹配信息，spec §9.3） */
             const val EDIT_BOOK_META_PATH = BASE_PATH + "edit_meta"
@@ -78,6 +80,7 @@ interface KeyCode {
 
             /** 书源管理页（列表 / 导入导出 / 启用禁用 / 设为默认，见 BookSourceManageActivity） */
             const val BOOK_SOURCE_PATH = BASE_PATH + "book_source"
+            const val SOURCE_SYNC_PATH = BASE_PATH + "source_sync"
         }
     }
 
@@ -89,6 +92,7 @@ interface KeyCode {
 
             /** 服务器地址页（设置 → 服务器地址，运行期覆盖 ebook-server 基址，ADR-0052） */
             const val SERVER_ADDRESS_PATH = BASE_PATH + "server_address"
+            const val LIBRARY_ACCESS_PATH = BASE_PATH + "library_access"
             const val MODIFY_PATH = BASE_PATH + "modify"
             const val COMMENT_PATH = BASE_PATH + "comment"
             const val CACHE_PATH = BASE_PATH + "cache"

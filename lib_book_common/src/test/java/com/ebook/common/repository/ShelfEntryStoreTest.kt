@@ -201,7 +201,7 @@ class ShelfEntryStoreTest {
         val daos = FakeDaos()
         val runner = RecordingRunner()
         val events = MutableSharedFlow<BookShelfEvent>(extraBufferCapacity = 8)
-        val old = shelf("http://old", chapters = 1)
+        val old = shelf("http://old", chapters = 1).copy(originalSha256 = "e".repeat(64), durChapterPage = 3)
         val new = shelf("http://new", chapters = 1)
         store(daos, runner, events).add(old)
         store(daos, runner, events).add(new)
@@ -221,6 +221,8 @@ class ShelfEntryStoreTest {
         runCurrent()
 
         assertEquals("补章与删新条目只该多一笔事务", runsBefore + 1, runner.runs)
+        assertNull(daos.shelf.getBookByUrl(old.noteUrl)?.originalSha256)
+        assertEquals(3, daos.shelf.getBookByUrl(old.noteUrl)?.durChapterPage)
         assertEquals(2, daos.chapter.getChaptersForBook(old.noteUrl).size)
         assertNull(daos.shelf.getBookByUrl(new.noteUrl))
         assertTrue(received.single() is BookShelfEvent.Removed)

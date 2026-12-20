@@ -93,7 +93,13 @@ internal class ShelfEntryStore(
         tail: List<ChapterListEntity>,
     ) {
         transactions.run {
-            if (tail.isNotEmpty()) chapterListDao.insertAll(tail)
+            if (tail.isNotEmpty()) {
+                chapterListDao.insertAll(tail)
+                // 补入的章节来自另一份文件，合成条目不能继续代表原件。
+                bookShelfDao.getBookByUrl(tail.first().noteUrl)?.let { old ->
+                    if (old.originalSha256 != null) bookShelfDao.insert(old.copy(originalSha256 = null))
+                }
+            }
             deleteEntryRows(newEntry.noteUrl)
         }
         events.emit(BookShelfEvent.Removed(newEntry))

@@ -1,10 +1,13 @@
 package com.ebook.api.service.user
 
 import com.ebook.api.entity.LoginDTO
+import com.ebook.api.entity.User
 import com.ebook.api.utils.CoroutineAdapter
+import com.ebook.api.utils.TestAssetManager
 import com.xrn1997.common.constant.ErrorCode
 import com.xrn1997.common.dto.RespDTO
 import com.xrn1997.common.util.Logger
+import kotlinx.serialization.json.Json
 
 /**
  * 账号面唯一的**信封消化**出口（ADR-0059）：`RespDTO` 只在本文件与 [UserNetwork] /
@@ -70,5 +73,11 @@ internal fun RespDTO<LoginDTO>.toTokenRefresh(): TokenRefresh {
     }
     return TokenRefresh.Rotated(accessToken = accessToken, refreshToken = data?.refreshToken)
 }
+
+/** 两个评论 mock 共用登录资产中的用户，均在 IO 线程首次发言时读取。 */
+internal fun TestAssetManager.loginFixture(json: Json): User? =
+    open(UserNetworkTest.USER_LOGIN).bufferedReader().use {
+        json.decodeFromString<RespDTO<LoginDTO>>(it.readText()).data?.user
+    }
 
 private const val TAG = "UserEnvelope"

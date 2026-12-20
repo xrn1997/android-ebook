@@ -123,6 +123,13 @@ class SourceImportPlan @Inject constructor(
         return if (items.isEmpty()) ParseResult.Unreadable else ParseResult.Parsed(items)
     }
 
+    /** 同步只接收一个对象，校验和落库都用同一份原文，避免重排字段或改写转义。 */
+    internal suspend fun previewBackup(raw: String): ImportPreviewItem? {
+        if (!raw.trimStart().startsWith('{')) return null
+        val obj = splitJsonObjects(raw).singleOrNull() ?: return null
+        return toPreviewItem(obj, raw)
+    }
+
     /**
      * 确认导入：只把校验通过的条目落库，返回统计结果。
      *
@@ -202,11 +209,11 @@ class SourceImportPlan @Inject constructor(
      * 判别没有第三种可能——[SourceFormatDetector] 认不出特征键时一律回落 NATIVE，
      * 于是未知形态仍走原生那四条校验，报出的原因对用户更有指向性（判据见该类的注释）。
      */
-    private suspend fun toPreviewItem(obj: JSONObject): ImportPreviewItem =
+    private suspend fun toPreviewItem(obj: JSONObject, raw: String = obj.toString()): ImportPreviewItem =
         if (SourceFormatDetector.detect(obj.keys().asSequence().toSet()) == SourceFormat.SCRIPT) {
-            toScriptPreviewItem(obj)
+            toScriptPreviewItem(obj, raw)
         } else {
-            toNativePreviewItem(obj)
+            toNativePreviewItem(obj, raw)
         }
 
     /**
@@ -218,8 +225,8 @@ class SourceImportPlan @Inject constructor(
      * 退化规则的其余规则字段为空，会一并报「缺入口 URL / 缺解析规则」——这条源本来也导不进来，
      * 多报的原因不算误导。
      */
-    private suspend fun toNativePreviewItem(obj: JSONObject): ImportPreviewItem {
-        val rule = sourceCodec.importFromJson(obj.toString())
+    private suspend fun toNativePreviewItem(obj: JSONObject, raw: String): ImportPreviewItem {
+        val rule = sourceCodec.importFromJson(raw)
             ?: BookSourceRule(
                 name = obj.optString("name"),
                 url = obj.optString("url"),
@@ -249,8 +256,7 @@ class SourceImportPlan @Inject constructor(
      * 此时**不给警示**：`bookSourceType`、`loginUrl` 这些字段本身就在这次失败里读不出来，
      * 拿模型默认值去判「文本源、无登录」等于替用户宣布一个没有依据的结论。
      */
-    private suspend fun toScriptPreviewItem(obj: JSONObject): ImportPreviewItem {
-        val raw = obj.toString()
+    private suspend fun toScriptPreviewItem(obj: JSONObject, raw: String): ImportPreviewItem {
         val decoded = SourceStorageJson.parseOrNull(raw)
         val script = decoded ?: ScriptSourceRule(
             bookSourceName = obj.optString("bookSourceName"),

@@ -157,6 +157,49 @@ class ReaderSessionTest {
         )
     }
 
+    private fun displayed(index: Int, page: Int) = ReaderPageUi.Loaded(
+        "章", index, page, page + 1, "正文", chapter(index).contentRef, ReaderTextAnchor.at("示例正文", 2),
+    )
+
+    @Test
+    fun `加载下一章失败后退出，持久化最后读到的页面且保留实时跳转目标`() = runTest {
+        val gateway = FakeGateway()
+        val session = ReaderSession(gateway)
+        session.adopt(shelf(chapter(0), chapter(1), chapter(2)))
+        session.updateProgress(0, 0)
+        session.pageDisplayed(displayed(0, 0))
+        session.updateProgress(1, 4)
+        session.pageDisplayed(displayed(1, 4))
+        session.updateProgress(2, 0)
+        session.pageDisplayed(displayed(2, 1))
+        session.pageDisplayed(displayed(2, 0).copy(contentRef = "wrong"))
+        assertNull("翻页只记在内存中", gateway.saved)
+        session.saveProgress(null)
+        assertEquals(1, gateway.saved?.durChapter)
+        assertEquals(4, gateway.saved?.durChapterPage)
+        assertEquals(2, gateway.saved?.progressOffset)
+        assertEquals(chapter(1).contentRef, gateway.saved?.progressRef)
+        assertEquals(2, session.state.value.chapterIndex)
+    }
+
+    @Test
+    fun `尚未展示正文或已切换书籍时不回写旧位置`() = runTest {
+        val gateway = FakeGateway()
+        val session = ReaderSession(gateway)
+        val original = shelf(chapter(0))
+        session.adopt(original)
+        session.saveProgress(null)
+        assertNull(gateway.saved)
+        session.pageDisplayed(displayed(0, 0))
+        session.adoptAfterSourceSwitch(shelf(chapter(0), noteUrl = "b.example/book/2.html"))
+        session.saveProgress(null)
+        assertNull(gateway.saved)
+        session.pageDisplayed(displayed(0, 0))
+        session.adopt(original)
+        session.saveProgress(null)
+        assertNull(gateway.saved)
+    }
+
     @Test
     fun `saveProgress 不触碰阅读会话标记`() = runTest {
         val gateway = FakeGateway()
@@ -164,7 +207,7 @@ class ReaderSessionTest {
         session.adopt(shelf(chapter(0)))
         gateway.markedNoteUrls.clear()
 
-        session.saveProgress()
+        session.saveProgress(displayed(0, 0))
 
         assertTrue("进度落库与「要不要恢复」是两件事", gateway.markedNoteUrls.isEmpty())
     }
@@ -191,7 +234,7 @@ class ReaderSessionTest {
         session.adopt(adoptedShelf)
         session.updateProgress(1, 5)
 
-        session.saveProgress()
+        session.saveProgress(displayed(1, 5))
 
         assertEquals(1, gateway.saved?.durChapter)
         assertEquals(5, gateway.saved?.durChapterPage)
@@ -208,7 +251,7 @@ class ReaderSessionTest {
         session.adopt(shelf(chapter(0), chapter(1)))
         session.updateProgress(1, 2)
 
-        session.saveProgress()
+        session.saveProgress(displayed(1, 2))
 
         assertEquals(1, session.state.value.chapterIndex)
         assertEquals(0, session.state.value.shelf?.durChapter)
@@ -237,7 +280,7 @@ class ReaderSessionTest {
         val gateway = FakeGateway()
         val session = ReaderSession(gateway)
 
-        session.saveProgress()
+        session.saveProgress(displayed(0, 0))
 
         assertNull(gateway.saved)
     }

@@ -234,6 +234,13 @@ private fun MeHeader(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                if (uiState.isLoggedIn && uiState.userId > 0) {
+                    Text(
+                        text = stringResource(R.string.me_user_id, uiState.userId.toString()),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = onGradient,
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.width(12.dp))

@@ -44,7 +44,8 @@ sealed interface BookReadIntent : UiIntent {
     data class OpenFromStore(val noteUrl: String) : BookReadIntent
     data class AdoptAfterSourceSwitch(val shelf: BookShelfEntity) : BookReadIntent
     data class UpdateProgress(val chapterIndex: Int, val pageIndex: Int) : BookReadIntent
-    data object SaveProgress : BookReadIntent
+    data class PageDisplayed(val visible: ReaderPageUi.Loaded) : BookReadIntent
+    data class SaveProgress(val visible: ReaderPageUi.Loaded?) : BookReadIntent
     data object CheckInShelf : BookReadIntent
     data class AddToShelf(val onSuccess: () -> Unit = {}) : BookReadIntent
     data object RefreshCurrentChapter : BookReadIntent
@@ -89,7 +90,8 @@ class BookReadViewModel @Inject constructor(
                 session.updateProgress(intent.chapterIndex, intent.pageIndex)
                 publishSessionState()
             }
-            BookReadIntent.SaveProgress -> viewModelScope.launch { session.saveProgress() }
+            is BookReadIntent.PageDisplayed -> session.pageDisplayed(intent.visible)
+            is BookReadIntent.SaveProgress -> viewModelScope.launch { session.saveProgress(intent.visible) }
             BookReadIntent.CheckInShelf -> viewModelScope.launch {
                 session.checkInShelf()
                 publishSessionState()

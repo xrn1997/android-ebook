@@ -57,9 +57,24 @@ class FakeBookShelfDao : BookShelfDao {
 
     override suspend fun insertAll(books: List<BookShelfEntity>) = books.forEach { insert(it) }
 
-    override suspend fun updateProgress(noteUrl: String, chapter: Int, page: Int, finalDate: Long): Int {
+    override suspend fun bindOriginal(
+        noteUrl: String, format: String, chapterCount: Int, sha256: String,
+    ): Int {
         val row = shelfByNoteUrl[noteUrl] ?: return 0
-        shelfByNoteUrl[noteUrl] = row.copy(durChapter = chapter, durChapterPage = page, finalDate = finalDate)
+        if (row.tag != BookShelfEntity.LOCAL_TAG || row.bookFormat != format || row.originalSha256 != null) return 0
+        shelfByNoteUrl[noteUrl] = row.copy(originalSha256 = sha256)
+        return 1
+    }
+
+    override suspend fun updateProgress(
+        noteUrl: String, chapter: Int, page: Int, finalDate: Long,
+        progressRef: String?, offset: Int?, context: String?,
+    ): Int {
+        val row = shelfByNoteUrl[noteUrl] ?: return 0
+        shelfByNoteUrl[noteUrl] = row.copy(
+            durChapter = chapter, durChapterPage = page, finalDate = finalDate,
+            progressRef = progressRef, progressOffset = offset, progressContext = context,
+        )
         return 1
     }
 

@@ -639,6 +639,9 @@ class BookSourceManagerImpl internal constructor(
     override suspend fun getFormatByUrl(url: String): SourceFormat? =
         dao.getByUrl(url)?.let { SourceFormat.fromRaw(it.format) }
 
+    override suspend fun getDefinition(url: String): SourceDefinition? =
+        dao.getByUrl(url)?.let(::toDefinition)
+
     /**
      * 发现页分类入口：按 `book_source.format` 分路，原生行读 `ruleFind.kinds`、脚本行切 `exploreUrl`。
      *

@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="source_sync">书源同步</string>
+    <string name="source_sync_hint">书源归当前账号私有。脚本书源可能执行代码，请仅导入可信规则。逐条预览确认后才会写入。</string>
+    <string name="source_sync_sensitive">将完整规则上传至已配置的服务器。规则中可能包含请求头、登录信息或脚本，请先确认可以上传。</string>
+    <string name="source_sync_replace">服务器上的版本 %1$d 与本机不同。上传将生成新版本，并保留历史记录。</string>
+    <string name="source_sync_more">管理服务器书源 %1$s</string>
+    <string name="source_sync_history">历史版本</string>
+    <string name="source_sync_current">%1$s · 当前版本 %2$d</string>
+    <string name="source_sync_history_preview">预览版本 %1$d</string>
+    <string name="source_sync_history_restore">恢复后，此版本将成为服务器上的最新版本。历史记录会保留，本机书源不会变更。</string>
+    <string name="source_sync_history_risk">原文可能含有请求头、登录信息或可执行脚本。请确认规则可信，并避免在他人面前展开。</string>
+    <string name="source_sync_show_raw">查看规则原文</string>
+    <string name="source_sync_hide_raw">收起原文</string>
+    <string name="source_sync_publish">恢复为新版本</string>
+    <string name="source_sync_published">已恢复为服务器新版本</string>
+    <string name="source_sync_delete">删除服务器书源</string>
+    <string name="source_sync_delete_hint">将从服务器永久删除「%1$s」的当前版本 %2$d 及全部历史记录。本机书源和本机书籍不受影响。此操作无法撤销。\n\n%3$s</string>
+    <string name="source_sync_delete_all">删除全部版本</string>
+    <string name="source_sync_deleted">已删除服务器书源和全部历史记录</string>
+    <string name="source_sync_linked">仍有网络书使用该书源。请先在书库同步中删除关联的服务器书籍。</string>
+    <string name="source_sync_version">%1$s · 服务器版本 %2$d</string>
+    <string name="source_sync_native">原生</string>
+    <string name="source_sync_refresh">刷新清单</string>
+    <string name="source_sync_local">本机书源 · %1$d</string>
+    <string name="source_sync_remote">服务器书源 · %1$d</string>
+    <string name="source_sync_preview">预览导入</string>
+    <string name="source_sync_upload">上传</string>
+    <string name="source_sync_missing">上传缺少的书源（%1$d）</string>
+    <string name="source_sync_add_only">仅上传服务器尚未保存的书源，包括本机已停用的书源。已有地址一律跳过。</string>
+    <string name="source_sync_progress">已处理 %1$d / %2$d 个书源</string>
+    <string name="source_sync_stop">停止上传</string>
+    <string name="source_sync_stopped">已停止上传，已传书源会保留</string>
+    <string name="source_sync_summary">已上传 %1$d 个，跳过 %2$d 个，失败 %3$d 个。</string>
+    <string name="source_sync_retry">可再次上传缺少的书源。</string>
+    <string name="source_sync_same">书源规则已一致</string>
+    <string name="source_sync_changed">书源已变更，请刷新并重新确认</string>
+    <string name="source_sync_invalid">书源内容校验失败，请检查后重试</string>
+    <string name="source_sync_large">单条规则最多 1 MiB</string>
+    <string name="source_sync_done">书源同步成功</string>
+    <string name="source_sync_failed">书源同步失败，请刷新重试</string>
+</resources>

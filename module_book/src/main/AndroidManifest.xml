@@ -89,6 +89,16 @@
             android:name="com.ebook.book.download.DownloadManageActivity"
             android:label="下载管理" />
         <activity
+            android:name=".sync.LibraryProgressActivity"
+            android:exported="false"
+            android:label="@string/library_progress_title"
+            android:theme="@style/ToolbarTheme.BackBar" />
+        <activity
+            android:name=".sync.LibrarySyncActivity"
+            android:exported="false"
+            android:theme="@style/ToolbarTheme.BackBar"
+            android:windowSoftInputMode="adjustResize" />
+        <activity
             android:name=".detail.EditBookMetaActivity"
             android:exported="false"
             android:label="编辑匹配信息"

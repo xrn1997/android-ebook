@@ -5,6 +5,8 @@ enum class ReaderTurnMode { PAGED, SCROLL }
 
 /** 两种翻页方式共用的控制面：定位与前后翻。 */
 interface ReaderTurnController {
+    fun displayedPage(): ReaderPageUi.Loaded? = null
+
     /**
      * 定位到「章, 屏」。
      *
@@ -40,6 +42,7 @@ internal class ReaderNavigation(
     initialMode: ReaderTurnMode,
     /** 两个控制器共用的唯一进度出口（由页面注入；落点见 `ReadBookScreen`） */
     val onProgress: (chapterIndex: Int, pageIndex: Int) -> Unit,
+    private val ready: () -> Boolean = { true },
 ) {
     private var paged: ReaderTurnController? = null
     private var scroll: ReaderTurnController? = null
@@ -55,6 +58,9 @@ internal class ReaderNavigation(
     fun setMode(mode: ReaderTurnMode) {
         this.mode = mode
     }
+
+    /** 只读当前模式实际装好的页面；另一模式和相邻页预取均不能推进阅读进度。 */
+    fun displayedPage(): ReaderPageUi.Loaded? = if (ready()) activeController()?.displayedPage() else null
 
     /** 跳转：只驱动当前模式的控制器——另一侧此刻没显示，驱动它只会白加载一次并退回报错口径的进度。 */
     fun setPosition(chapterIndex: Int, pageIndex: Int) {

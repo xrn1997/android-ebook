@@ -40,8 +40,8 @@ dependencies {
     api(libs.retrofit.kotlin.serialization)
     api(libs.okhttp.logging)
 
-    //json解析
-    implementation(libs.kotlinx.serialization.json)
+    // 书库位置对外保留 JsonObject，跨端扩展字段原样交由调用方处理。
+    api(libs.kotlinx.serialization.json)
 
     //HTML解析：Jsoup 只在本模块实现内使用（JsoupHelper 的返回值不是 org.jsoup 类型），
     // 不再向调用方暴露编译面

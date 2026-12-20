@@ -17,6 +17,8 @@ import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.outlined.CleaningServices
+import androidx.compose.material.icons.outlined.CloudSync
+import androidx.compose.material.icons.outlined.VpnKey
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Info
@@ -117,6 +119,10 @@ class SettingActivity :
             cacheSize = state.cacheSize,
             sourcesCount = state.sourcesCount,
             showBookSource = showBookSource,
+            onOpenLibraryAccess = { TheRouter.build(KeyCode.Me.LIBRARY_ACCESS_PATH).navigation() },
+            onOpenSync = if (remember { matchRouteMap(KeyCode.Book.LIBRARY_SYNC_PATH) != null }) {
+                { TheRouter.build(KeyCode.Book.LIBRARY_SYNC_PATH).navigation() }
+            } else null,
             // 版本号经 VM 转发：与「是否有新版」的比较基准同源（ReleaseStateStore）
             appVersion = viewModel.appVersionName,
             isLoggedIn = state.isLoggedIn,
@@ -198,6 +204,8 @@ fun SettingScreen(
     onRestartApp: () -> Unit,
     isServerRestartPending: Boolean,
     showBookSource: Boolean = true,
+    onOpenSync: (() -> Unit)? = null,
+    onOpenLibraryAccess: () -> Unit = {},
 ) {
     var showLogoutDialog by remember { mutableStateOf(false) }
     // 跟随系统 = 当前模式为 SYSTEM；关闭后展开日间/夜间子菜单
@@ -309,6 +317,24 @@ fun SettingScreen(
                             onClick = onOpenBookSource
                         )
                     }
+                    CommonListDivider()
+                    if (onOpenSync != null) {
+                        CommonListItem(
+                            icon = Icons.Outlined.CloudSync,
+                            title = stringResource(R.string.setting_library_sync),
+                            iconContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                            iconContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            onClick = onOpenSync,
+                        )
+                        CommonListDivider()
+                    }
+                    CommonListItem(
+                        icon = Icons.Outlined.VpnKey,
+                        title = stringResource(R.string.library_access_title),
+                        iconContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                        iconContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        onClick = onOpenLibraryAccess,
+                    )
                     CommonListDivider()
                     // 服务器地址：运行期覆盖后端基址，重启生效、换址清会话（ADR-0052）。
                     // 所有构建可见；mock 包下不影响假数据源。

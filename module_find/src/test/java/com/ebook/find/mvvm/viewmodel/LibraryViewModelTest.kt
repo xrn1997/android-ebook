@@ -238,6 +238,7 @@ class LibraryViewModelTest {
         override suspend fun addSource(rule: BookSourceRule): Result<Unit> = unsupported("addSource")
         override suspend fun addScriptSource(rawJson: String): Result<Unit> = unsupported("addScriptSource")
         override suspend fun getFormatByUrl(url: String): SourceFormat? = unsupported("getFormatByUrl")
+        override suspend fun getDefinition(url: String): SourceDefinition? = unsupported("getDefinition")
         override suspend fun removeSource(url: String): Result<Unit> = unsupported("removeSource")
         override suspend fun setEnabled(url: String, enabled: Boolean) = unsupported("setEnabled")
         override fun searchAcross(keyword: String, page: Int, skipSourceUrls: Set<String>) =

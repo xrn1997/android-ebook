@@ -60,7 +60,7 @@
     <string name="setting_server_address">服务器地址</string>
     <string name="setting_server_address_status_unset">未配置</string>
     <string name="setting_server_address_status_custom">自定义</string>
-    <string name="setting_server_address_hint">填入你自己的 ebook-server 地址（如 http://192.168.0.156:9090 或 https://api.example.com）。保存后重启应用生效，并会退出当前账号。未配置时阅读、书源与下载不受影响，仅登录/评论不可用。</string>
+    <string name="setting_server_address_hint">填入你自己的 ebook-server 地址（如 http://192.168.0.156:9090 或 https://api.example.com）。保存后重启应用生效，并会退出当前账号。未配置时可照常阅读、使用书源和下载。登录、评论、书库同步与 OPDS 管理需要服务器。</string>
     <string name="setting_server_address_placeholder">https://api.example.com</string>
     <string name="setting_server_address_lan_note">Android 17 及以上访问局域网地址受系统本地网络权限限制；连本机后端建议用公网地址，或 adb reverse 后填 127.0.0.1。</string>
     <string name="setting_server_address_invalid">地址格式不正确：支持 主机、主机:端口 或 http(s)://主机[:端口]，不要带路径</string>
@@ -70,7 +70,7 @@
     <string name="setting_server_address_save">保存</string>
     <string name="setting_server_address_reset">清除配置</string>
     <string name="setting_server_address_reset_confirm_title">清除服务器地址？</string>
-    <string name="setting_server_address_reset_confirm_message">清除后本机回到未配置状态：登录与评论不可用（阅读不受影响），需要时可重新填入。</string>
+    <string name="setting_server_address_reset_confirm_message">清除地址会退出登录，暂停评论、书库同步和 OPDS 管理。本机书架与书源会保留，服务器上的数据也不会删除。</string>
     <string name="setting_server_address_reset_confirm_action">清除并退出登录</string>
     <string name="setting_server_address_saved_title">重启后生效</string>
     <string name="setting_server_address_saved_message">服务器地址变更已保存，登录状态已清除。为避免旧地址的登录凭证发往新地址，需要立即重启应用。</string>
@@ -159,4 +159,6 @@
     <string name="me_test_avatar_desc">模拟用户头像</string>
     <string name="me_test_login_button">一键登录（模拟）</string>
     <string name="me_test_reset_login">重置为未登录态</string>
+    <string name="setting_library_sync">书库同步</string>
+    <string name="me_user_id">UID %1$s</string>
 </resources>

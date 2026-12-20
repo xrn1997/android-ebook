@@ -18,6 +18,11 @@
             android:label="@string/setting_title"
             android:theme="@style/ToolbarTheme.BackBar" />
         <activity
+            android:name=".library.LibraryAccessActivity"
+            android:label="@string/library_access_title"
+            android:exported="false"
+            android:theme="@style/ToolbarTheme.BackBar" />
+        <activity
             android:name=".view.ServerAddressActivity"
             android:label="@string/setting_server_address"
             android:theme="@style/ToolbarTheme.BackBar" />

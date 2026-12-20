@@ -29,6 +29,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
+import java.security.MessageDigest
 
 /**
  * [LocalBookImporter] 的端到端测试（纯 JVM，临时目录 + fake DAO + 立即执行的事务接缝）。
@@ -108,9 +109,43 @@ class LocalBookImporterTest {
         val shelf = importer.import(source).bookShelf
 
         assertEquals(32, shelf.noteUrl.length)
+        val digest = MessageDigest.getInstance("SHA-256").digest(source.readBytes()).toHexString()
+        assertEquals(digest, shelf.originalSha256)
+        assertEquals(digest, daos.shelf.getBookByUrl(shelf.noteUrl)?.originalSha256)
         assertTrue(shelf.noteUrl.all { it in "0123456789abcdef" })
         assertTrue("提交后的目录名就是 md5", File(booksRoot, shelf.noteUrl).isDirectory)
         assertFalse("暂存目录必须已被改名掉", File(booksRoot, "${shelf.noteUrl}.tmp").exists())
+    }
+
+    @Test
+    fun `旧条目验证同一份原件后只补摘要并保留原章页`() = runTest {
+        val file = book("第一章 起\n正文甲\n\n第二章 承\n正文乙")
+        val book = importer.import(file).bookShelf
+        val legacy = book.copy(originalSha256 = null, durChapter = 1, durChapterPage = 9)
+        daos.shelf.insert(legacy)
+        assertFalse(importer.verifyOriginal(file, "0".repeat(64)))
+        assertEquals(legacy, daos.shelf.getBookByUrl(book.noteUrl))
+        assertTrue(importer.verifyOriginal(file, requireNotNull(book.originalSha256)))
+        assertEquals(legacy.copy(originalSha256 = book.originalSha256), daos.shelf.getBookByUrl(book.noteUrl))
+    }
+
+    @Test
+    fun `切章内容不同或补过章时不能冒认原件且不改动本机正文`() = runTest {
+        val file = book("第一章 起\n正文甲\n\n第二章 承\n正文乙")
+        val entry = importer.import(file).bookShelf
+        val digest = requireNotNull(entry.originalSha256)
+        val legacy = entry.copy(originalSha256 = null)
+        daos.shelf.insert(legacy)
+        val first = File(File(booksRoot, entry.noteUrl), "c00000.txt")
+        val original = first.readBytes()
+        first.writeText("不同的正文")
+        assertFalse(importer.verifyOriginal(file, digest))
+        assertEquals("不同的正文", first.readText())
+        first.writeBytes(original)
+        val extra = entry.chapterList.last().copy(contentRef = "extra", durChapterIndex = 8)
+        daos.chapter.insertAll(listOf(extra))
+        assertFalse(importer.verifyOriginal(file, digest))
+        assertEquals(legacy, daos.shelf.getBookByUrl(entry.noteUrl))
     }
 
     @Test
@@ -174,6 +209,25 @@ class LocalBookImporterTest {
             CommentKey.compute("剑来", "烽火戏诸侯"),
             row.commentKey,
         )
+    }
+
+    @Test
+    fun `提取封面时失败也要清除暂存目录和临时源文件`() = runTest {
+        var coverAttempted = false
+        val reader = object : SourceReader by TxtSourceReader(store) {
+            override fun extractCover(source: BookSourceFile, targetDir: File) {
+                File(targetDir, "cover.jpg").writeText("partial")
+                coverAttempted = true
+                throw IOException("读取封面失败")
+            }
+        }
+        val file = book("第一章\n甲")
+        val error = runCatching { importerWith(reader).import(file) }.exceptionOrNull()
+        assertTrue("应在封面提取步骤失败，实际为 $error", coverAttempted && error is IOException)
+        assertEquals("读取封面失败", error?.message)
+        assertEmptyDir(booksRoot)
+        assertEquals(listOf(file), scratch.listFiles()?.toList())
+        assertTrue(daos.shelf.storedValues().isEmpty())
     }
 
     @Test

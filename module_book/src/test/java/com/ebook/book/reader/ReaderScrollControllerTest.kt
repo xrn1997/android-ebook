@@ -30,6 +30,7 @@ class ReaderScrollControllerTest {
         advanceUntilIdle()
 
         assertEquals("排版未完成时块数未知，列表只画一个占位块而不是一堆空块", 0, controller.blockCountOf(0))
+        assertNull("预取成功的相邻章不能冒充正在加载的章", controller.displayedPage())
 
         book.gates.getValue(ReaderPageKey(0, 0)).complete(Unit)
         advanceUntilIdle()
@@ -192,9 +193,13 @@ class ReaderScrollControllerTest {
         controller.setInitData(0, DBCode.BookContentView.DUR_PAGE_INDEX_BEGIN)
         advanceUntilIdle()
         assertEquals("跳章落章首时锚点是标题项", ScrollItem.Title(0), controller.anchorItem)
+        val first = requireNotNull(controller.displayedPage())
+        assertEquals(0, first.durPageIndex)
+        assertEquals(0, first.chapterIndex)
 
         controller.scrollOneScreen(forward = true)
         assertEquals(ScrollItem.Block(0, 0), controller.anchorItem)
+        assertEquals(first, controller.displayedPage())
         controller.scrollOneScreen(forward = false)
         advanceUntilIdle()
 

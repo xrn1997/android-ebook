@@ -1,0 +1,34 @@
+<resources>
+    <string name="library_access_title">OPDS 与备份</string>
+    <string name="library_access_setup">请先配置书库服务器地址</string>
+    <string name="library_access_login">登录后可管理 OPDS 凭据和导出书库备份</string>
+    <string name="library_access_opds">OPDS 2.0 只读目录</string>
+    <string name="library_access_basic">在阅读器中添加以上目录，选择 Basic 认证。用户名填 opds，密码使用下方创建的凭据。</string>
+    <string name="library_access_scope">持有凭据的阅读器可浏览和下载你上传及获授权的所有文件，无权读取网络书目、书源、阅读位置和讨论。</string>
+    <string name="library_access_cleartext">当前使用 HTTP，凭据和书籍会明文传输。建议先将服务器地址改为 HTTPS。</string>
+    <string name="library_access_keys">只读凭据</string>
+    <string name="library_access_empty">还没有 OPDS 凭据</string>
+    <string name="library_access_refresh">刷新</string>
+    <string name="library_access_create">创建凭据</string>
+    <string name="library_access_name">凭据名称</string>
+    <string name="library_access_name_hint">建议按设备命名，最多 100 个字符</string>
+    <string name="library_access_password">OPDS 专用密码</string>
+    <string name="library_access_password_hint">请长按复制到可信的阅读器。密码仅在此显示，关闭后无法找回。若遗失，请撤销该凭据并重新创建。</string>
+    <string name="library_access_close">已保存，关闭</string>
+    <string name="library_access_revoke">撤销</string>
+    <string name="library_access_revoke_title">撤销「%1$s」？</string>
+    <string name="library_access_revoke_message">使用此凭据的阅读器将无法继续访问目录。已下载的本地文件会保留。</string>
+    <string name="library_access_revoked">已撤销凭据</string>
+    <string name="library_access_load_failed">凭据列表加载失败，请刷新重试</string>
+    <string name="library_access_issue_failed">创建凭据失败，请刷新列表后重试</string>
+    <string name="library_access_missing_password">没有收到密码。请刷新列表，撤销新凭据后重新创建。</string>
+    <string name="library_access_revoke_failed">撤销失败，请刷新列表确认凭据状态</string>
+    <string name="library_access_backup">书库备份</string>
+    <string name="library_access_contents">导出服务器上你的书目和原件、书源的全部版本、阅读位置及你发表的书库讨论。备份不含他人授权的原件或 OPDS 密钥。</string>
+    <string name="library_access_private">ZIP 未加密，书源中可能含有登录凭据。请保存到私密位置。</string>
+    <string name="library_access_export">导出 ZIP 备份</string>
+    <string name="library_access_exporting">正在导出，请留在此页…</string>
+    <string name="library_access_exported">书库备份已保存</string>
+    <string name="library_access_picker_failed">无法打开文件选择器，请检查系统文件管理器</string>
+    <string name="library_access_export_failed">导出未完成，请检查网络、存储空间和写入权限后重试。请勿使用未完成的文件。</string>
+</resources>

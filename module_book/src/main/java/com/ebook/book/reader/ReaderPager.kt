@@ -73,7 +73,9 @@ sealed interface ReaderPageUi {
         val chapterIndex: Int,
         val durPageIndex: Int,
         val pageAll: Int,
-        val text: String
+        val text: String,
+        val contentRef: String = "",
+        val anchor: ReaderTextAnchor? = null,
     ) : ReaderPageUi
 }
 
@@ -143,6 +145,8 @@ class ReaderPagerController internal constructor(
 
     /** 取指定页渲染状态（未入窗口按加载中兜底） */
     fun uiOf(key: ReaderPageKey?): ReaderPageUi = store.uiOf(key)
+
+    override fun displayedPage(): ReaderPageUi.Loaded? = uiOf(durKey) as? ReaderPageUi.Loaded
 
     /** 章节标题（供加载中的页面预显标题，对齐原 loadData(title, ...) 语义） */
     fun titleOf(chapterIndex: Int): String = chapterTitle(chapterIndex)

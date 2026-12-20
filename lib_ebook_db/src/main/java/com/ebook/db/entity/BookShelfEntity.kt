@@ -62,6 +62,16 @@ data class BookShelfEntity(
     /** 匹配作者，为空回落到 `book_info.author` */
     @ColumnInfo(name = "match_author")
     var matchAuthor: String? = null,
+    /** 本地书导入时原件的 SHA-256。旧条目、补章后的合成书和网络书均为空。 */
+    @ColumnInfo(name = "original_sha256")
+    var originalSha256: String? = null,
+    /** 阅读器上次实际展示的正文位置。三列一起写入，旧进度只有本机章页。 */
+    @ColumnInfo(name = "progress_ref")
+    var progressRef: String? = null,
+    @ColumnInfo(name = "progress_offset")
+    var progressOffset: Int? = null,
+    @ColumnInfo(name = "progress_context")
+    var progressContext: String? = null,
     /**
      * 书籍信息（不存入数据库，由 UI 层填充）
      */

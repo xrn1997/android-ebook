@@ -238,6 +238,10 @@ class ReaderScrollController internal constructor(
     fun uiOf(chapterIndex: Int, blockIndex: Int): ReaderPageUi =
         store.uiOf(ReaderPageKey(chapterIndex, blockIndex))
 
+    // 章标题与首块在同一屏。装页未完成时不能用相邻章已预取的内容替代。
+    override fun displayedPage(): ReaderPageUi.Loaded? =
+        uiOf(anchorChapter, anchorBlock) as? ReaderPageUi.Loaded
+
     /** 章标题（标题项文案） */
     fun titleOf(chapterIndex: Int): String = chapterTitle(chapterIndex)
 

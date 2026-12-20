@@ -41,6 +41,19 @@ internal class ReaderPageWindow(
         else -> requested.coerceIn(0, pageCount - 1)
     }
 
+    fun anchorAt(pageIndex: Int): ReaderTextAnchor? {
+        if (pageCount == 0) return null
+        return ReaderTextAnchor.at(text, lineStarts[resolvePageIndex(pageIndex) * pageLineCount])
+    }
+
+    /** 不同字号和设备的行首会改变。取包含原偏移的行，避免跳过尚未读到的正文。 */
+    fun pageFor(anchor: ReaderTextAnchor): Int? {
+        if (pageCount == 0 || !anchor.matches(text)) return null
+        val found = lineStarts.binarySearch(anchor.offset)
+        val line = if (found >= 0) found else -found - 2
+        return if (line < 0) null else line / pageLineCount
+    }
+
     fun slice(pageIndex: Int): String {
         if (pageCount == 0) return ""
         val resolved = pageIndex.coerceIn(0, pageCount - 1)

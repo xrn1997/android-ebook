@@ -13,6 +13,7 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.util.zip.ZipOutputStream
@@ -39,6 +40,38 @@ class EpubSourceReaderTest {
         booksRoot = tmp.newFolder("books")
         store = BookStore(booksRoot)
         reader = EpubSourceReader(store)
+    }
+
+    @Test
+    fun `按实际解压字节限制读取，刚好等于上限可以通过，超限一字节便停止`() {
+        val bytes = ByteArray(32) { it.toByte() }
+        assertArrayEquals(bytes, ByteArrayInputStream(bytes).readEpubBytes(32))
+        val input = ByteArrayInputStream(bytes)
+        val error = runCatching { input.readEpubBytes(12) }.exceptionOrNull()
+        assertTrue(error is EpubSizeLimitException)
+        assertEquals("只应多读一个字节", 19, input.available())
+    }
+
+    @Test
+    fun `容器描述超限时在元数据解析之前停止`() = runTest {
+        val file = tmp.newFile("container.epub")
+        ZipOutputStream(FileOutputStream(file)).use { zip ->
+            zip.putNextEntry(java.util.zip.ZipEntry("META-INF/container.xml"))
+            zip.write(ByteArray(256 * 1024 + 1) { ' '.code.toByte() })
+            zip.closeEntry()
+        }
+        val error = runCatching { reader.readMetadata(BookSourceFile(file, "UTF-8")) }.exceptionOrNull()
+        assertTrue("不能继续读 OPF", error is EpubSizeLimitException)
+    }
+
+    @Test
+    fun `章节超限不交给排版解析或章节写入`() = runTest {
+        val file = minimalEpub("书", null, listOf("章" to "a".repeat(4 * 1024 * 1024)))
+        val source = BookSourceFile(file, "UTF-8")
+        assertEquals("书", reader.readMetadata(source).title)
+        val error = runCatching { reader.buildChapters(source, sink(bookId)).toList() }.exceptionOrNull()
+        assertTrue("应在章节解压时停止", error is EpubSizeLimitException)
+        assertTrue(booksRoot.listFiles().isNullOrEmpty())
     }
 
     // ===== 元数据 =====

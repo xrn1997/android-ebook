@@ -52,6 +52,7 @@ class MeScreensRenderTest {
                         isLoggedIn = true,
                         nickname = "临渊客",
                         username = "reader@example.com",
+                        userId = 1042,
                         avatarUrl = "https://avatar.sample.example.com/1.png",
                     ),
                     readingStats = ReadingStats(shelfCount = 12, recentBookName = "山海拾遗"),
@@ -65,6 +66,7 @@ class MeScreensRenderTest {
         }
 
         composeRule.onNodeWithText("临渊客").assertIsDisplayed()
+        composeRule.onNodeWithText("UID 1042").assertIsDisplayed()
         composeRule.onNodeWithText("山海拾遗").assertIsDisplayed()
     }
 

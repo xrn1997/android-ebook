@@ -4,6 +4,7 @@ import com.ebook.common.analyze.local.ChapterContent
 import com.ebook.common.repository.ChapterSyncResult
 import com.ebook.db.entity.BookShelfEntity
 import com.ebook.db.entity.ChapterListEntity
+import com.ebook.db.event.DBCode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -80,6 +81,16 @@ internal class ReaderSession(private val gateway: ReaderSessionGateway) {
      */
     private var syncInFlight = false
 
+    /** 只保留定位数据。翻向尚未装好的页面时，不能让占位页覆盖本次会话的进度。 */
+    private data class Displayed(
+        val chapter: Int,
+        val page: Int,
+        val ref: String,
+        val anchor: ReaderTextAnchor?,
+    )
+
+    private var lastDisplayed: Displayed? = null
+
     /**
      * 收下书架快照并按其中记录的章页起读；归属未知，待宿主再查。
      *
@@ -87,6 +98,7 @@ internal class ReaderSession(private val gateway: ReaderSessionGateway) {
      * 副本是浅拷贝，[BookShelfEntity.chapterList] 仍与原实体共享同一列表实例。
      */
     fun adopt(shelf: BookShelfEntity) {
+        lastDisplayed = null
         mutableState.value = BookReadState(
             shelf = shelf.copy(),
             chapterIndex = shelf.durChapter,
@@ -117,16 +129,40 @@ internal class ReaderSession(private val gateway: ReaderSessionGateway) {
         mutableState.update { it.copy(chapterIndex = chapterIndex, pageIndex = pageIndex) }
     }
 
+    /** 只有当前模式实际显示且与会话位置一致的页才可更新快照。此处不写库。 */
+    fun pageDisplayed(visible: ReaderPageUi.Loaded) {
+        val current = mutableState.value
+        val chapter = current.shelf?.chapterList?.getOrNull(current.chapterIndex) ?: return
+        if (visible.chapterIndex != current.chapterIndex || visible.contentRef != chapter.contentRef) return
+        if (visible.pageAll <= 0) return
+        val page = when (current.pageIndex) {
+            DBCode.BookContentView.DUR_PAGE_INDEX_BEGIN -> 0
+            DBCode.BookContentView.DUR_PAGE_INDEX_END -> visible.pageAll - 1
+            else -> current.pageIndex.coerceIn(0, visible.pageAll - 1)
+        }
+        if (visible.durPageIndex != page) return
+        lastDisplayed = Displayed(current.chapterIndex, page, chapter.contentRef, visible.anchor)
+    }
+
     /**
-     * 把当前位置合并进书架副本后落库；章页钳制仍由仓库负责。
-     *
-     * 仓库只在 `book_shelf` 已有这一行时才写（见 `BookRepository.saveProgress`）：
-     * 未加书架先读时本调用空转，不造半行；用户点加书架后由 [addToShelf] 用实时位置
-     * 整笔写入，进度不会丢。
+     * onPause 时再取一次已显示的页，覆盖快照观察尚未送达的最后一次翻页。
+     * 目标章加载失败时沿用同一会话最后读到的位置，不改写正在重试的目标。
+     * 从未成功展示正文（例如取消跨端定位）则保留库内原进度。未加书架时仓库不会插入半行。
      */
-    suspend fun saveProgress() {
-        val shelf = withLivePosition(mutableState.value) ?: return
-        gateway.saveProgress(shelf)
+    suspend fun saveProgress(visible: ReaderPageUi.Loaded?) {
+        if (visible != null) pageDisplayed(visible)
+        val last = lastDisplayed ?: return
+        val shelf = mutableState.value.shelf ?: return
+        if (shelf.chapterList.getOrNull(last.chapter)?.contentRef != last.ref) return
+        gateway.saveProgress(
+            shelf.copy(
+                durChapter = last.chapter,
+                durChapterPage = last.page,
+                progressRef = last.anchor?.let { last.ref },
+                progressOffset = last.anchor?.offset,
+                progressContext = last.anchor?.contextSha256,
+            ),
+        )
     }
 
     /**
@@ -246,7 +282,10 @@ internal class ReaderSession(private val gateway: ReaderSessionGateway) {
 
     /** 把实时 `(章, 页)` 合并进书架副本；未 adopt 时为 null。 */
     private fun withLivePosition(current: BookReadState): BookShelfEntity? =
-        current.shelf?.copy(durChapter = current.chapterIndex, durChapterPage = current.pageIndex)
+        current.shelf?.copy(
+            durChapter = current.chapterIndex, durChapterPage = current.pageIndex,
+            progressRef = null, progressOffset = null, progressContext = null,
+        )
 
     /**
      * 收下一行已持久化的书架条目：存副本，按行内 `(章, 页)` 起读，并落定两个归属标记。
@@ -255,6 +294,7 @@ internal class ReaderSession(private val gateway: ReaderSessionGateway) {
      * 差别只在取行方式。
      */
     private fun adoptStored(shelf: BookShelfEntity) {
+        lastDisplayed = null
         mutableState.value = BookReadState(
             shelf = shelf.copy(),
             chapterIndex = shelf.durChapter,
