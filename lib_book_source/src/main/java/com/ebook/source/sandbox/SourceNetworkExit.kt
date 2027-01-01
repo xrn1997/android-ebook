@@ -1,6 +1,7 @@
 package com.ebook.source.sandbox
 
 import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
 
 /**
  * 书源出网客户端的唯一派生点（ADR-0058）：沙箱外呼与取文两路都从这里派生，谁都不自己 `new OkHttpClient()`。
@@ -45,4 +46,8 @@ internal object SourceNetworkExit {
      * 凭证口径由 base 保证（`@Named("source")` 纯净客户端、无 token），本派生不添任何拦截器。
      */
     fun contentClientFor(base: OkHttpClient): OkHttpClient = base.newBuilder().build()
+
+    /** 从已选定的出口调整单次读取超时，保留 DNS、会话罐与连接池。 */
+    fun withReadTimeout(client: OkHttpClient, timeoutMs: Long?): OkHttpClient =
+        timeoutMs?.let { client.newBuilder().readTimeout(it, TimeUnit.MILLISECONDS).build() } ?: client
 }

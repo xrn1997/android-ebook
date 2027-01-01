@@ -5,6 +5,7 @@ import androidx.compose.runtime.MonotonicFrameClock
 import androidx.test.core.app.ApplicationProvider
 import com.ebook.db.event.DBCode
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
@@ -40,6 +41,23 @@ import org.robolectric.annotation.Config
 class ReaderPagerControllerTest {
 
     @Test
+    fun `当前章刷新打断翻页后仍能翻到下一页`() = runTest(VirtualFrameClock()) {
+        val pager = newPager(FakeBook(listOf(3)))
+        pager.setInitData(0, 0)
+        advanceUntilIdle()
+
+        pager.turnNext()
+        testScheduler.runCurrent()
+        pager.chapterRefreshed(0)
+        advanceUntilIdle()
+        assertEquals(0, pager.displayedPage()?.durPageIndex)
+
+        pager.turnNext()
+        advanceUntilIdle()
+        assertEquals(1, pager.displayedPage()?.durPageIndex)
+    }
+
+    @Test
     fun `正常翻页时窗口按加载结果重算`() = runTest(VirtualFrameClock()) {
         val book = FakeBook(listOf(3, 3))
         val controller = newPager(book)
@@ -49,9 +67,11 @@ class ReaderPagerControllerTest {
 
         assertNull("书首页无上一页", controller.prevKey)
         assertEquals(ReaderPageKey(0, 1), controller.nextKey)
+        assertEquals(0, controller.displayedPage()?.durPageIndex)
 
         turnNext(controller)
         assertEquals(ReaderPageKey(0, 1), controller.durKey)
+        assertEquals(1, controller.displayedPage()?.durPageIndex)
         assertEquals(ReaderPageKey(0, 0), controller.prevKey)
         assertEquals(ReaderPageKey(0, 2), controller.nextKey)
 
@@ -236,28 +256,18 @@ private class FakeBook(val pagesPerChapter: List<Int>) {
     }
 }
 
-/**
- * 虚拟帧时钟：每次取帧固定推进 16ms。
- *
- * `Animatable.animateTo` 靠 `withFrameNanos` 驱动，纯 JVM 单测里没有 Choreographer，
- * 不提供帧时钟会直接抛"No MonotonicFrameClock"。这里给一个只按虚拟时间前进的实现：
- * spring 动画在数十帧内收敛，且完全不消耗墙上时间。
- */
+/** 逐帧挂起，让测试能在动画结束前触发刷新。 */
 private class VirtualFrameClock : MonotonicFrameClock {
-
     private var frameTimeNanos = 0L
 
     override suspend fun <R> withFrameNanos(onFrame: (frameTimeNanos: Long) -> R): R {
-        frameTimeNanos += FRAME_STEP_NANOS
+        delay(FRAME_MS)
+        frameTimeNanos += FRAME_MS * 1_000_000
         return onFrame(frameTimeNanos)
-    }
-
-    private companion object {
-        /** 约 60fps 的帧间隔 */
-        const val FRAME_STEP_NANOS = 16_000_000L
     }
 }
 
+private const val FRAME_MS = 16L
 private const val PAGE_WIDTH_PX = 1000f
 
 /** 建控制器：宽度与 30dp 阈值先写入，手势收尾判定与程序化翻页都依赖它们。 */

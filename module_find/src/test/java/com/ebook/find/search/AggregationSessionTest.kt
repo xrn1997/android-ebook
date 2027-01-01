@@ -252,8 +252,7 @@ class AggregationSessionTest {
         session.startSearch("新词")
         assertEquals(1, session.beginRound().page)
 
-        // 只登记、不交结果：新轮游标能否留在第一页，全看 startSearch 有没有清空 pageBySource。
-        // 若不清空，putIfAbsent 会保留旧词留下的 5，下一轮 beginRound 就会请求第 5 页。
+        // 新词尚未收到首批结果，重试应继续请求第一页。
         session.onSourceStarted("A")
         val next = session.beginRound()
 

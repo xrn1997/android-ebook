@@ -4,25 +4,18 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
 
-/**
- * 可控的 [SharedPreferences]：记录 commit 次数与同笔键集合，并可让 commit 返回失败。
- *
- * 用于验证「落盘失败」这条 [SharedPreferences] 真实实现很难在 JVM 下制造的分支。
- * 对齐 Android 实现的关键语义：**commit 先改内存、再写盘**，写盘失败时内存已经是新值——
- * 「写后回读判不出失败」这件事就靠这条语义复现（ADR-0052）。
- *
- * 住 `lib_ebook_api` 的 testFixtures：lib_ebook_api / lib_book_common / module_me
- * 三处测试都要制造 SP 写盘失败，各留一份就会漂移；`lib_ebook_api` 是依赖图最底层的公共模块。
- * 生产代码不增加测试专用参数——被测对象经 Context/SP 取依赖，用 [FakeSpContext] 换掉那一个依赖。
- */
+/** 模拟 Android 先更新内存、再返回落盘结果的行为。 */
 class FakeSharedPreferences : SharedPreferences {
     private val values = mutableMapOf<String, Any?>()
 
+    private var persisted = emptyMap<String, Any?>()
     var commitSucceeds = true
-    var commitCount = 0
-        private set
-    var lastCommittedKeys: Set<String> = emptySet()
-        private set
+    var failNextCommit = false
+
+    fun restart() {
+        values.clear()
+        values.putAll(persisted)
+    }
 
     override fun getAll(): MutableMap<String, *> = values.toMutableMap()
 
@@ -77,14 +70,16 @@ class FakeSharedPreferences : SharedPreferences {
         override fun clear() = apply { clear = true }
 
         override fun commit(): Boolean {
-            commitCount++
-            lastCommittedKeys = puts.keys + removals
             applyToValues()
-            return commitSucceeds
+            val saved = commitSucceeds && !failNextCommit
+            failNextCommit = false
+            if (saved) persisted = values.toMap()
+            return saved
         }
 
         override fun apply() {
             applyToValues()
+            persisted = values.toMap()
         }
 
         private fun applyToValues() {

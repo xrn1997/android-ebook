@@ -11,7 +11,6 @@ import com.ebook.db.entity.BookInfoEntity
 import com.ebook.db.entity.BookShelfEntity
 import com.ebook.db.entity.ChapterListEntity
 import com.ebook.db.entity.LibraryEntity
-import com.ebook.db.entity.LibraryKindBookListEntity
 import com.ebook.db.entity.SearchBookEntity
 import com.ebook.db.entity.WebChapterEntity
 import kotlinx.coroutines.CancellationException
@@ -39,7 +38,7 @@ class JsoupBookParser(
     internal val rule: BookSourceRule,
     okHttpClient: OkHttpClient
 ) : BookParser, BookContentParser {
-    private val logTag = "JsoupBookParser[${rule.name}]"
+    private val logTag = "JsoupBookParser"
     private val network = BookSourceNetwork(rule, okHttpClient)
 
     // region 搜索书籍
@@ -47,7 +46,7 @@ class JsoupBookParser(
         val keyword = try {
             URLEncoder.encode(content, rule.charset)
         } catch (e: Exception) {
-            Logger.w(logTag, "URLEncoder.encode failed for charset=${rule.charset}, falling back to raw content", e)
+            Logger.w(logTag, "关键字编码失败，使用原文（${e.javaClass.simpleName}）")
             content
         }
 
@@ -65,12 +64,9 @@ class JsoupBookParser(
             .replace("{{keyword}}", keyword)
             .replace("{{page}}", ListPageUrl.actualPage(page, pageParam).toString())
 
-        Logger.d(logTag, "searchBook: url=$url, method=$method")
         val pageUrl = network.absoluteUrl(url)
         val html = network.getPage(pageUrl, method, body)
-        val results = parseSearchBookWithRule(html, rule.ruleSearch, pageUrl)
-        Logger.d(logTag, "searchBook: parsed ${results.size} results")
-        results
+        parseSearchBookWithRule(html, rule.ruleSearch, pageUrl)
     }
 
     /**
@@ -102,10 +98,6 @@ class JsoupBookParser(
             book.coverUrl = TocPageUrl.join(pageUrl, JsoupHelper.selectAttr(el, searchRule.coverUrl), rule.url)
             book.lastChapter = JsoupHelper.selectText(el, searchRule.lastChapter)
             book.kind = JsoupHelper.selectText(el, searchRule.kind)
-            // 原生侧此前漏读 `SearchRule.intro`：规则字段与文档都在，只是这里少一行赋值，
-            // 于是 desc 恒为空——列表那格永远只能显示最新章节，详情页（未加书架时走列表实体）
-            // 的简介也是一片空。脚本侧 `ScriptBookParser` 一直在读 intro，补上这行是让两种格式对齐；
-            // 列表项「简介优先、无简介回落最新章」（见 module_find 的 listBlurb）也才有余地。
             book.desc = JsoupHelper.selectText(el, searchRule.intro)
             book.tag = rule.url
             book.origin = rule.name
@@ -125,8 +117,8 @@ class JsoupBookParser(
         bookInfo.tag = rule.url
         bookInfo.origin = rule.name
 
-        val relativeUrl = bookShelf.noteUrl.replace(rule.url, "")
-        val html = network.getPage(relativeUrl)
+        // 保留已确定的绝对地址。剥掉源根会把路径内的双斜杠误当作另一个站点。
+        val html = network.getPage(bookShelf.noteUrl)
         val doc = Jsoup.parse(html)
         val ruleBookInfo = rule.ruleBookInfo
 
@@ -178,7 +170,7 @@ class JsoupBookParser(
             sourceRoot = rule.url,
             noteUrl = bookShelf.noteUrl,
             tag = rule.url,
-            fetch = { url -> network.getPage(url) },
+            fetch = network::getTocPage,
         )
 
         if (rule.ruleToc.reverse || rule.ruleBookInfo.reverseToc) {
@@ -194,78 +186,30 @@ class JsoupBookParser(
 
     // region 分类书籍（发现）
     override suspend fun getKindBook(url: String, page: Int): List<SearchBookEntity> = withContext(Dispatchers.IO) {
-        try {
-            val findRule = rule.ruleFind
-            if (findRule.url.isEmpty()) {
-                return@withContext emptyList()
-            }
-
-            // {{kind}} 由调用方给出，页码换算与 {{page}} 渲染统一收在 ListPageUrl
-            val kindUrl = ListPageUrl.build(
-                findRule.url.replace("{{kind}}", url),
-                page,
-                rule.searchPage,
-            )
-
-            val pageUrl = network.absoluteUrl(kindUrl)
-            val html = network.getPage(pageUrl)
-            // 使用发现规则的搜索规则，如果没有则使用通用搜索规则
-            val searchRule = if (findRule.ruleSearch.list.isNotEmpty()) findRule.ruleSearch else rule.ruleSearch
-            parseSearchBookWithRule(html, searchRule, pageUrl)
-        } catch (e: Exception) {
-            Logger.e(logTag, "getKindBook: ", e)
-            emptyList()
+        val findRule = rule.ruleFind
+        if (findRule.url.isEmpty()) {
+            return@withContext emptyList()
         }
+
+        // {{kind}} 由调用方给出，页码换算与 {{page}} 渲染统一收在 ListPageUrl
+        val kindUrl = ListPageUrl.build(
+            findRule.url.replace("{{kind}}", url),
+            page,
+            rule.searchPage,
+        )
+
+        val pageUrl = network.absoluteUrl(kindUrl)
+        val html = network.getPage(pageUrl)
+        // 使用发现规则的搜索规则，如果没有则使用通用搜索规则
+        val searchRule = if (findRule.ruleSearch.list.isNotEmpty()) findRule.ruleSearch else rule.ruleSearch
+        parseSearchBookWithRule(html, searchRule, pageUrl)
     }
     // endregion
 
     // region 主页数据
-    /**
-     * 书库数据（纯网络解析）：按 `ruleFind.kinds` 逐分类抓首页、拼装成一个 [LibraryEntity]。
-     *
-     * **不碰缓存**——读哪份缓存、何时过期、要不要回写全是仓库层（`module_find` 的 `BookSourceRepository`）的策略
-     * （见 [BookParser.fetchLibraryData] 的接口契约）。旧实现把缓存读写长在解析器里，
-     * 「下拉刷新」与「缓存命中」在两层之间各说各话，刷新手势实际被缓存吞掉。
-     *
-     * 单个分类抓取失败按**空区块**计入而不中断整批：书城少一个分类仍是可用页面，整批失败
-     * 会连别的分类一起丢。代价是「网络全挂」不体现为异常，而是「区块在、书全空」的实体——
-     * 调用方（仓库）以「全部分类都没书」为信号拒绝回写缓存，避免把坏页冻一个 TTL。
-     *
-     * 该源没配 `ruleFind.kinds`、或 `enabledExplore=false`（作者关闭发现入口，不是整条源）时
-     * 返回空实体（`kindBooks` 为 null）：这是配置形态而非错误，页面按「书城无数据」处理。
-     */
-    override suspend fun fetchLibraryData(): LibraryEntity = withContext(Dispatchers.IO) {
-        val findRule = rule.ruleFind
-        // 书城首屏与分类胶囊是同一份发现入口的两个读面，必须一起收口；
-        // 只挡 getExploreEntries 会让页面仍显示各分类区块，等于只关了一半。
-        if (!rule.enabledExplore || findRule.kinds.isEmpty()) {
-            return@withContext LibraryEntity()
-        }
-
-        val kindBooksList = mutableListOf<LibraryKindBookListEntity>()
-
-        for ((title, url) in findRule.kinds) {
-            try {
-                // 首页必须走 ListPageUrl：直接填 1 会生成 /xuanhuan/1，站点 404
-                val kindUrl = ListPageUrl.build(
-                    findRule.url.replace("{{kind}}", url),
-                    1,
-                    rule.searchPage,
-                )
-                val pageUrl = network.absoluteUrl(kindUrl)
-                val html = network.getPage(pageUrl)
-                val searchRule = if (findRule.ruleSearch.list.isNotEmpty()) findRule.ruleSearch else rule.ruleSearch
-                val books = parseSearchBookWithRule(html, searchRule, pageUrl)
-                kindBooksList.add(LibraryKindBookListEntity(title, url, books))
-            } catch (e: Exception) {
-                Logger.e(logTag, "加载分类 $title 失败", e)
-                kindBooksList.add(LibraryKindBookListEntity(title, "", emptyList()))
-            }
-        }
-
-        val result = LibraryEntity()
-        result.kindBooks = kindBooksList
-        result
+    override suspend fun fetchLibraryData(): LibraryEntity {
+        if (!rule.enabledExplore) return LibraryEntity()
+        return loadLibrary(rule.ruleFind.kinds.map { it.title to it.url })
     }
     // endregion
 
@@ -286,7 +230,7 @@ class JsoupBookParser(
             val chapterBaseUrl = contentRef
             val pages = PageWalker<String, Document>(maxPages = MAX_CONTENT_PAGES).walk(
                 entryUrl = contentRef,
-                fetch = { url -> WalkPage(url, Jsoup.parse(network.getPage(url.replace(rule.url, "")))) },
+                fetch = { url -> WalkPage(url, Jsoup.parse(network.getPage(url))) },
                 items = { page ->
                     val contentElement = page.payload.selectFirst(contentRule.content)
                     if (contentElement == null) {
@@ -324,7 +268,6 @@ class JsoupBookParser(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Logger.e(logTag, "fetchChapterText: ", e)
             throw IllegalStateException("章节内容解析失败: $contentRef", e)
         }
     }
@@ -559,7 +502,7 @@ internal object TocPager {
         )
         // 恰好收满且本页再无条目时 walker 不置 truncated；上限告警仍按收满即报（与原循环一致）
         if (result.truncated || result.items.size >= MAX_TOC_CHAPTERS) {
-            Logger.w(TAG, "章节索引触及防御上限 $MAX_TOC_CHAPTERS 章，按截断处理（请检查书源的分页规则是否配错）: $entryUrl")
+            Logger.w(TAG, "章节索引触及防御上限 $MAX_TOC_CHAPTERS 章，按截断处理（请检查书源的分页规则是否配错）")
         }
         result.items.forEachIndexed { index, chapter -> chapter.durChapterIndex = index }
         return result.items.toMutableList()

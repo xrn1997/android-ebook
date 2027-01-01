@@ -2,12 +2,12 @@ package com.ebook.api.entity
 
 /**
  * 书源格式出身。两种格式在同一张 `book_source` 表中并存，按 [SourceFormat] 路由到各自的求值路径
- * （决策见 docs/adr/0029-script-book-source-import.md）。
+ * （决策见 ADR-0072）。
  *
  * `raw` 就是 `book_source.format` 列的存储值（列以 TEXT 存，避免 TypeConverter 链）。
  * 之所以把列值做成枚举自带的属性、而不是从 Kotlin 标识符推导：枚举 `name` 恒为大写
  * （`"SCRIPT"`），而 `lib_ebook_db` 落定的列值是小写（实体默认值 `"native"`、
- * `MIGRATION_5_6` 的 `DEFAULT 'native'`，口径同 ADR-0029 决策 1）。用 `name` 当列值时写入侧与
+ * `MIGRATION_5_6` 的 `DEFAULT 'native'`，口径同 ADR-0072 决定 1）。用 `name` 当列值时写入侧与
  * 读取侧各持一份字面量，大小写一旦漂移不会有任何报错，只会让脚本书源静默按原生规则解析——
  * 内容错乱比崩溃更难查。读写同源于 `raw` 后，两侧不可能再分叉。
  */

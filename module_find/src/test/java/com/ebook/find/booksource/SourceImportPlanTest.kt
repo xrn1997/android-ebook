@@ -1,10 +1,8 @@
 package com.ebook.find.booksource
 
 import com.ebook.api.entity.BookSourceRule
-import com.ebook.api.entity.ScriptSourceRule
 import com.ebook.api.entity.SourceFormat
 import com.ebook.common.ui.preview.SAMPLE_SOURCE_URL
-import com.ebook.common.ui.preview.sampleNativeSource
 import com.ebook.common.ui.preview.sampleScriptSource
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -14,21 +12,13 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
-/**
- * 导入管线的契约测试。
- *
- * 解析与落库从 ViewModel 抽出后，这里直接锁三件事：文本 → 条目（含出身/覆盖判定）、
- * 只写校验通过项、统计口径（成功含覆盖、失败含校验未通过与写库失败）。
- *
- * 用 Robolectric 的理由与 `BookSourceViewModelTest` 相同：解析路径落在 `org.json`
- * （Android SDK 自带），纯 JVM 下它是抛「Stub!」的桩实现。
- */
+/** 用真实编解码和写锁验证混合导入，DAO 可以在预览后注入并发变更。 */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class SourceImportPlanTest {
 
     private fun planWith(fake: FakeBookSourceManager) =
-        SourceImportPlan(fake, fake, fake)
+        SourceImportPlan(fake, fake)
 
     @Test
     fun `整段读不出书源对象时返回 Unreadable`() = runTest {
@@ -70,73 +60,47 @@ class SourceImportPlanTest {
     }
 
     @Test
-    fun `commit 只写校验通过项并统计覆盖与失败`() = runTest {
-        val fake = FakeBookSourceManager()
+    fun `预览后同址新增或删除只跳过变动项，其余照常导入`() = runTest {
+        val deleted = "$SAMPLE_SOURCE_URL/deleted"
+        val added = "$SAMPLE_SOURCE_URL/added"
+        val stable = "$SAMPLE_SOURCE_URL/stable"
+        val fake = FakeBookSourceManager(listOf(BookSourceRule(name = "甲", url = deleted)))
         val plan = planWith(fake)
-        val validNative = ImportPreviewItem(
-            format = SourceFormat.NATIVE,
-            nativeRule = sampleNativeSource().rule,
-            validation = ValidationResult.Valid,
-            willOverwrite = true,
-            overwriteFormat = SourceFormat.NATIVE,
-        )
-        val invalid = ImportPreviewItem(
-            format = SourceFormat.NATIVE,
-            nativeRule = BookSourceRule(name = "", url = "bad"),
-            validation = ValidationResult.Invalid(listOf(ValidationReason.NAME_BLANK)),
-            willOverwrite = false,
-        )
-        val scriptDef = sampleScriptSource()
-        val script = ImportPreviewItem(
-            format = SourceFormat.SCRIPT,
-            scriptRule = ScriptSourceRule(
-                bookSourceName = scriptDef.name,
-                bookSourceUrl = scriptDef.url,
-            ),
-            scriptRawJson = scriptDef.rawJson,
-            validation = ValidationResult.Valid,
-            willOverwrite = false,
-        )
+        val json = listOf(added, deleted, stable).joinToString(prefix = "[", postfix = "]") { nativeJson("导入", it) }
+        val items = (plan.parse(json) as SourceImportPlan.ParseResult.Parsed).items
+        fake.addSource(BookSourceRule(name = "本地", url = added)).getOrThrow()
+        fake.removeSource(deleted).getOrThrow()
 
-        val result = plan.commit(listOf(validNative, invalid, script))
+        val result = plan.commit(items)
 
-        assertEquals(2, result.success)
-        assertEquals(1, result.overwritten)
-        assertEquals(1, result.failed)
-        assertEquals(
-            "校验不通过的条目不得进原生写面",
-            listOf(sampleNativeSource().rule.url),
-            fake.addedUrls,
-        )
-        assertEquals(
-            "脚本书源走原文写面，且原样保留那份 JSON",
-            listOf(sampleScriptSource().url),
-            fake.scriptRawSources().keys.toList(),
-        )
+        assertEquals(mapOf(added to "本地", stable to "导入"), fake.rules().associate { it.url to it.name })
+        assertEquals(1, result.success)
+        assertEquals(0, result.overwritten)
+        assertEquals(2, result.failed)
+        assertEquals(2, result.conflicts)
+        assertTrue(result.failures.isEmpty())
     }
 
     @Test
-    fun `commit 把写库失败计入 failed 而不是中断整包`() = runTest {
-        val fake = FakeBookSourceManager().apply {
-            failingAddUrls = setOf("$SAMPLE_SOURCE_URL/fail")
-        }
-        val failing = ImportPreviewItem(
-            format = SourceFormat.NATIVE,
-            nativeRule = BookSourceRule(name = "失败源", url = "$SAMPLE_SOURCE_URL/fail"),
-            validation = ValidationResult.Valid,
-            willOverwrite = false,
-        )
-        val ok = ImportPreviewItem(
-            format = SourceFormat.NATIVE,
-            nativeRule = BookSourceRule(name = "成功源", url = "$SAMPLE_SOURCE_URL/ok"),
-            validation = ValidationResult.Valid,
-            willOverwrite = false,
-        )
+    fun `只覆盖确认过的同址行，写入失败时继续处理混合包`() = runTest {
+        val native = "$SAMPLE_SOURCE_URL/old"
+        val failing = "$SAMPLE_SOURCE_URL/fail"
+        val script = sampleScriptSource()
+        val fake = FakeBookSourceManager(listOf(BookSourceRule(name = "旧站", url = native)))
+        fake.failingAddUrls = setOf(failing)
+        val plan = planWith(fake)
+        val json = """[${nativeJson("新站", native)}, {}, ${nativeJson("失败", failing)}, ${script.rawJson}]"""
+        val items = (plan.parse(json) as SourceImportPlan.ParseResult.Parsed).items
 
-        val result = planWith(fake).commit(listOf(failing, ok))
+        val result = plan.commit(items)
 
-        assertEquals(1, result.success)
-        assertEquals(1, result.failed)
+        assertEquals(2, result.success)
+        assertEquals(1, result.overwritten)
+        assertEquals(2, result.failed)
+        assertEquals(0, result.conflicts)
+        assertEquals(1, result.failures.size)
+        assertEquals("新站", fake.rules().single().name)
+        assertEquals(items.last().scriptRawJson, fake.scriptRawSources()[script.url])
     }
 
     private fun nativeJson(name: String, url: String): String = """

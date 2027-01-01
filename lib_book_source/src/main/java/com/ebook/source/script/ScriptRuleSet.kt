@@ -54,7 +54,7 @@ internal enum class ScriptUnsupported {
  * 与 `com.ebook.api.entity.ScriptSourceRule` 的分工：后者是导入校验用的最小模型
  * （只有 6 个顶层字段），本类是求值要用的全量规则表。两者读同一份原始 JSON、职责不同，
  * 合并会让导入校验被迫携带全部规则字段，并让「未知键忽略」这条格式得以存活的口径
- * 渗进校验层（ADR-0029 决策 1：原始入库零翻译）。
+ * 渗进校验层（ADR-0072 决定 1：原始入库零翻译）。
  *
  * 装载只保留**字符串形态的规则字段**：非字符串（数组、对象、数字）不进 [objects]，
  * 只记进 [irregularFields]——语料里 `nextTocUrl: []` 与 `nextTocUrl: "..."` 并存，数组形态的
@@ -140,7 +140,7 @@ internal data class ScriptRuleSet(
             val root = try {
                 ScriptJson.parseToJsonElement(rawJson)
             } catch (e: Exception) {
-                throw ScriptRuleParseException("脚本书源 JSON 无法解析：${e.message}", e)
+                throw ScriptRuleParseException("脚本书源 JSON 无法解析", e)
             }
             val obj = root as? JsonObject
                 ?: throw ScriptRuleParseException(

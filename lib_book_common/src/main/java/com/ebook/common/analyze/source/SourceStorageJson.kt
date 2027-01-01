@@ -47,7 +47,7 @@ object SourceStorageJson {
      * 预览与落库对同一份原文**必然同结论**（用的就是这一个实例）。
      *
      * 只捕 [SerializationException] 而不是 `Exception`：后者会把协程取消一并咽掉
-     * （本函数由 ViewModel 的挂起调用点使用），与 `BookSourceViewModel.splitJsonObjects` 同一取舍。
+     * （本函数由导入预览的挂起调用点使用），与 `SourceImportPlan.splitJsonObjects` 同一取舍。
      * 失败**不记日志**：调用方（导入预览）要把这一条翻成用户看得懂的原因行，
      * 这里再记一遍只会让同一件事在两处各说一次。
      */

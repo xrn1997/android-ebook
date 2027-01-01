@@ -30,7 +30,7 @@ import com.ebook.common.ui.SectionLabel
 import com.ebook.common.ui.preview.AppPreview
 import com.ebook.me.R
 import com.therouter.router.Route
-import com.xrn1997.common.mvvm.compose.BaseActivity
+import com.xrn1997.common.mvi.compose.BaseComposeActivity
 
 /**
  * 开源许可页：静态列表展示本项目依赖的主要开源库及其许可证。
@@ -40,7 +40,7 @@ import com.xrn1997.common.mvvm.compose.BaseActivity
  * 库名与许可证为专有名词，不做本地化，保留在代码中；页面标题与说明文案走字符串资源。
  */
 @Route(path = KeyCode.Me.LICENSES_PATH)
-class LicensesActivity : BaseActivity() {
+class LicensesActivity : BaseComposeActivity() {
 
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
         super.onCreate(savedInstanceState)

@@ -16,30 +16,49 @@
 
 import com.android.build.api.dsl.ApplicationExtension
 import com.android.build.api.variant.ApplicationAndroidComponentsExtension
-import com.xrn1997.convention.configureGradleManagedDevices
+import com.therouter.plugin.TheRouterExtension
+import com.therouter.plugin.agp8.TheRouterTask
 import com.xrn1997.convention.configureKotlinAndroid
 import com.xrn1997.convention.configurePrintApksTask
 import org.gradle.api.Plugin
 import org.gradle.api.Project
 import org.gradle.kotlin.dsl.apply
 import org.gradle.kotlin.dsl.configure
-
+import org.gradle.kotlin.dsl.named
 
 class AndroidApplicationConventionPlugin : Plugin<Project> {
     override fun apply(target: Project) {
         with(target) {
-            // AGP 9 内置 Kotlin：不再需要单独应用 org.jetbrains.kotlin.android（KGP），
-            // Kotlin 支持由 AGP 提供，顶层 kotlin { } 扩展（KotlinAndroidProjectExtension）仍可用
             apply(plugin = "com.android.application")
-            apply(plugin = "xrn1997.android.lint")
 
             extensions.configure<ApplicationExtension> {
                 configureKotlinAndroid(this)
                 defaultConfig.targetSdk = 37
-                //默认情况下让applicationId 等于 namespace
-                defaultConfig.applicationId = namespace
-                testOptions.animationsDisabled = true
-                configureGradleManagedDevices(this)
+                buildTypes.getByName("release") {
+                    isMinifyEnabled = true
+                    isShrinkResources = true
+                    proguardFile(getDefaultProguardFile("proguard-android-optimize.txt"))
+                }
+            }
+            pluginManager.withPlugin("therouter") {
+                extensions.configure<ApplicationAndroidComponentsExtension> {
+                    onVariants { variant ->
+                        val name = variant.name.replaceFirstChar { it.uppercase() }
+                        val routes = tasks.named<TheRouterTask>("theRouterTransformWith$name")
+                        val assets = objects.directoryProperty()
+                        variant.sources.assets?.addGeneratedSourceDirectory(routes) { assets }
+                        routes.configure {
+                            outputs.dir(assets)
+                            // 注解是路由的唯一来源。每个变体从空表重建，不回读其他变体或上次的映射。
+                            doFirst {
+                                (this as TheRouterTask).setTheRouterExtension(TheRouterExtension().apply {
+                                    assetRouteMapPath = assets.file("therouter/routeMap.json").get().asFile.path
+                                    checkRouteMap = "delete"
+                                })
+                            }
+                        }
+                    }
+                }
             }
             extensions.configure<ApplicationAndroidComponentsExtension> {
                 configurePrintApksTask(this)

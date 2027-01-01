@@ -10,10 +10,10 @@ import org.junit.Test
 class ServerAddressTest {
 
     @Test
-    fun `纯主机名补默认 scheme 与端口`() {
+    fun `省略协议优先使用 HTTPS`() {
         val address = ServerAddress.parse("192.168.0.156")
-        assertEquals(ServerAddress("http", "192.168.0.156", 9090), address)
-        assertEquals("http://192.168.0.156:9090/", address?.baseUrl)
+        assertEquals(ServerAddress("https", "192.168.0.156", 443), address)
+        assertEquals("https://192.168.0.156/", address?.baseUrl)
     }
 
     @Test
@@ -36,7 +36,7 @@ class ServerAddressTest {
 
     @Test
     fun `首尾空白被忽略`() {
-        assertEquals(ServerAddress("http", "10.0.2.2", 9090), ServerAddress.parse("  10.0.2.2  "))
+        assertEquals(ServerAddress("http", "10.0.2.2", 9090), ServerAddress.parse("  http://10.0.2.2  "))
     }
 
     @Test
@@ -114,19 +114,20 @@ class ServerAddressTest {
             "http://192.168.0.156:9090",
             "http://example.com:9090",
             "http://8.8.8.8:9090",
+            "http://127.example.com",
+            "http://10.0.2.2:9090",
+            "http://10.0.3.2:9090",
         ).forEach {
             assertTrue("应提示明文风险：$it", ServerAddress.parse(it)!!.isCleartextToRemoteHost)
         }
     }
 
     @Test
-    fun `回环模拟器宿主与 https 不提示明文警告`() {
+    fun `回环与 https 不提示明文警告`() {
         listOf(
             "http://127.0.0.1:9090",
             "http://localhost:9090",
             "http://[::1]:9090",
-            "http://10.0.2.2:9090",
-            "http://10.0.3.2:9090",
             "https://example.com",
         ).forEach {
             assertFalse("不该提示明文风险：$it", ServerAddress.parse(it)!!.isCleartextToRemoteHost)

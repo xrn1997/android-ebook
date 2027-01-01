@@ -29,10 +29,10 @@ sealed interface ScrollItem {
  * 一次「滚到这里」的要求。
  *
  * [token] 每次要求都自增：同一个落点可能要求两次（跳章时先落章首占位、块数落定后再落到
- * 真正的末块），只按 [itemIndex] 当 key 的话第二次不会触发容器重新滚动。
+ * 真正的末块）。上方章段可能还会展开，[item] 到执行滚动时才换算为序号。
  * [animate] 区分两种来路——点击/按键滚一屏是动画滚动，跳章与冷启动恢复是瞬移。
  */
-data class ScrollJump(val itemIndex: Int, val animate: Boolean, val token: Int)
+data class ScrollJump(val item: ScrollItem, val animate: Boolean, val token: Int)
 
 /**
  * 滚屏到整本书边界的语义结论：书首再往前 / 书末再往后。
@@ -54,7 +54,7 @@ enum class ScrollEdge {
  * `blockCount == 0` 表示这一章的排版还没落定（正文未取回或尚未分块），此时段内只占
  * **1 个占位块**——列表不会因此断开，用户滚过去看到的是加载态/错误态而不是「没有下一章」。
  */
-private data class ChapterSection(val chapterIndex: Int, val blockCount: Int) {
+private data class ChapterSection(val chapterIndex: Int, val blockCount: Int, val target: Int = blockCount) {
     /** 段内 item 数：标题恒在，块数未落定时按 1 个占位块算 */
     val itemCount: Int get() = 1 + blockCount.coerceAtLeast(1)
 }
@@ -72,8 +72,7 @@ private data class ChapterSection(val chapterIndex: Int, val blockCount: Int) {
  * 列表按**章段**（[ChapterSection]）拼成，段内是「标题项 + 块项」，扁平序号与
  * `(章, 块)` 双向映射（[itemAt] / [flatIndexOf]）。章段是**惰性物化**的：进入某章即物化
  * 它的相邻两章（[materializeNeighbors]），于是用户滚到章界时下一章早已在列表里、
- * 排版也早已落定，跨章不需要任何「切章」动作。物化只增不减（章段是纯元数据，
- * 一段两个 int），正文才按章距裁剪（[prune]）。
+ * 排版也早已落定，跨章不需要任何「切章」动作。保留各章块数，正文按章距裁剪（[prune]）。
  *
  * ## 锚点存语义值，不存扁平序号
  *
@@ -81,14 +80,8 @@ private data class ChapterSection(val chapterIndex: Int, val blockCount: Int) {
  * （相邻章由 1 个占位块展开成 N 块）。扁平序号会随之整体平移，故 [anchorItem] 存的是
  * `(章, 块)` 而不是序号——否则一次上方展开就会让进度整体偏移。
  *
- * 视觉位置由 **LazyColumn 的按 key 锚定**保住：只要 item 带稳定 key（[itemKey]），
- * 在首个可见项之上增删 item 时 Compose 会在 measure 阶段按 key 找回原锚点项
- * （`LazyListScrollPosition.updateScrollPositionIfTheFirstItemWasMoved`），画面不动、
- * 也不需要手写 `scrollToItem(anchor + delta)` 补偿。两条随之而来的硬约束：
- * **key 必须全局唯一**（重复 key 会锚到另一项，位置静默跳变），
- * **单次上方插入不得超过约 100 项**（key→index 映射只索引锚点附近
- * `[30*(i/30)-100, 30*(i/30)+130)` 这个窗口，超窗即锚定失败且不会自愈）。
- * 一章通常 5～30 块，远在窗内；真要支持超长章（上百屏）得改成分批插入。
+ * 列表按全局唯一的 [itemKey] 保持可见项。LazyColumn 只在锚点附近约 100 项内
+ * 查找 key，上方长章超出窗口时由 [resizeAboveAnchor] 分帧调整。
  *
  * ## 加载键一律是具体块号，不用哨兵
  *
@@ -113,12 +106,15 @@ class ReaderScrollController internal constructor(
     private val sections = mutableStateListOf<ChapterSection>()
 
     /**
-     * 当前读到的项（语义值，理由见类 KDoc）。
+     * 导航目标（语义值，理由见类 KDoc）。按键时先移动，动画期间可能还没显示。
      *
      * 容器把它换算成扁平序号去滚动；进度上报与预取都以它给出的 `(章, 块)` 为基准。
      */
     var anchorItem: ScrollItem by mutableStateOf(ScrollItem.Block(0, 0))
         private set
+
+    private var visibleItem: ScrollItem? by mutableStateOf(null)
+    private var titleFullyVisible = false
 
     /** 当前章索引 */
     val anchorChapter: Int get() = anchorItem.chapterIndex
@@ -134,7 +130,7 @@ class ReaderScrollController internal constructor(
 
     /** 尚未解析的落点（可能是哨兵），所属章的块数落定后解析进 [anchorItem] */
     private var pendingTarget: Int = DBCode.BookContentView.DUR_PAGE_INDEX_BEGIN
-    private var pendingChapter: Int = 0
+    private var pendingChapter: Int = -1
 
     /**
      * 本次 [setInitData] 是预热（`reportProgress = false`）：落点解析完成时也不许补报。
@@ -150,24 +146,38 @@ class ReaderScrollController internal constructor(
         onLoaded = onLoaded@{ key, loaded ->
             val index = sections.indexOfFirst { it.chapterIndex == key.chapterIndex }
             if (index < 0) return@onLoaded
-            // 块数只在首次落定时变；同章内后续块的 pageAll 必然相同（同一份排版），
-            // 故这里早退既省一次重算，也避免「迟到的加载把用户拽回落点」
-            if (sections[index].blockCount == loaded.pageAll) return@onLoaded
-            sections[index] = sections[index].copy(blockCount = loaded.pageAll)
+            val old = sections[index]
+            if (old.target == loaded.pageAll) return@onLoaded
+            if (key.chapterIndex < anchorChapter && abs(loaded.pageAll - old.blockCount) > RESIZE_STEP) {
+                sections[index] = old.copy(target = loaded.pageAll)
+                return@onLoaded
+            }
+            sections[index] = ChapterSection(key.chapterIndex, loaded.pageAll)
             if (key.chapterIndex != pendingChapter) return@onLoaded
             // 落点是哨兵（END）或越界页号时，此刻才知道它具体是第几块。落定前只能暂记章首，
             // 故「变了」必须补报一次进度：不然跳章到章末会把 dur_chapter_page 存成 0，
             // 冷启动重进又回到章首（块数对而落点错）。预热侧除外——它没有显示，
             // 补报只会把当前模式的进度盖回旧页。
             val resolved = resolveTarget(pendingTarget, loaded.pageAll)
-            val item = itemForBlock(pendingChapter, resolved)
+            pendingChapter = -1
+            val item = itemForBlock(key.chapterIndex, resolved)
             moveTo(item, reportProgress = !suppressResolvedProgress && !isSameScreen(item))
             suppressResolvedProgress = false
             requestJump(item, animate = false)
             // 探测块（0）通常就是要落的那块，此时这条 ensureLoad 被 Loaded 短路挡下；
             // 落点在章末时它会真正补发末块的加载
-            store.ensureLoad(ReaderPageKey(pendingChapter, resolved))
+            store.ensureLoad(ReaderPageKey(key.chapterIndex, resolved))
         }
+    }
+
+    internal val resizing: Boolean get() = sections.any { it.target != it.blockCount }
+
+    internal fun resizeAboveAnchor() {
+        val index = sections.indexOfFirst { it.target != it.blockCount }
+        if (index < 0) return
+        val section = sections[index]
+        val delta = (section.target - section.blockCount).coerceIn(-RESIZE_STEP, RESIZE_STEP)
+        sections[index] = section.copy(blockCount = section.blockCount + delta)
     }
 
     /** 列表 item 总数（容器 `items(count = ...)` 用它） */
@@ -238,6 +248,11 @@ class ReaderScrollController internal constructor(
     fun uiOf(chapterIndex: Int, blockIndex: Int): ReaderPageUi =
         store.uiOf(ReaderPageKey(chapterIndex, blockIndex))
 
+    // 预取与跳转都不能证明已显示。标题和首块同屏，装页完成后再交给会话。
+    override fun displayedPage(): ReaderPageUi.Loaded? = visibleItem?.let {
+        uiOf(it.chapterIndex, it.blockOrZero()) as? ReaderPageUi.Loaded
+    }
+
     /** 章标题（标题项文案） */
     fun titleOf(chapterIndex: Int): String = chapterTitle(chapterIndex)
 
@@ -253,8 +268,11 @@ class ReaderScrollController internal constructor(
      *   按它自己的块数补报只会把当前模式刚写的进度盖回旧页。
      */
     fun setInitData(chapterIndex: Int, pageIndex: Int, reportProgress: Boolean = true) {
+        visibleItem = null
         store.clear()
         sections.clear()
+        // 同步命中时也要按新锚点判断上方章节，不能把目标章分帧展开。
+        anchorItem = ScrollItem.Title(chapterIndex)
         pendingChapter = chapterIndex
         pendingTarget = pageIndex
         suppressResolvedProgress = !reportProgress
@@ -277,19 +295,32 @@ class ReaderScrollController internal constructor(
     override fun setPosition(chapterIndex: Int, pageIndex: Int, reportProgress: Boolean) =
         setInitData(chapterIndex, pageIndex, reportProgress)
 
+    override fun chapterRefreshed(chapterIndex: Int) {
+        if (anchorChapter == chapterIndex) {
+            setInitData(chapterIndex, anchorBlock)
+            return
+        }
+        if (sections.none { it.chapterIndex == chapterIndex }) return
+        // 保留原块数到新排版就绪，避免先收起再展开整章。
+        store.invalidateChapter(chapterIndex)
+        if (abs(chapterIndex - anchorChapter) <= RETAIN_CHAPTERS) ensureLoaded(chapterIndex, 0)
+    }
+
     // 导航面把「下一屏/上一屏」统一成同一对语义；音量键在滚屏模式下也走这里
     override fun turnNext() = scrollOneScreen(forward = true)
 
     override fun turnPrev() = scrollOneScreen(forward = false)
 
     /**
-     * 滚动位置变化：容器把 `firstVisibleItemIndex` 原样报进来，换算由本类做（它才持有章段）。
+     * 容器核对可见项的 key 后上报序号，由持有章段的控制器换算。
      *
      * 锚点上方插入 item 会让容器报来一个**平移后的序号**，但它指的仍是同一屏，
      * 故「同一屏」判据是 `(章, 块)` 而不是序号——否则每次相邻章展开都会多写一次进度。
      */
-    fun onScrolledToItem(flatIndex: Int) {
+    fun onScrolledToItem(flatIndex: Int, previousFullyVisible: Boolean = false) {
         val item = itemAt(flatIndex) ?: return
+        visibleItem = item
+        titleFullyVisible = previousFullyVisible && item is ScrollItem.Block && item.blockIndex == 0
         // 用户/容器真的动了位置：此前那次预热落点已不再需要保密，后续加载照常上报
         suppressResolvedProgress = false
         moveTo(item, reportProgress = !isSameScreen(item))
@@ -327,7 +358,13 @@ class ReaderScrollController internal constructor(
         if (current < 0) return
         // 主动滚动是真实阅读推进，预热期间的「不报进度」到此结束
         suppressResolvedProgress = false
-        val next = itemAt(if (forward) current + 1 else current - 1)
+        // 单块末章的标题已经完整露出，回翻时再跳到标题不会移动画面。
+        val nextIndex = when {
+            forward -> current + 1
+            titleFullyVisible && anchorItem == visibleItem -> current - 2
+            else -> current - 1
+        }
+        val next = itemAt(nextIndex)
         if (next != null) {
             // 标题项 ↔ 该章第 0 块是同一屏，来回滚一屏不该各写一次进度
             moveTo(next, reportProgress = !isSameScreen(next))
@@ -357,6 +394,8 @@ class ReaderScrollController internal constructor(
      */
     private fun moveTo(item: ScrollItem, reportProgress: Boolean) {
         val chapterChanged = item.chapterIndex != anchorChapter
+        // 离开待定位章后，迟到的排版只能修正列表长度，不能再发起跳转。
+        if (item.chapterIndex != pendingChapter) pendingChapter = -1
         anchorItem = item
         if (reportProgress) onProgress(item.chapterIndex, item.blockOrZero())
         if (chapterChanged) {
@@ -418,10 +457,8 @@ class ReaderScrollController internal constructor(
     }
 
     private fun requestJump(item: ScrollItem, animate: Boolean) {
-        val index = flatIndexOf(item)
-        if (index < 0) return
         jumpToken += 1
-        jump = ScrollJump(index, animate, jumpToken)
+        jump = ScrollJump(item, animate, jumpToken)
     }
 
     /** 块号 → 列表项：第 0 块用标题项（跳章落在章首时该露出章名），其余用块项 */
@@ -437,6 +474,8 @@ class ReaderScrollController internal constructor(
     }
 
     private companion object {
+        const val RESIZE_STEP = 80
+
         /** 预取的邻域半径（块） */
         const val PREFETCH = 2
 

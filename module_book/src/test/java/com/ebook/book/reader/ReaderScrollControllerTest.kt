@@ -30,11 +30,38 @@ class ReaderScrollControllerTest {
         advanceUntilIdle()
 
         assertEquals("排版未完成时块数未知，列表只画一个占位块而不是一堆空块", 0, controller.blockCountOf(0))
+        assertNull("预取成功的相邻章不能冒充正在加载的章", controller.displayedPage())
 
         book.gates.getValue(ReaderPageKey(0, 0)).complete(Unit)
         advanceUntilIdle()
 
         assertEquals(3, controller.blockCountOf(0))
+    }
+
+    @Test
+    fun `刷新后重排尚未完成时已滚到下一章，迟到的块数只更新列表`() = runTest {
+        val book = FakeScrollBook(listOf(3, 4))
+        val progress = mutableListOf<Pair<Int, Int>>()
+        val controller = newScroll(book, onProgress = { c, p -> progress += c to p })
+        controller.setInitData(0, 2)
+        advanceUntilIdle()
+
+        val gate = CompletableDeferred<Unit>()
+        book.gates[ReaderPageKey(0, 0)] = gate
+        controller.chapterRefreshed(0)
+        advanceUntilIdle()
+        assertEquals(0, controller.blockCountOf(0))
+        controller.onScrolledToItem(controller.flatIndexOf(ScrollItem.Block(1, 1)))
+        val lastJump = controller.jump
+        assertEquals(1 to 1, progress.last())
+
+        gate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(3, controller.blockCountOf(0))
+        assertEquals(ScrollItem.Block(1, 1), controller.anchorItem)
+        assertEquals(lastJump, controller.jump)
+        assertEquals(1 to 1, progress.last())
     }
 
     @Test
@@ -145,6 +172,27 @@ class ReaderScrollControllerTest {
     }
 
     @Test
+    fun `跨章滚动只在容器确认可见后才把预取的下一章交给进度保存`() = runTest {
+        val controller = newScroll(FakeScrollBook(listOf(3, 4)))
+        controller.setInitData(0, 2)
+        advanceUntilIdle()
+        val last = controller.flatIndexOf(ScrollItem.Block(0, 2))
+        controller.onScrolledToItem(last)
+        val shown = requireNotNull(controller.displayedPage())
+        assertTrue(controller.uiOf(1, 0) is ReaderPageUi.Loaded)
+
+        controller.turnNext()
+        assertEquals(1, controller.anchorChapter)
+        assertEquals("动画尚未滚到目标时仍是原章", shown, controller.displayedPage())
+        controller.onScrolledToItem(last)
+        assertEquals("中断滚动仍保存原章", shown, controller.displayedPage())
+        controller.turnNext()
+        controller.onScrolledToItem(controller.flatIndexOf(ScrollItem.Title(1)))
+        assertEquals(1, controller.displayedPage()?.chapterIndex)
+        assertEquals(0, controller.displayedPage()?.durPageIndex)
+    }
+
+    @Test
     fun `末块下一屏跨过标题项落到下一章章首`() = runTest {
         val book = FakeScrollBook(listOf(3, 4))
         val controller = newScroll(book)
@@ -161,8 +209,8 @@ class ReaderScrollControllerTest {
         assertEquals(0, controller.anchorBlock)
         assertEquals(
             "落点是下一章的标题项：标题矮于一屏，滚过去正好露出标题加下一章首块",
-            controller.flatIndexOf(ScrollItem.Title(1)),
-            controller.jump?.itemIndex,
+            ScrollItem.Title(1),
+            controller.jump?.item,
         )
         assertEquals("点击/按键滚一屏是动画滚动，跳章才是瞬移", true, controller.jump?.animate)
     }
@@ -192,9 +240,15 @@ class ReaderScrollControllerTest {
         controller.setInitData(0, DBCode.BookContentView.DUR_PAGE_INDEX_BEGIN)
         advanceUntilIdle()
         assertEquals("跳章落章首时锚点是标题项", ScrollItem.Title(0), controller.anchorItem)
+        assertNull("预取完成时还没有可见项", controller.displayedPage())
+        controller.onScrolledToItem(controller.flatIndexOf(ScrollItem.Title(0)))
+        val first = requireNotNull(controller.displayedPage())
+        assertEquals(0, first.durPageIndex)
+        assertEquals(0, first.chapterIndex)
 
         controller.scrollOneScreen(forward = true)
         assertEquals(ScrollItem.Block(0, 0), controller.anchorItem)
+        assertEquals(first, controller.displayedPage())
         controller.scrollOneScreen(forward = false)
         advanceUntilIdle()
 
@@ -257,8 +311,8 @@ class ReaderScrollControllerTest {
 
         assertEquals(3, controller.anchorBlock)
         assertEquals(
-            controller.flatIndexOf(ScrollItem.Block(1, 3)),
-            controller.jump?.itemIndex,
+            ScrollItem.Block(1, 3),
+            controller.jump?.item,
         )
         assertEquals(
             "块数未知时先报哨兵，落定后补报真实末块；先报 0 会把进度写错成章首",

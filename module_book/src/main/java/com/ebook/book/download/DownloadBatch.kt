@@ -1,85 +1,69 @@
 package com.ebook.book.download
 
-import com.ebook.db.dao.BookShelfDao
+import com.ebook.common.store.WriteTransactionRunner
 import com.ebook.db.dao.DownloadChapterDao
-import com.ebook.db.dao.PausedBookDao
-import com.ebook.db.entity.BookShelfEntity
 import com.ebook.db.entity.DownloadChapterEntity
 import com.ebook.db.entity.PausedBookEntity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
-/**
- * 下载队列的唯一策略模块：候选域、按书暂停、孤儿清理与队列计数。
- *
- * 原先 `DownloadRepository` 里有三份同构的书架遍历（取队头、取队尾、清孤儿），
- * `DownloadService` 又在两处用「队头为空」判暂停。收进这里后：
- * 候选域只写一次，暂停只表现为 `paused_book` 的一行标记，UI 与服务读同一份队列事实。
- * 「队头为空 + 表内仍有任务 → 已暂停而非完成」的终态分支仍留在服务生命周期里。
- *
- * 本类不做线程切换：调用方（仓库/服务）在自己的 IO 上下文里调用。
- */
+/** 选章、授权和确认取消都可能跨过同址书的删除与重新入架。 */
+data class DownloadBook(val noteUrl: String, val tag: String, val entryId: String)
+
+/** 先按调用顺序取锁再切 IO，避免取消全部时清掉后来加入的新任务。 */
 internal class DownloadBatch(
-    private val downloadChapterDao: DownloadChapterDao,
-    private val bookShelfDao: BookShelfDao,
-    private val pausedBookDao: PausedBookDao,
+    private val tasks: DownloadChapterDao,
+    private val transactions: WriteTransactionRunner,
 ) {
+    private val writes = Mutex()
 
-    /** 下一章：按书架顺序逐本找非本地、未暂停的书，取该书最小章序号的任务。 */
-    suspend fun nextTask(): DownloadChapterEntity? = firstTask(smallest = true)
+    private suspend fun <T> write(block: suspend () -> T) = writes.withLock {
+        withContext(Dispatchers.IO) { transactions.run(block) }
+    }
 
-    /** 与 [nextTask] 同候选域，取该书最大章序号的任务；下载页用来判「还有没有可续跑的任务」。 */
-    suspend fun latestTask(): DownloadChapterEntity? = firstTask(smallest = false)
-
-    private suspend fun firstTask(smallest: Boolean): DownloadChapterEntity? {
-        val paused = pausedBookDao.getAll().toSet()
-        for (shelf in bookShelfDao.getAllBooks()) {
-            if (shelf.tag == BookShelfEntity.LOCAL_TAG || shelf.noteUrl in paused) continue
-            val task = if (smallest) {
-                downloadChapterDao.getFirstByNoteUrl(shelf.noteUrl)
-            } else {
-                downloadChapterDao.getLastByNoteUrl(shelf.noteUrl)
+    /** 一次确认只涉及一本书。按 SQLite 绑定参数上限分批，全部通过才解除暂停。 */
+    suspend fun addTasks(book: DownloadBook, chapters: List<DownloadChapterEntity>) = write {
+        if (chapters.isEmpty()) return@write
+        val byUrl = chapters.groupBy { it.durChapterUrl }
+        for (urls in byUrl.keys.chunked(900)) {
+            val slots = tasks.slots(book.noteUrl, book.entryId, urls).associateBy { it.url }
+            val rows = urls.map { url ->
+                val requests = byUrl.getValue(url)
+                val slot = checkNotNull(slots[url]) { "书架条目或目录已变更" }
+                check(slot.tag == book.tag && requests.all {
+                    it.noteUrl == book.noteUrl && it.tag == book.tag && it.durChapterIndex == slot.chapterIndex
+                }) { "章节与当前书架目录不一致" }
+                requests.last().copy(
+                    id = slot.id ?: 0L,
+                    forceRefresh = slot.forceRefresh == true || requests.any { it.forceRefresh },
+                )
             }
-            if (task != null) return task
+            tasks.insertAll(rows)
         }
-        return null
+        tasks.resume(book.noteUrl)
     }
 
-    suspend fun pauseBook(noteUrl: String) {
-        pausedBookDao.insert(PausedBookEntity(noteUrl = noteUrl))
+    private suspend fun update(book: DownloadBook, change: suspend (String) -> Unit): Boolean = write {
+        if (!tasks.hasQueue(book.noteUrl, book.tag, book.entryId)) return@write false
+        change(book.noteUrl)
+        true
     }
 
-    suspend fun resumeBook(noteUrl: String) {
-        pausedBookDao.delete(noteUrl)
+    suspend fun pauseBook(book: DownloadBook) = update(book) { tasks.pause(PausedBookEntity(it)) }
+
+    suspend fun resumeBook(book: DownloadBook) = update(book, tasks::resume)
+
+    suspend fun deleteTasksForBook(book: DownloadBook) = update(book, tasks::deleteByNoteUrl)
+
+    suspend fun clearAllTasks() = write {
+        tasks.clearAll()
+        tasks.clearPauses()
     }
 
-    suspend fun deleteTask(task: DownloadChapterEntity) {
-        downloadChapterDao.delete(task)
+    suspend fun deleteOrphans() = write {
+        tasks.deleteOrphans()
+        tasks.deleteOrphanPauses()
     }
-
-    /** 清空队列时连暂停标记一起清：队列空了，标记留着只会让下次排队静默保持暂停。 */
-    suspend fun clearAllTasks() {
-        downloadChapterDao.clearAll()
-        pausedBookDao.clearAll()
-    }
-
-    /** 取消某本书：任务与暂停标记一起删，避免下次重新排队时被残留标记静默暂停。 */
-    suspend fun deleteTasksForBook(noteUrl: String) {
-        downloadChapterDao.deleteByNoteUrl(noteUrl)
-        pausedBookDao.delete(noteUrl)
-    }
-
-    /**
-     * 清理孤儿任务：书已不在书架（或为本地书）的任务永远取不到，删掉；
-     * 孤儿书的暂停标记同样按书删。
-     */
-    suspend fun deleteOrphans() {
-        val shelfUrls = bookShelfDao.getAllBooks()
-            .filter { it.tag != BookShelfEntity.LOCAL_TAG }
-            .mapTo(mutableSetOf()) { it.noteUrl }
-        downloadChapterDao.getAllTasks()
-            .mapTo(mutableSetOf()) { it.noteUrl }
-            .filter { it !in shelfUrls }
-            .forEach { deleteTasksForBook(it) }
-    }
-
-    suspend fun count(): Int = downloadChapterDao.count()
 }

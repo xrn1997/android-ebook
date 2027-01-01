@@ -4,15 +4,8 @@ package com.ebook.source.script
 enum class JsApiTarget { COMPUTE, HOST }
 
 /**
- * Host API 白名单（ADR-0028 决策 6 的定版）。
- *
- * deny-by-default 在这里的含义是**这份表之外的名字在脚本里不存在**：不是「存在后被禁用」，
- * 而是 QuickJS 的全局对象上根本没有那个属性。所以这张表是唯一的能力清单，
- * 审查「脚本能干什么」只需要读这一个文件。
- *
- * [minArgs]/[maxArgs] 由 JS 垫片就地校验（`maxArgs == 0` 表示不限上限）。校验放在 JS 侧，
- * 是因为元数不符在内核里只会拿到 `undefined` 参数、然后走进一条看着「正常失败」的路径，
- * 症状会从「你少传了一个参数」变成「这个站解不开」。
+ * 宿主能力白名单（ADR-0028）。脚本别名由垫片转换为 [jsName]。
+ * 回调主进程的参数个数须在 [minArgs] 到 [maxArgs] 之间，主进程接收时也会检查。
  */
 enum class JsHostApi(
     val jsName: String,
@@ -37,9 +30,7 @@ enum class JsHostApi(
     DES_ENCODE("desEncode", JsApiTarget.COMPUTE, 2),
     DES_DECODE("desDecode", JsApiTarget.COMPUTE, 2),
 
-    // —— 纯计算：签名与通用加解密一族（2026-09-11 第 2 批，语料实测次数写在每一条后面）——
-    // 名字取「本仓自己的口径」，上游那些同义异名（`java.md5Encode` / `java.encodeURI` / `java.HMacBase64`）
-    // 由垫片的别名行接进来：表里一个能力一个名字，别名清单只住在 JsHostApiTest 的 alias 一处。
+    // 别名由垫片转换，协议只保留一个名字。
     URI_ENCODE("uriEncode", JsApiTarget.COMPUTE, 1, 2),                  // 语料 26 次（含 charset 变体）
     RANDOM_UUID("randomUUID", JsApiTarget.COMPUTE, 0),                   // 语料 12 次
     DIGEST_HEX("digestHex", JsApiTarget.COMPUTE, 2),                     // 语料 10 次，第二参是站点写的算法名
@@ -87,10 +78,7 @@ enum class JsHostApi(
     // （语料 31 次，写法一律是 `java.setContent(取回的文本, 该页地址)`）
     SET_CONTENT("setContent", JsApiTarget.HOST, 1, 2),
 
-    // —— 会话 cookie：脚本侧是 `cookie.getCookie/setCookie/removeCookie`（语料实测 27/18/104 次调用）——
-    // 表里带 `cookie` 前缀与变量族同一口径：`get`/`set` 这类裸名进了协议帧太容易被误读，
-    // 名字换算只住在垫片的 defOn 装配行与 JsHostApiTest 的转发比对里。
-    // 落点是源级会话罐（SourceCookieJar），三条都不发外呼、因此不烧取页配额。
+    // 仅访问源级会话罐，不消耗外呼配额。
     COOKIE_GET("cookieGet", JsApiTarget.HOST, 1),
     COOKIE_SET("cookieSet", JsApiTarget.HOST, 2),
     COOKIE_REMOVE("cookieRemove", JsApiTarget.HOST, 1),
@@ -102,11 +90,9 @@ enum class JsHostApi(
 
     companion object {
 
-        /** 脚本侧可见的名字全集；分发与一致性单测都以它为准 */
-        val NAMES: Set<String> = entries.map { it.jsName }.toSet()
+        private val byName = entries.associateBy { it.jsName }
 
-        /** 按脚本侧名字取能力，表外名字返回 null（调用方必须按拒绝处置，不得折叠成 null 结果） */
-        fun byJsName(jsName: String): JsHostApi? = entries.firstOrNull { it.jsName == jsName }
+        fun byJsName(jsName: String): JsHostApi? = byName[jsName]
     }
 }
 

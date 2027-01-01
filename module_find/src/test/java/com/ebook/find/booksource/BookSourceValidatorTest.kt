@@ -237,7 +237,7 @@ class BookSourceValidatorTest {
     fun `js前缀取值的脚本书源也给可执行代码警示`(): Unit {
         // `@js:` 是规则字段以脚本取值（而非整段 HTML 里嵌 <js>）的写法，两种形态都要扫到；
         // 扫描对象是原文 rawJson，模型里没有这些规则字段
-        val result = scriptCase(rawJson = """{"bookSourceUrl":"https://a.com","searchUrl":"@js:baseUrl+'so'"}""")
+        val result = scriptCase(rawJson = """{"bookSourceUrl":"https://a.com","searchUrl":"@JS:baseUrl+'so'"}""")
         assertEquals(listOf(ScriptWarning.HAS_EXECUTABLE_CODE), result.warnings)
     }
 

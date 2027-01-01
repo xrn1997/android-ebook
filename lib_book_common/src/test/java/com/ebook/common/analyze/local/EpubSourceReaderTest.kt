@@ -7,12 +7,12 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.util.zip.ZipOutputStream
@@ -41,21 +41,49 @@ class EpubSourceReaderTest {
         reader = EpubSourceReader(store)
     }
 
+    @Test
+    fun `按实际解压字节限制读取，刚好等于上限可以通过，超限一字节便停止`() {
+        val bytes = ByteArray(32) { it.toByte() }
+        assertArrayEquals(bytes, ByteArrayInputStream(bytes).readEpubBytes(32))
+        val input = ByteArrayInputStream(bytes)
+        val error = runCatching { input.readEpubBytes(12) }.exceptionOrNull()
+        assertTrue(error is EpubSizeLimitException)
+        assertEquals("只应多读一个字节", 19, input.available())
+    }
+
+    @Test
+    fun `容器描述超限时在元数据解析之前停止`() = runTest {
+        val file = tmp.newFile("container.epub")
+        ZipOutputStream(FileOutputStream(file)).use { zip ->
+            zip.putNextEntry(java.util.zip.ZipEntry("META-INF/container.xml"))
+            zip.write(ByteArray(256 * 1024 + 1) { ' '.code.toByte() })
+            zip.closeEntry()
+        }
+        val error = runCatching { reader.readMetadata(file) }.exceptionOrNull()
+        assertTrue("不能继续读 OPF", error is EpubSizeLimitException)
+    }
+
+    @Test
+    fun `章节超限不交给排版解析或章节写入`() = runTest {
+        val file = minimalEpub("书", null, listOf("章" to "a".repeat(4 * 1024 * 1024)))
+        val source = BookSourceFile(file, "UTF-8")
+        assertEquals("书", reader.readMetadata(source.file).title)
+        val error = runCatching { reader.buildChapters(source, sink(bookId)).toList() }.exceptionOrNull()
+        assertTrue("应在章节解压时停止", error is EpubSizeLimitException)
+        assertTrue(booksRoot.listFiles().isNullOrEmpty())
+    }
+
     // ===== 元数据 =====
 
     @Test
-    fun `readMetadata extracts title and author from OPF`() = runTest {
-        val epub = minimalEpub(
-            opfTitle = "星辰变",
-            opfAuthor = "我吃西红柿",
-            chapters = listOf("第一章" to "正文甲"),
-        )
-
-        val meta = reader.readMetadata(BookSourceFile(epub, "UTF-8"))
-
-        assertEquals("星辰变", meta.title)
-        assertEquals("我吃西红柿", meta.author)
-        assertNull(meta.coverFile)
+    fun `OPF 书名和作者兼容带前缀和无前缀的标签`() = runTest {
+        for (prefix in listOf("dc:", "")) {
+            val file = File(tmp.root, "123.epub")
+            writeMinimalEpub(file, "星辰变", "我吃西红柿", listOf("第一章" to "正文甲"), prefix = prefix)
+            val meta = reader.readMetadata(file)
+            assertEquals("星辰变", meta.title)
+            assertEquals("我吃西红柿", meta.author)
+        }
     }
 
     @Test
@@ -65,7 +93,7 @@ class EpubSourceReaderTest {
                 chapters = listOf("第一章" to "正文"))
         }
 
-        val meta = reader.readMetadata(BookSourceFile(epub, "UTF-8"))
+        val meta = reader.readMetadata(epub)
 
         assertEquals("斗破苍穹", meta.title)
         assertEquals("天蚕土豆", meta.author)
@@ -238,6 +266,7 @@ class EpubSourceReaderTest {
         chapters: List<Pair<String, String>>,
         coverBytes: ByteArray? = null,
         coverMethod: CoverMethod? = null,
+        prefix: String = "dc:",
     ) {
         ZipOutputStream(FileOutputStream(target)).use { zip ->
             zip.putNextEntry(java.util.zip.ZipEntry("META-INF/container.xml"))
@@ -269,8 +298,8 @@ class EpubSourceReaderTest {
                 """<item id="cover" href="cover.jpg" media-type="image/jpeg" $coverProperties/>"""
             else ""
 
-            val titleXml = if (opfTitle != null) "<title>$opfTitle</title>" else ""
-            val authorXml = if (opfAuthor != null) "<creator>$opfAuthor</creator>" else ""
+            val titleXml = if (opfTitle != null) "<${prefix}title>$opfTitle</${prefix}title>" else ""
+            val authorXml = if (opfAuthor != null) "<${prefix}creator>$opfAuthor</${prefix}creator>" else ""
 
             val opf = """<?xml version="1.0" encoding="UTF-8"?>
 <package version="3.0" xmlns="http://www.idpf.org/2007/opf">

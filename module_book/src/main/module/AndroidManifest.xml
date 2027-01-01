@@ -2,28 +2,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!--
-        权限判据与取证见 ADR-0022。本文件（isModule=true 独立模式）必须与
-        src/main/AndroidManifest.xml（集成模式）**逐条一致**——两份是替换关系，
-        独立运行时只生效本文件，漏改就会出现「集成没声明、独立却还带着」的权限面分裂。
-        此处保留的存储三项是**导入本地书**链路在用：
-        MANAGE_EXTERNAL_STORAGE（全部文件访问，ImportBookActivity 直读文件树扫描
-        epub/txt，见 ADR-0017）+ WRITE/READ_EXTERNAL_STORAGE（API ≤ 32 的回落路径）。
-    -->
-    <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Android 11 起，用户主动扫描共享存储中的 TXT 和 EPUB 时需要所有文件访问权限，见 ADR-0022。 -->
     <uses-permission
         android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
         tools:ignore="ScopedStorage" />
-    <uses-permission
-        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
-        tools:ignore="ScopedStorage" />
-    <!-- Devices running Android 12L (API level 32) or lower  -->
-    <uses-permission
-        android:name="android.permission.READ_EXTERNAL_STORAGE"
-        android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <!--    允许前台服务-->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <application
@@ -32,8 +16,6 @@
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:requestLegacyExternalStorage="true"
-        android:networkSecurityConfig="@xml/network_security_config"
-        android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.Common">
         <activity
@@ -50,8 +32,7 @@
         <activity
             android:name="com.ebook.book.reader.ReadBookActivity"
             android:exported="true"
-            android:launchMode="singleTask"
-            android:screenOrientation="portrait">
+            android:launchMode="singleTask">
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -95,6 +76,16 @@
         <activity
             android:name="com.ebook.book.download.DownloadManageActivity"
             android:label="下载管理" />
+        <activity
+            android:name=".sync.LibraryProgressActivity"
+            android:exported="false"
+            android:label="@string/library_progress_title"
+            android:theme="@style/ToolbarTheme.BackBar" />
+        <activity
+            android:name=".sync.LibrarySyncActivity"
+            android:exported="false"
+            android:theme="@style/ToolbarTheme.BackBar"
+            android:windowSoftInputMode="adjustResize" />
         <activity
             android:name=".detail.EditBookMetaActivity"
             android:exported="false"

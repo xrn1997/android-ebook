@@ -1,16 +1,13 @@
 package com.ebook.db.entity
 
-import android.os.Parcelable
 import androidx.room3.ColumnInfo
 import androidx.room3.Entity
 import androidx.room3.Ignore
 import androidx.room3.PrimaryKey
-import kotlinx.parcelize.Parcelize
 
 /**
  * 书本信息
  */
-@Parcelize
 @Entity(tableName = "book_info")
 data class BookInfoEntity(
     /**
@@ -70,4 +67,4 @@ data class BookInfoEntity(
      */
     @Ignore
     var chapterList: List<ChapterListEntity> = emptyList(),
-) : Parcelable
+)

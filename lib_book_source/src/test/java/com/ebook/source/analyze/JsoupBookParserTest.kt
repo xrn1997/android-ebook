@@ -9,6 +9,7 @@ import com.ebook.api.entity.ReplaceRule
 import com.ebook.api.entity.SearchRule
 import com.ebook.api.entity.TocRule
 import com.ebook.db.entity.BookShelfEntity
+import java.io.IOException
 import kotlinx.coroutines.test.runTest
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -41,10 +42,12 @@ class JsoupBookParserTest {
 
     private var status = 200
     private val pages = mutableMapOf<String, String>()
+    private val requests = mutableListOf<String>()
 
     private fun client(): OkHttpClient = OkHttpClient.Builder()
         .addInterceptor { chain ->
             val url = chain.request().url.toString()
+            requests += url
             Response.Builder()
                 .request(chain.request())
                 .protocol(Protocol.HTTP_1_1)
@@ -70,6 +73,41 @@ class JsoupBookParserTest {
         ),
         client(),
     )
+
+    @Test
+    fun `书城分类全部断网时报告加载失败`() = runTest {
+        val find = FindRule(url = "/kind/{{kind}}/{{page}}", kinds = listOf(KindItem("玄幻", "x")))
+        val offline = OkHttpClient.Builder().addInterceptor { throw IOException(it.request().url.encodedPath) }.build()
+        val parser = JsoupBookParser(BookSourceRule(url = BASE, ruleFind = find), offline)
+
+        val failure = runCatching { parser.fetchLibraryData() }.exceptionOrNull()
+        assertEquals("/kind/x", (failure as IOException).message)
+    }
+
+    @Test
+    fun `分类翻页网络失败向上抛出以便重试`() = runTest {
+        val rule = BookSourceRule(url = BASE, ruleFind = FindRule(url = "/kind/{{kind}}/{{page}}"))
+        val client = OkHttpClient.Builder().addInterceptor { throw IOException(it.request().url.encodedPath) }.build()
+        val failure = runCatching { JsoupBookParser(rule, client).getKindBook("x", 2) }.exceptionOrNull()
+        assertTrue(failure is IOException)
+        assertEquals("/kind/x/2", failure?.message)
+    }
+
+    @Test
+    fun `详情页绝对地址中的连续斜杠仍属于原站路径`() = runTest {
+        val url = "$BASE//books.example/1"
+        parser().getBookInfo(BookShelfEntity(noteUrl = url, tag = BASE))
+        assertEquals(listOf(url), requests)
+    }
+
+    @Test
+    fun `正文地址中的源站查询参数原样发送`() = runTest {
+        val url = "$BASE/ch/1?from=$BASE/index"
+        pages[url] = """<div class="content"><p>正文</p></div>"""
+        val text = parser().fetchChapterText(url)
+        assertEquals(listOf(url), requests)
+        assertEquals("正文", text)
+    }
 
     @Test
     fun `单页正文按段落取出且不补缩进`() = runTest {

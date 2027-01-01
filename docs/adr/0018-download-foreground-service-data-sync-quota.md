@@ -29,15 +29,15 @@ Status: accepted
 
 1. **保持 dataSync 前台服务**：manifest 声明与 `FOREGROUND_SERVICE_DATA_SYNC` 权限维持现状，两参 `startForeground` 合法且足够，不改成三参调用。理由：改了也不改变行为，只增加「必须与 manifest 类型取子集」的维护负担。
 
-2. **`onTimeout(startId, fgsType)` 只做数秒内可完成的收尾**：置 `isStartDownload=false`/`isDownloading=false`、清空 `myHandler` 回调、`DownloadRepository.tryEmitState(DownloadState.Paused)` 同步写入 replay 缓冲（避免紧随的 `stopSelf` → `onDestroy` 取消 `serviceScope` 把异步发射吞掉）、发一条可点回应用的提示通知、`stopSelf()`。不得在回调里查库、发网络请求或跑协程。理由：系统只给数秒窗口，超时会被强制终止并记录异常。
+2. **超时只做快速收尾**。`onTimeout` 取消服务协程，同步发出 `Paused`，发送提示通知并 `stopSelf()`。系统只留数秒，回调内不查库、不发请求。
 
 3. **启动收口 `DownloadService.start()`**：内部 try/catch，用类名前缀+后缀比对识别 `*ServiceStartNotAllowedException`（不直接 `catch(ForegroundServiceStartNotAllowedException)`——该类 API 31 才引入，minSdk 26 下 catch 子句要解析该类，低版本设备有 `NoClassDefFoundError` 风险），返回 `false` 由调用方提示用户。理由：统一异常处理避免各调用点各自 catch 不同异常子族。
 
-4. **发起方先入库再拉服务**：统一经 `DownloadRepository.startDownload(chapters)` —— 先 `addTasks()` 入库再 `DownloadService.start()`；`addTasks` 按 `durChapterUrl` 去重，服务侧收到同批 Intent 再入一次是幂等的。理由：服务启动被拒时任务已在库中，不会因启动失败而丢失用户选择。
+4. **先入库再拉服务**。`DownloadRepository.startDownload` 提交队列后才调用 `DownloadService.start()`。即使系统拒绝启动，也能从下载中心继续。
 
-5. **前台化失败不再自动续跑**：`onStartCommand` 里 `startForeground` 抛异常时置 `fgUnavailable`，「无携带任务」的自动续跑分支据此直接收尾并返回 `START_NOT_STICKY`——没有前台态的下载服务既跑不久，也会被系统反复重启刷同一异常。提示走通知而非仅 Toast（该场景应用通常在后台）。注意：通知权限被拒不会让 `startForeground` 失败（Android 13+ 未授权时 notify 被静默丢弃，前台服务照常），故保留原 `catch(Throwable)` 兜底语义。
+5. **前台化失败后停止**。`startForeground` 失败时保留队列，发送暂停状态和提示通知，停止本次启动并返回 `START_NOT_STICKY`，避免反复重启。
 
-6. **常驻通知的动作按钮是合法例外的第二启动口**：`DownloadService.commandPendingIntent` 用 `PendingIntent.getForegroundService` 承载「暂停 / 继续 / 取消」，代码现状即如此，不要按「必须一律走 `start()`」去改。理由：`getForegroundService` 能在服务已被回收时先把它拉起来再执行动作（服务已存活时只多一次 `onStartCommand`，各 action 分支幂等）。代价是这条路径拿不到 `DownloadService.start()` 的 `false` 返回值，因此没有也不该有用户提示——系统拒绝启动时按钮静默无响应即属预期。有反馈的重试入口在下载管理页「全部开始」。上面的禁令（决策第 3 条）只约束页面 / ViewModel 侧，不覆盖服务内部这一处。
+6. 常驻通知的暂停、继续与取消由 `PendingIntent.getForegroundService` 直接交给系统，即使服务已回收也能请求重启。按钮拿不到同步启动结果，用户可回下载中心重试。
 
 ## 被拒方案
 
@@ -49,9 +49,9 @@ Status: accepted
 
 ## 下游影响
 
-- `module_book`：`DownloadService`（`onTimeout`、`postAttentionNotification`、`fgUnavailable`、companion `start()`/`isStartNotAllowed()`）、`DownloadRepository`（`tryEmitState`、统一下发入口 `startDownload`：先 `addTasks` 入库再 `DownloadService.start()`）、`ReadBookActivity`（下载入口改为「先确保在架 → 带参打开下载中心」直达选章二级页，原 `startChapterDownload` 已删除）、`DownloadManageActivity`/`DownloadManageViewModel`（两级下载中心：一级任务列表可续跑/暂停/取消，二级选章确认经 `DownloadRepository.startDownload` 下发）、`res/values/strings.xml`（`download_start_restricted`、`notification_fgs_timeout_text`）。
+- `DownloadService` 处理前台化、命令与超时。`DownloadRepository` 提交队列并回放最新状态，下载中心响应启动结果。
 - 构建/manifest：无变更（`dataSync` 声明与 `FOREGROUND_SERVICE_DATA_SYNC` 权限本已齐备）。
-- 测试：`DownloadService` 依赖系统服务生命周期，超时/启动被拒路径需设备或模拟器验证；纯 JVM 侧可测面包括 `DownloadRepository` 的 `tryEmitState`，以及后续抽出的 `DownloadRunner`（单章重试/出队）与 `DownloadBatch`（队列候选域/暂停跳过/孤儿清理）。
+- JVM 测试覆盖入队、重试、暂停和并发命令。系统拒绝启动、配额超时和通知动作需装机验证。
 
 ## 落地状态
 

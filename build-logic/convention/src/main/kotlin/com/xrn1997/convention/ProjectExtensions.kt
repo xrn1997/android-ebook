@@ -16,6 +16,7 @@
 
 package com.xrn1997.convention
 
+import com.android.build.api.dsl.AndroidSourceSet
 import org.gradle.api.Project
 import org.gradle.api.artifacts.VersionCatalog
 import org.gradle.api.artifacts.VersionCatalogsExtension
@@ -23,3 +24,10 @@ import org.gradle.kotlin.dsl.getByType
 
 val Project.libs
     get(): VersionCatalog = extensions.getByType<VersionCatalogsExtension>().named("libs")
+
+/** 只挂载模拟接口及样例文件，设备测试无需引入独立宿主。 */
+fun AndroidSourceSet.useMockNetwork(project: Project) {
+    val source = project.rootProject.file("lib_ebook_api/src/mock")
+    kotlin.directories.add(source.resolve("kotlin").path)
+    assets.directories.add(source.resolve("assets").path)
+}

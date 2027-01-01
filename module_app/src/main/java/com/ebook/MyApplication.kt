@@ -1,7 +1,6 @@
 package com.ebook
 
 import com.ebook.common.BookApplication
-import com.ebook.common.interceptor.LoginInterceptor
 import com.ebook.common.repository.BookRepository
 import com.ebook.source.sandbox.SandboxProcess
 import com.therouter.router.addRouterReplaceInterceptor
@@ -27,7 +26,7 @@ class MyApplication : BookApplication() {
         super.onCreate()
         if (SandboxProcess.isInIsolatedProcess) return
         // 登录拦截
-        addRouterReplaceInterceptor(LoginInterceptor())
+        addRouterReplaceInterceptor(loginInterceptor())
         // 内容仓库对账（spec §4）：删书与导入中断留下的无主目录只有这一处回收入口。
         // 必须放在启动点——一个进程只跑一次，导入进行中跑会误删正在写入的目录（见
         // BookRepository.reconcileContentStore 的时机不变式）。对账失败不影响启动，

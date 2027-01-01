@@ -73,20 +73,15 @@ class ScriptUrlOptionTest {
     }
 
     @Test
-    fun `零与负数 timeout 按语法错误拒绝`() {
-        // 0 在底层超时语义里是「永不超时」、负数会让传输层抛非类型化异常——
-        // 与 charset 同口径：作者写错就是规则值错误，如实报而不是静默翻转语义
-        assertTrue(runCatching { parse("""{"timeout":0}""") }.exceptionOrNull() is RuleSyntaxException)
-        assertTrue(runCatching { parse("""{"timeout":-5000}""") }.exceptionOrNull() is RuleSyntaxException)
-    }
-
-    @Test
-    fun `负数 retry 按语法错误拒绝`() {
-        // 与 timeout 同口径：可解析但为负就是规则值写错了，如实报。不在解析层挡下的话，
-        // 它会一路走到 OkHttpScriptTransport 的 coerceAtLeast(0) 被静默纠正成 0，
-        // 作者永远不知道自己的重试次数没生效。
-        assertTrue(runCatching { parse("""{"retry":-1}""") }.exceptionOrNull() is RuleSyntaxException)
-        // 缺省与非数值仍按「未给」读作 0（与 timeout 的 toLongOrNull 同一容错读法）
+    fun `取文预算在解析选项时拒绝越界和溢出的值`() {
+        for (option in listOf(
+            "\"timeout\":0", "\"timeout\":-1", "\"timeout\":60001", "\"timeout\":9223372036854775808",
+            "\"retry\":-1", "\"retry\":4", "\"retry\":2147483647", "\"retry\":2147483648",
+        )) {
+            val failure = runCatching { parse("{$option}") }.exceptionOrNull()
+            assertTrue(option, failure is RuleSyntaxException)
+        }
+        assertEquals(3, parse("""{"retry":3,"timeout":60000}""").retry)
         assertEquals(0, parse("""{"retry":"many"}""").retry)
     }
 

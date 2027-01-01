@@ -8,7 +8,6 @@ import com.ebook.common.analyze.local.EpubSourceReader
 import com.ebook.common.analyze.local.TxtSourceReader
 import com.ebook.common.analyze.source.JsoupSourceReader
 import com.ebook.common.store.BookStore
-import com.ebook.common.store.ChapterContentCache
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -35,10 +34,6 @@ object ContentStoreModule {
     @Provides
     @Singleton
     fun provideChapterSplitter(): ChapterSplitter = ChapterSplitter()
-
-    @Provides
-    @Singleton
-    fun provideChapterContentCache(): ChapterContentCache = ChapterContentCache()
 
     /**
      * 按格式路由到对应 reader。TXT/EPUB 走本地解析，NETWORK 走 jsoup（仅导入链路以外的正文读取）。

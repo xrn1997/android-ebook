@@ -1,83 +1,68 @@
 package com.ebook.find.view
 
+import androidx.activity.ComponentActivity
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.Density
+import com.ebook.common.ui.preview.AppPreview
 import com.ebook.db.entity.SearchBookEntity
+import com.ebook.find.R
 import org.junit.Assert.assertEquals
+import org.junit.Rule
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
-/**
- * 列表项第二行的取文优先级（口径与理由见 [listBlurb]）。
- *
- * 这一行是列表里唯一「两个来源抢一个位置」的地方：简介讲「这是本什么书」，最新章讲
- * 「更到哪了」。第三方源两边都可能有、也可能只有其一，所以规则必须是**有简介就用简介，
- * 没简介才退回最新章**，而不是反过来——末章名几乎总存在，反向写法会让简介永远露不了面。
- */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [34])
 class SearchBookItemTest {
+    @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
 
     @Test
-    fun `有简介时第二行显示简介而不是最新章节`() {
-        val book = SearchBookEntity(
-            desc = "一个山村少年的逆袭",
-            lastChapter = "第 1 章 开局一枚面板",
-        )
+    fun `聚合结果显示来源和简介，加入书架不打开详情也不能重复加入`() {
+        val book = SearchBookEntity(name = "书名", origin = "甲站", desc = "简介", lastChapter = "末章")
+        val added = mutableStateOf(false)
+        var opens = 0
+        compose.setContent {
+            AppPreview {
+                SearchBookItem(
+                    book, onItemClick = { opens++ }, onAddShelf = { added.value = true }, onShelf = added.value,
+                )
+            }
+        }
 
-        assertEquals("一个山村少年的逆袭", listBlurb(book))
+        compose.onNodeWithText(book.origin).assertIsDisplayed()
+        compose.onNodeWithText(book.desc).assertIsDisplayed()
+        compose.onNodeWithText(book.lastChapter).assertDoesNotExist()
+        compose.onNodeWithContentDescription(compose.activity.getString(R.string.add_to_shelf)).performClick()
+        compose.onNodeWithContentDescription(compose.activity.getString(R.string.already_on_shelf)).assertIsNotEnabled()
+        assertEquals(0, opens)
+        compose.onNodeWithText(book.name).performClick()
+        assertEquals(1, opens)
     }
 
     @Test
-    fun `没有简介时第二行回落成最新章节`() {
-        val book = SearchBookEntity(
-            desc = "",
-            lastChapter = "第 1 章 开局一枚面板",
-        )
+    fun `分类页隐藏书源，没有作者和简介时大字号仍能读到末章`() {
+        val book = SearchBookEntity(name = "书名", origin = "甲站", lastChapter = "末章")
+        compose.setContent {
+            AppPreview {
+                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale = 1.6f)) {
+                    SearchBookItem(book, onItemClick = {}, onAddShelf = {}, onShelf = false, showOrigin = false)
+                }
+            }
+        }
 
-        assertEquals("第 1 章 开局一枚面板", listBlurb(book))
-    }
-
-    @Test
-    fun `简介与最新章节都没有时第二行为空`() {
-        // 两格都解析不出是第三方源的真实形态（页面结构对不上规则）。此时该行留空由
-        // 条目自己按「按条数选形态」处理，不能拿书名之类的字段去顶。
-        assertEquals("", listBlurb(SearchBookEntity()))
-    }
-
-    /**
-     * 形态选择的判据（实现见 [searchBookInfoRows]）：布局里不留分支，改由条数决定
-     * 走三行还是两行，所以这条判据本身必须钉住——它错一格就是一张顶对齐、
-     * 底下空一整片的卡。
-     */
-    @Test
-    fun `书名加简介加作者凑出三行走三行形态`() {
-        val book = SearchBookEntity(
-            desc = "一枚子嗣面板",
-            author = "笔墨三石",
-            origin = "笔趣阁",
-        )
-        assertEquals(3, searchBookInfoRows(book, showOrigin = true))
-    }
-
-    @Test
-    fun `没有简介只有末章与作者时也是三行`() {
-        // 末章名是简介的回落来源，同样占第二行
-        val book = SearchBookEntity(lastChapter = "第 1163 章 反攻开始", author = "唐风")
-        assertEquals(3, searchBookInfoRows(book, showOrigin = false))
-    }
-
-    @Test
-    fun `只有一行附加信息时走两行形态`() {
-        assertEquals(2, searchBookInfoRows(SearchBookEntity(desc = "只有简介"), true))
-        assertEquals(2, searchBookInfoRows(SearchBookEntity(author = "只有作者"), true))
-    }
-
-    @Test
-    fun `关掉书源后仅剩书源可算的信息就不算一行`() {
-        // 分类选书页 showOrigin=false：那一格本来就是噪声，不能因为它撑出「有底行」的假象
-        val book = SearchBookEntity(origin = "笔趣阁")
-        assertEquals(2, searchBookInfoRows(book, showOrigin = true))
-        assertEquals(1, searchBookInfoRows(book, showOrigin = false))
-    }
-
-    @Test
-    fun `什么都没解析出来时只剩书名一行`() {
-        assertEquals(1, searchBookInfoRows(SearchBookEntity(), true))
+        compose.onNodeWithText(book.origin).assertDoesNotExist()
+        compose.onNodeWithText(book.lastChapter).assertIsDisplayed()
     }
 }

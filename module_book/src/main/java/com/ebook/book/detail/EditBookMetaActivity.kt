@@ -1,5 +1,6 @@
 package com.ebook.book.detail
 
+import android.content.Context
 import android.os.Bundle
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Arrangement
@@ -20,11 +21,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,95 +39,50 @@ import com.ebook.common.ui.CommonUiTokens
 import com.ebook.common.ui.preview.AppPreview
 import com.ebook.common.util.reportFailure
 import com.therouter.router.Route
-import com.xrn1997.common.mvvm.compose.BaseMvvmActivity
+import com.xrn1997.common.mvi.compose.BaseMviComposeActivity
 import dagger.hilt.android.AndroidEntryPoint
 
-/**
- * 修键面板（spec §9.3）：编辑主匹配名/匹配作者，查看当前主键与已关联键列表。
- *
- * 入口：书籍详情页正文底部「编辑匹配信息」（仅已在书架的条目有）。路由参数携带 `noteUrl`。
- *
- * 编辑的是**匹配**名与匹配作者，不是书架显示名（§9.3 把两者分开存的理由：不分开就会出现
- * 「为了对上评论去改用户看到的书名」）。用户在这里修正的正是 `comment_key` 的两个输入项，
- * 保存后系统重算键、切主键并迁移本人评论；书架上的书名一个字都不动。
- * 这个主键同时也是**导入判重的比对对象**（`DuplicateBookDetector.findMatchesFor`）——
- * 在这里改过匹配名，下一次导入同作品时检测就跟着走。
- *
- * UI 结构：
- * - 匹配名/匹配作者输入框（初始值由 loadState 填充，回落至当前书名/作者）
- * - 当前主键只读展示（monospace 字体，便于比对哈希）
- * - 已关联的其他键列表（合并历史），每项右侧有「移除」按钮（拆分操作）
- * - 底部「保存并迁移评论」按钮
- */
+/** 校准评论聚合与导入判重使用的名称和作者，书架显示名保持原样。 */
 @AndroidEntryPoint
 @Route(path = KeyCode.Book.EDIT_BOOK_META_PATH)
-class EditBookMetaActivity : BaseMvvmActivity<EditBookMetaViewModel>() {
+class EditBookMetaActivity : BaseMviComposeActivity<
+    EditBookMetaState,
+    EditBookMetaIntent,
+    EditBookMetaEffect,
+    EditBookMetaViewModel,
+    >() {
     override val viewModel: EditBookMetaViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         toolbarTitle.value = getString(R.string.edit_book_meta_title)
+        viewModel.dispatch(EditBookMetaIntent.Init(intent.getStringExtra(RouteArgs.ENTRY_ID).orEmpty()))
     }
 
-    override fun initData() {
-        viewModel.noteUrl = intent.extras?.getString(RouteArgs.NOTE_URL) ?: ""
+    override suspend fun handleEffect(effect: EditBookMetaEffect) {
+        when (effect) {
+            is EditBookMetaEffect.ShowNotice -> {
+                val text = editBookNoticeText(this, effect.notice)
+                when (val notice = effect.notice) {
+                    is EditBookNotice.LoadFailed ->
+                        reportFailure(TAG, notice.cause, text) { showToast(it) }
+                    is EditBookNotice.SaveFailed ->
+                        reportFailure(TAG, notice.cause, text) { showToast(it) }
+                    is EditBookNotice.RemoveFailed ->
+                        reportFailure(TAG, notice.cause, text) { showToast(it) }
+                    is EditBookNotice.CommentsMigrated,
+                    EditBookNotice.MigrateFailed,
+                    EditBookNotice.Saved -> showToast(text)
+                }
+                if (effect.finishAfter) finish()
+            }
+        }
     }
 
     @Composable
-    override fun PageContent() {
-        val state by viewModel.editMetaState.collectAsState()
-        var matchName by remember { mutableStateOf("") }
-        var matchAuthor by remember { mutableStateOf("") }
-
-        // 首次进入自动加载匹配信息
-        LaunchedEffect(Unit) { viewModel.loadState() }
-
-        // loadState 完成后填充输入框初始值（只在输入框还是空时填充，避免覆盖用户已编辑的内容）
-        LaunchedEffect(state) {
-            if (state.matchName.isNotEmpty() && matchName.isEmpty()) {
-                matchName = state.matchName
-            }
-            if (state.matchAuthor.isNotEmpty() && matchAuthor.isEmpty()) {
-                matchAuthor = state.matchAuthor
-            }
-        }
-
-        // 结论 → 文案在这一层做：ViewModel 只发 [EditBookNotice]（ADR-0061）。
-        // 文案先在组合期解析好，再交给一次性上报——LaunchedEffect 不是 Composable 上下文。
-        val notice by viewModel.notice.collectAsState()
-        val pendingNotice = notice?.let { it to editBookNoticeText(it) }
-        LaunchedEffect(pendingNotice) {
-            val (conclusion, text) = pendingNotice ?: return@LaunchedEffect
-            // 分支不带 else：新增一档结论时这里编译不过，不会静默少弹一条。
-            // 关不关页也归这一处映射：失败三档数据没动，关掉会让用户以为改成功了。
-            val closePanel = when (conclusion) {
-                // 失败三档仍走 reportFailure：会话过期只记日志、不重复提示那条不变量由它收口
-                is EditBookNotice.LoadFailed -> {
-                    viewModel.reportFailure(conclusion.cause, text)
-                    false
-                }
-                is EditBookNotice.SaveFailed -> {
-                    viewModel.reportFailure(conclusion.cause, text)
-                    false
-                }
-                is EditBookNotice.RemoveFailed -> {
-                    viewModel.reportFailure(conclusion.cause, text)
-                    false
-                }
-                // 回显与半成功先提示、后关页
-                is EditBookNotice.CommentsMigrated,
-                EditBookNotice.MigrateFailed,
-                EditBookNotice.Saved -> {
-                    viewModel.sendToast(text)
-                    true
-                }
-            }
-            viewModel.consumeNotice()
-            // 提示必须先于关页：sendToast 与 sendFinish 走同一条命令通道，通道 FIFO 即展示顺序；
-            // 顺序反过来 finish 先到，提示会随关闭的页面一起没人展示（SettingViewModel 记过同型陷阱）。
-            // 这也是本类不从 ViewModel 的 save() 里关页的原因——那里的结论要等下一帧重组才展示。
-            if (closePanel) viewModel.sendFinish()
-        }
+    override fun PageContent(state: EditBookMetaState) {
+        var matchName by rememberSaveable(state.primaryKey) { mutableStateOf(state.matchName) }
+        var matchAuthor by rememberSaveable(state.primaryKey) { mutableStateOf(state.matchAuthor) }
 
         EditBookMetaScreen(
             state = state,
@@ -136,9 +90,13 @@ class EditBookMetaActivity : BaseMvvmActivity<EditBookMetaViewModel>() {
             matchAuthor = matchAuthor,
             onMatchNameChange = { matchName = it },
             onMatchAuthorChange = { matchAuthor = it },
-            onSave = { viewModel.save(matchName, matchAuthor) },
-            onRemoveKey = { viewModel.removeAssociatedKey(it) },
+            onSave = { viewModel.dispatch(EditBookMetaIntent.Save(matchName, matchAuthor)) },
+            onRemoveKey = { viewModel.dispatch(EditBookMetaIntent.RemoveAssociatedKey(it)) },
         )
+    }
+
+    private companion object {
+        private const val TAG = "EditBookMetaActivity"
     }
 }
 
@@ -148,16 +106,15 @@ class EditBookMetaActivity : BaseMvvmActivity<EditBookMetaViewModel>() {
  * `when` 不带 `else`：新增一档结论时这里编译不过，而不是运行时静默少弹一条。
  * 带参模板（迁移条数）也留在 `strings.xml` 里可译，不在代码里拼中文。
  */
-@Composable
-private fun editBookNoticeText(notice: EditBookNotice): String = when (notice) {
-    is EditBookNotice.LoadFailed -> stringResource(R.string.edit_book_meta_load_failed)
+private fun editBookNoticeText(context: Context, notice: EditBookNotice): String = when (notice) {
+    is EditBookNotice.LoadFailed -> context.getString(R.string.edit_book_meta_load_failed)
     is EditBookNotice.CommentsMigrated ->
-        stringResource(R.string.edit_book_meta_migrated_toast, notice.count)
+        context.getString(R.string.edit_book_meta_migrated_toast, notice.count)
 
-    EditBookNotice.MigrateFailed -> stringResource(R.string.edit_book_meta_migrate_failed)
-    EditBookNotice.Saved -> stringResource(R.string.edit_book_meta_saved)
-    is EditBookNotice.SaveFailed -> stringResource(R.string.edit_book_meta_save_failed)
-    is EditBookNotice.RemoveFailed -> stringResource(R.string.edit_book_meta_remove_failed)
+    EditBookNotice.MigrateFailed -> context.getString(R.string.edit_book_meta_migrate_failed)
+    EditBookNotice.Saved -> context.getString(R.string.edit_book_meta_saved)
+    is EditBookNotice.SaveFailed -> context.getString(R.string.edit_book_meta_save_failed)
+    is EditBookNotice.RemoveFailed -> context.getString(R.string.edit_book_meta_remove_failed)
 }
 
 /**
@@ -189,12 +146,14 @@ private fun EditBookMetaScreen(
             style = MaterialTheme.typography.titleMedium,
         )
         OutlinedTextField(
+            enabled = !state.busy,
             value = matchName,
             onValueChange = onMatchNameChange,
             label = { Text(stringResource(R.string.edit_book_meta_match_name)) },
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
+            enabled = !state.busy,
             value = matchAuthor,
             onValueChange = onMatchAuthorChange,
             label = { Text(stringResource(R.string.edit_book_meta_match_author)) },
@@ -239,7 +198,7 @@ private fun EditBookMetaScreen(
                         fontFamily = FontFamily.Monospace,
                         modifier = Modifier.weight(1f),
                     )
-                    TextButton(onClick = { onRemoveKey(key) }) {
+                    TextButton(onClick = { onRemoveKey(key) }, enabled = !state.busy) {
                         Text(
                             text = stringResource(R.string.edit_book_meta_remove),
                             color = MaterialTheme.colorScheme.error,
@@ -254,6 +213,7 @@ private fun EditBookMetaScreen(
         // 保存按钮：重算键 + 迁移评论
         Button(
             onClick = onSave,
+            enabled = !state.busy && matchName.isNotBlank(),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text(stringResource(R.string.edit_book_meta_save))
@@ -310,7 +270,7 @@ private fun EditBookMetaScreenLoadedPreview() {
 }
 
 /**
- * 预览：修键面板的**空态**——`loadState` 还没回答（或这本书从没算过键）。
+ * 预览：修键面板的**空态**——匹配信息尚在加载。
  *
  * `associatedKeys` 为空时「已关联的其他键」整段不该渲染：把标题写成恒显示，页面上就会留下一句
  * 小标题下面空无一物，看起来像加载失败（而这一页的加载失败只发一条轻提示，没有覆盖层可看）。

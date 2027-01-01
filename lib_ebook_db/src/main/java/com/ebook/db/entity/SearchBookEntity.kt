@@ -3,23 +3,18 @@ package com.ebook.db.entity
 import android.os.Parcelable
 import kotlinx.parcelize.Parcelize
 
-/**
- * 搜索结果书籍承载模型（`tag` 为书源归属 URL，`origin` 为书源名，`add` 标记是否已加入书架）。
- *
- * 非数据库持久化实体，仅为搜索/书城结果在内存中传递的传输模型；加入书架时据此构建 [BookShelfEntity]。
- */
+/** 搜索和书城共用的书籍预览。tag 是书源地址，origin 是显示名。 */
 @Parcelize
 data class SearchBookEntity(
-    var noteUrl: String = String(),
-    var coverUrl: String = String(),
-    var name: String = String(),
-    var author: String = String(),
+    var noteUrl: String = "",
+    var coverUrl: String = "",
+    var name: String = "",
+    var author: String = "",
     var words: Long = 0,
-    var state: String = String(),
-    var lastChapter: String = String(),
-    var add: Boolean = false,
-    var tag: String = String(),
-    var kind: String = String(),
-    var origin: String = String(),
-    var desc: String = String(),
+    var state: String = "",
+    var lastChapter: String = "",
+    var tag: String = "",
+    var kind: String = "",
+    var origin: String = "",
+    var desc: String = "",
 ) : Parcelable

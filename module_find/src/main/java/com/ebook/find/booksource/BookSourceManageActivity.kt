@@ -1,11 +1,11 @@
 package com.ebook.find.booksource
 
 import android.content.ContentResolver
+import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,27 +14,18 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.CheckCircleOutline
 import androidx.compose.material.icons.outlined.DeleteOutline
-import androidx.compose.material.icons.outlined.Error
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.Source
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -44,8 +35,6 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,12 +46,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.tooling.preview.Preview
-import androidx.compose.ui.tooling.preview.PreviewParameter
-import androidx.compose.ui.tooling.preview.PreviewParameterProvider
 import androidx.compose.ui.unit.dp
-import com.ebook.api.entity.BookSourceRule
-import com.ebook.api.entity.ScriptSourceRule
 import com.ebook.api.entity.SourceFormat
 import com.ebook.common.R as CommonR
 import com.ebook.common.analyze.source.BookSourceItem
@@ -73,44 +57,30 @@ import com.ebook.common.ui.CommonItemCard
 import com.ebook.common.ui.CommonUiTokens
 import com.ebook.common.ui.EmptyState
 import com.ebook.common.ui.InfoChip
-import com.ebook.common.ui.preview.AppPreview
-import com.ebook.common.ui.preview.SAMPLE_SOURCE_URL
-import com.ebook.common.ui.preview.sampleNativeSource
-import com.ebook.common.ui.preview.sampleScriptSource
+import com.ebook.common.util.reportFailure
 import com.ebook.find.R
 import com.therouter.router.Route
-import com.xrn1997.common.mvvm.compose.BaseMvvmActivity
+import com.xrn1997.common.mvi.compose.BaseMviComposeActivity
 import com.xrn1997.common.util.ToastUtil
 import dagger.hilt.android.AndroidEntryPoint
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/**
- * 书源管理页：清单 + 启用/禁用 + 设为默认 + 删除 + JSON 导入导出（ADR-0016 第 9 条 / 路线图 P2）。
- *
- * 页面形态沿用本仓共享语言：条目用 `lib_book_common` 的共享组件
- * （[CommonItemCard] 作壳、[CommonListItem] 作操作层行、[InfoChip] 作标记），
- * 颜色全部走 `MaterialTheme.colorScheme`，主题由基类装配（本页不重复包 MaterialTheme）。
- *
- * **顶部两个动作不放 Toolbar**：基类 `ToolbarLayout` 没有 actions 插槽，为一颗按钮自绘整条
- * 顶栏要连带接管返回箭头、insets 与深浅色配色（极易漏，本仓书籍详情页已就此留过注释），
- * 所以导入/导出做成内容区首行右侧的两个 IconButton——视觉上仍是「右上角」。
- *
- * **导入导出的文件读写在本页做**（SAF 的 `contentResolver` 归属页面）；解析与落库收在
- * [SourceImportPlan]，[BookSourceViewModel] 只持有页面状态并把结果翻成语义提示。
- * 读写一律挪到 [Dispatchers.IO]：SAF 走跨进程 ContentProvider，主线程读整包书源 JSON
- * （社区常见几 MB）会掉帧甚至 ANR。
- *
- * 本页与书城同住 `module_find`，路由 [KeyCode.Find.BOOK_SOURCE_PATH] 在集成态与独立运行态
- * 都存在；两份 Manifest 仍都要声明它（清单是替换关系，漏独立清单就没这个页面）。
- */
+/** 页面持有 SAF 选择器，导入预览与待导出的规则由当前 [BookSourceViewModel] 持有。 */
 @AndroidEntryPoint
 @Route(path = KeyCode.Find.BOOK_SOURCE_PATH)
-class BookSourceManageActivity : BaseMvvmActivity<BookSourceViewModel>() {
+class BookSourceManageActivity : BaseMviComposeActivity<
+    BookSourceViewModel.BookSourcePageState,
+    BookSourceIntent,
+    BookSourceEffect,
+    BookSourceViewModel,
+    >() {
     override val viewModel: BookSourceViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
@@ -118,9 +88,17 @@ class BookSourceManageActivity : BaseMvvmActivity<BookSourceViewModel>() {
         toolbarTitle.value = getString(R.string.book_source_title)
     }
 
+    override suspend fun handleEffect(effect: BookSourceEffect) {
+        when (effect) {
+            is BookSourceEffect.ShowNotice -> showToast(noticeMessage(this, effect.notice))
+            is BookSourceEffect.ReportError -> reportFailure(
+                TAG, effect.error, getString(R.string.book_source_write_failed)
+            ) { showToast(it) }
+        }
+    }
+
     @Composable
-    override fun PageContent() {
-        val state by viewModel.bookSourceState.collectAsState()
+    override fun PageContent(state: BookSourceViewModel.BookSourcePageState) {
         val context = LocalContext.current
         val resolver = context.contentResolver
         // 协程作用域跟着组合走：SAF 回调回来时页面仍在栈顶，读写完的 Toast 也发得到
@@ -131,26 +109,14 @@ class BookSourceManageActivity : BaseMvvmActivity<BookSourceViewModel>() {
         val exportEmptyText = stringResource(R.string.book_source_export_empty)
         val exportSuccessText = stringResource(R.string.book_source_export_success)
         val exportFailedText = stringResource(R.string.book_source_export_failed)
-        val noticeText = state.notice?.let { noticeMessage(it) }
 
-        // 一次性提示：弹完立刻清零，否则页面重组（如清单再来一帧）会把同一条 Toast 再弹一遍
-        LaunchedEffect(state.notice) {
-            if (noticeText != null) {
-                ToastUtil.showShort(context, noticeText)
-                viewModel.consumeNotice()
-            }
-        }
-
-        // 待写入的导出内容：SAF 的 CreateDocument 只回一个用户选定的 Uri，「要写哪一份」得自己存住。
-        // 用页面状态而不是 ViewModel，是因为它纯粹属于这次文件对话框的往返，
-        // 转屏重建时随组合一起丢掉才对——留着反而可能把上一次的清单写进新文件。
-        var pendingExport by remember { mutableStateOf<String?>(null) }
-
+        var readJob by remember { mutableStateOf<Job?>(null) }
         val importLauncher = rememberLauncherForActivityResult(
             ActivityResultContracts.OpenDocument()
         ) { uri ->
             if (uri != null) {
-                ioScope.launch {
+                readJob?.cancel()
+                readJob = ioScope.launch {
                     // UTF-8 读取：社区书源 JSON 的通行编码；GBK 等少见编码会解不成 JSON、
                     // 由 parseImportJson 走「读不出内容」的提示，不做编码嗅探（MVP 不值得）
                     val text = withContext(Dispatchers.IO) { uri.readJsonText(resolver) }
@@ -163,9 +129,10 @@ class BookSourceManageActivity : BaseMvvmActivity<BookSourceViewModel>() {
         val exportLauncher = rememberLauncherForActivityResult(
             ActivityResultContracts.CreateDocument(MIME_JSON)
         ) { uri ->
-            val json = pendingExport
-            pendingExport = null
-            if (uri != null && json != null) {
+            val json = viewModel.takeExport()
+            if (uri != null && json == null) {
+                showToast(exportFailedText)
+            } else if (uri != null && json != null) {
                 ioScope.launch {
                     val written = withContext(Dispatchers.IO) { uri.writeJsonText(resolver, json) }
                     ToastUtil.showShort(
@@ -176,34 +143,42 @@ class BookSourceManageActivity : BaseMvvmActivity<BookSourceViewModel>() {
             }
         }
 
+        fun export(item: BookSourceItem?) {
+            ioScope.launch {
+                try {
+                    val json = withContext(Dispatchers.Default) {
+                        if (item == null) viewModel.exportAll() else viewModel.exportSourceJson(item)
+                    }
+                    if (json.isNullOrBlank()) {
+                        showToast(exportEmptyText)
+                    } else if (viewModel.stageExport(json)) {
+                        try {
+                            exportLauncher.launch(buildExportFileName(item?.rule?.name))
+                        } catch (e: Exception) {
+                            viewModel.takeExport()
+                            throw e
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    reportFailure(TAG, e, exportFailedText) { showToast(it) }
+                }
+            }
+        }
+
         BookSourceManageScreen(
             state = state,
             onImportClick = { importLauncher.launch(arrayOf(MIME_JSON, MIME_TEXT)) },
-            onExportAllClick = {
-                ioScope.launch {
-                    val json = viewModel.exportAll()
-                    if (json.isBlank()) {
-                        ToastUtil.showShort(context, exportEmptyText)
-                    } else {
-                        pendingExport = json
-                        exportLauncher.launch(buildExportFileName(null))
-                    }
-                }
+            onExportAllClick = { export(null) },
+            onSetDefault = { url -> viewModel.dispatch(BookSourceIntent.SetDefaultSource(url)) },
+            onToggleEnabled = { url, enabled ->
+                viewModel.dispatch(BookSourceIntent.SetEnabled(url, enabled))
             },
-            onSetDefault = { url -> viewModel.setDefaultSource(url) },
-            onToggleEnabled = { url, enabled -> viewModel.setEnabled(url, enabled) },
-            onExportSource = { item ->
-                // null = ViewModel 按出身拒了（脚本行的导出随 Plan 2 补，它自己记了日志）：
-                // 页面本就不给脚本行渲染这个入口，这里只是不让越界的调用去弹一个「最后写不出东西」的文件对话框
-                val json = viewModel.exportSourceJson(item)
-                if (json != null) {
-                    pendingExport = json
-                    exportLauncher.launch(buildExportFileName(item.rule.name))
-                }
-            },
-            onDelete = { url -> viewModel.removeSource(url) },
-            onConfirmImport = { items -> viewModel.confirmImport(items) },
-            onDismissPreview = { viewModel.dismissPreview() },
+            onExportSource = ::export,
+            onDelete = { url -> viewModel.dispatch(BookSourceIntent.RemoveSource(url)) },
+            onConfirmImport = { items -> viewModel.dispatch(BookSourceIntent.ConfirmImport(items)) },
+            onDismissPreview = { viewModel.dispatch(BookSourceIntent.DismissPreview) },
         )
     }
 }
@@ -239,7 +214,7 @@ private fun Uri.readJsonText(resolver: ContentResolver): String? = try {
 
 /** 写 SAF 文本；流不可用或写失败返回 false */
 private fun Uri.writeJsonText(resolver: ContentResolver, text: String): Boolean = try {
-    resolver.openOutputStream(this)?.use { it.write(text.toByteArray()) } != null
+    resolver.openOutputStream(this, "wt")?.use { it.write(text.toByteArray()) } != null
 } catch (_: Exception) {
     false
 }
@@ -360,10 +335,7 @@ fun BookSourceManageScreen(
         ImportPreviewSheet(
             items = items,
             onDismiss = onDismissPreview,
-            onConfirm = {
-                onConfirmImport(items)
-                // 预览清单项由 ViewModel 在 confirmImport 收尾时一并清空（弹层随之关闭）
-            },
+            onConfirm = { onConfirmImport(items) },
         )
     }
 
@@ -548,389 +520,26 @@ private fun BookSourceActionSheet(
 }
 
 /**
- * 导入预览层：逐条列出解析结果与校验结论，用户确认后才落库。
- *
- * 「确认导入 N 条」的 N 只数校验通过的条目（不通过的条目导不了，摆在数字里会骗人）；
- * 全都不通过时按钮置灰，但清单仍完整展示——用户需要知道**为什么**导不进去。
- *
- * 两种出身的条目**共用这一套行样式**（图标 + 名称 + 地址 + 原因行），脚本项只多两处：
- * 名称旁的「脚本」出身标记，与原因行下方的若干警示行。刻意不做成两种长相的弹层：
- * 用户在同一包里看到的是一列同构的结果，只有「这一条多说了几句」的差异，
- * 而警示**不影响**该条是否计入可导入数（它仍然带着通过图标）。
- */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun ImportPreviewSheet(
-    items: List<ImportPreviewItem>,
-    onDismiss: () -> Unit,
-    onConfirm: () -> Unit,
-) {
-    val validCount = items.count { it.isValid }
-
-    ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                // 弹层内容区的整体左右内边距＝页面级留白语义，取统一令牌：本仓其余弹层
-                // （缓存明细、换源面板）都是 pagePadding，此处原为 24dp，同款弹层两种留白
-                .padding(horizontal = CommonUiTokens.pagePadding)
-                .navigationBarsPadding()
-        ) {
-            Text(
-                text = stringResource(R.string.book_source_preview_title),
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.SemiBold
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = stringResource(
-                    R.string.book_source_preview_desc,
-                    items.size,
-                    items.size - validCount
-                ),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            // 高度上限 360dp：社区整包常见上百条，Sheet 铺满全屏就没法对照着滚
-            Column(
-                modifier = Modifier
-                    .heightIn(max = 360.dp)
-                    .verticalScroll(rememberScrollState())
-            ) {
-                items.forEachIndexed { index, item ->
-                    if (index > 0) {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    }
-                    ImportPreviewRow(item)
-                }
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            Button(
-                onClick = onConfirm,
-                enabled = validCount > 0,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(stringResource(R.string.book_source_import_confirm, validCount))
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-        }
-    }
-}
-
-/**
- * 预览单行：状态图标 + 名称/URL + 「脚本」出身标记 + 校验原因 + 警示行 + 「将覆盖」标记。
- *
- * 名称与地址读 [ImportPreviewItem.displayName] / `displayUrl` 而不是某一种规则对象：
- * 两种出身的字段名不同（`name`/`url` 与 `bookSourceName`/`bookSourceUrl`），
- * 由数据类给一处派生值，本行就不必先判格式再决定读哪个字段（判漏一次就是渲染出一条空名字）。
- */
-@Composable
-private fun ImportPreviewRow(item: ImportPreviewItem) {
-    val isValid = item.isValid
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 12.dp),
-        verticalAlignment = Alignment.Top
-    ) {
-        Icon(
-            imageVector = if (isValid) Icons.Outlined.CheckCircleOutline else Icons.Outlined.Error,
-            contentDescription = stringResource(
-                if (isValid) R.string.book_source_validation_pass else R.string.book_source_validation_fail
-            ),
-            tint = if (isValid) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
-            modifier = Modifier.width(20.dp)
-        )
-        Spacer(modifier = Modifier.width(12.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = item.displayName.ifBlank { stringResource(R.string.book_source_unnamed) },
-                    style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                // 出身标记：让用户在落库前就知道这一条是哪种格式（能力差别要到用时才看得出来的事，
-                // 必须在这里说清，否则他会在书城找不到它）
-                if (item.format == SourceFormat.SCRIPT) {
-                    Spacer(modifier = Modifier.width(8.dp))
-                    InfoChip(text = stringResource(R.string.book_source_script_badge))
-                }
-                if (item.willOverwrite) {
-                    Spacer(modifier = Modifier.width(8.dp))
-                    InfoChip(
-                        text = overwriteText(item),
-                        containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
-                    )
-                }
-            }
-            Text(
-                text = item.displayUrl.ifEmpty { stringResource(CommonR.string.not_set) },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            // 失败原因逐条列全：一条源常同时缺好几个字段，只报第一个会逼用户改一次导一次
-            (item.validation as? ValidationResult.Invalid)?.reasons?.let { reasons ->
-                Text(
-                    text = reasonText(reasons),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error
-                )
-            }
-            // 警示行：与原因行同一个行样式，只换语义色（警示不是错误）。
-            // 每条一行而不是 join 成一句：三项文案都是完整句子，挤在一起反而读不完
-            item.scriptWarnings.forEach { warning ->
-                Text(
-                    text = stringResource(scriptWarningRes(warning)),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.tertiary
-                )
-            }
-        }
-    }
-}
-
-/**
- * 「将覆盖」标记的文案。
- *
- * 出身相同（原生覆盖原生、脚本覆盖脚本）就说「将覆盖」——那正是既有语义（同 URL 整行 REPLACE）。
- * 出身不同时补一句是**哪种出身被换掉**：同一条 URL 从规则源翻成脚本书源（或反过来）之后，
- * 它在书城/搜索里的参与方式会整片变掉，只说「将覆盖」会让人以为只是改了改规则。
- * 一句话就够，不为这件事另做组件。
- */
-@Composable
-private fun overwriteText(item: ImportPreviewItem): String =
-    if (item.overwriteFormat == null || item.overwriteFormat == item.format) {
-        stringResource(R.string.book_source_will_overwrite)
-    } else {
-        stringResource(
-            if (item.overwriteFormat == SourceFormat.SCRIPT) {
-                R.string.book_source_will_overwrite_script
-            } else {
-                R.string.book_source_will_overwrite_native
-            }
-        )
-    }
-
-/**
- * 校验原因文案：domain 侧只给枚举，中文全部来自字符串资源（切换语言时不残留硬编码文案）。
- *
- * 写成块体而不是 `= reasons.joinToString { stringResource(...) }`：单表达式函数里的内联 lambda
- * 不会被 Compose 插件标成 composable 上下文，那样写直接编译不过。
- */
-@Composable
-private fun reasonText(reasons: List<ValidationReason>): String {
-    val texts = reasons.map { stringResource(validationReasonRes(it)) }
-    return texts.joinToString(separator = "；")
-}
-
-/** 校验原因 → 文案资源（唯一事实，见 `BookSourceValidator` 的两条入口与四条原生判据） */
-@StringRes
-private fun validationReasonRes(reason: ValidationReason): Int = when (reason) {
-    ValidationReason.NAME_BLANK -> R.string.book_source_reason_name_blank
-    ValidationReason.URL_NOT_HTTP -> R.string.book_source_reason_url_not_http
-    ValidationReason.NO_ENTRY -> R.string.book_source_reason_no_entry
-    ValidationReason.NO_PARSE_RULE -> R.string.book_source_reason_no_parse_rule
-    ValidationReason.SCRIPT_UNPARSABLE -> R.string.book_source_reason_script_unparsable
-}
-
-/**
- * 警示 → 文案资源。
- *
- * 与 [validationReasonRes] 分列两处而不是合成一张 `when`：原因是错误（条目不通过），
- * 警示是知情（条目照样通过），两者的颜色与计数口径都不同，映射也不该混在一张表里。
- */
-@StringRes
-private fun scriptWarningRes(warning: ScriptWarning): Int = when (warning) {
-    ScriptWarning.HAS_EXECUTABLE_CODE -> R.string.book_source_warning_executable_code
-    ScriptWarning.NEEDS_LOGIN -> R.string.book_source_warning_needs_login
-    ScriptWarning.NOT_TEXT_SOURCE -> R.string.book_source_warning_not_text
-}
-
-/**
  * 一次性提示 → 文案。
  *
  * ViewModel 侧的 [BookSourceViewModel.Notice] 只带语义与数字，资源解析放在这里，
  * 于是「导入结果统计」这类带参文案的模板也留在 `strings.xml` 里可译。
  */
-@Composable
-private fun noticeMessage(notice: BookSourceViewModel.Notice): String = when (notice) {
+private fun noticeMessage(context: Context, notice: BookSourceViewModel.Notice): String = when (notice) {
     BookSourceViewModel.Notice.ImportUnreadable ->
-        stringResource(R.string.book_source_import_unreadable)
+        context.getString(R.string.book_source_import_unreadable)
 
     BookSourceViewModel.Notice.DeleteMissing ->
-        stringResource(R.string.book_source_delete_missing)
+        context.getString(R.string.book_source_delete_missing)
 
-    is BookSourceViewModel.Notice.Imported -> stringResource(
-        R.string.book_source_import_result,
-        notice.success,
-        notice.overwritten,
-        notice.failed,
-    )
-}
-
-/**
- * 预览：书源管理页的四档页面形态，用官方 `@PreviewParameter` 一次出四张图。
- *
- * 这四档就是本页的判据（`state.sources.isEmpty()` 与 `state.preview` 两条分岔），
- * 而最容易写错的都在「不崩、只少画一块」那一侧：
- * - **NoSource**：空态走共享 [EmptyState]，汇总行此时是「共 0 个书源，已启用 0 个」——
- *   两个数都得跟着清单走，不能省成一句写死的文案。
- * - **MixedList**：三种行长相一次排齐（原生+默认、「脚本」与「默认」**并排**、禁用且无标记）。
- *     「脚本」+「默认」同时命中是本页唯一一处两个标记并排的形态，`when` 二选一的写法
- *     不报错、只是把「这条源是脚本出身」这件事藏起来，用户会去反复试那条看着「坏了」的源。
- * - **ImportPreview**：预览弹层里三种条目同框（通过的、带两条警示且**跨出身将覆盖**的、
- *   失败并列出四个原因的）。「将覆盖」在 `overwriteFormat != format` 时要说清是**哪种出身被换掉**，
- *   这句文案只有在混排包里才露脸。
- * - **ImportAllRejected**：按钮置灰但清单仍完整展示——「确认导入 0 条」这种自相矛盾的数字
- *   必须由 `validCount` 而非 `items.size` 算出。
- *
- * 弹层两档会盖住整页，静态图看的是弹层本身的行样式，与页面版式分开拍才对得上。
- */
-@Preview(showBackground = true)
-@Composable
-private fun BookSourceManageScreenPreview(
-    @PreviewParameter(BookSourceFormProvider::class)
-    state: BookSourceViewModel.BookSourcePageState,
-) {
-    AppPreview {
-        BookSourceManageScreen(
-            state = state,
-            onImportClick = {},
-            onExportAllClick = {},
-            onSetDefault = {},
-            onToggleEnabled = { _, _ -> },
-            onExportSource = {},
-            onDelete = {},
-            onConfirmImport = {},
-            onDismissPreview = {},
+    is BookSourceViewModel.Notice.Imported -> {
+        val summary = context.getString(
+            R.string.book_source_import_result,
+            notice.success,
+            notice.overwritten,
+            notice.failed,
         )
+        if (notice.conflicts == 0) summary
+        else context.getString(R.string.book_source_import_conflicts, summary, notice.conflicts)
     }
 }
-
-/** 预览要看的四档形态（顺序即 [BookSourceFormProvider] 出图的顺序） */
-private enum class BookSourcePreviewForm { NoSource, MixedList, ImportPreview, ImportAllRejected }
-
-/** 四档形态 → 页面状态；`getDisplayName` 用枚举名，图上直接标形态、不必对着缩略图猜 */
-private class BookSourceFormProvider : PreviewParameterProvider<BookSourceViewModel.BookSourcePageState> {
-    override val values: Sequence<BookSourceViewModel.BookSourcePageState>
-        get() = BookSourcePreviewForm.entries.asSequence().map { previewStateFor(it) }
-
-    override fun getDisplayName(index: Int): String = BookSourcePreviewForm.entries[index].name
-}
-
-private fun previewStateFor(form: BookSourcePreviewForm): BookSourceViewModel.BookSourcePageState =
-    when (form) {
-        BookSourcePreviewForm.NoSource -> BookSourceViewModel.BookSourcePageState()
-        BookSourcePreviewForm.MixedList -> BookSourceViewModel.BookSourcePageState(
-            sources = listOf(
-                previewNativeItem(name = sampleNativeSource().rule.name, url = SAMPLE_SOURCE_URL),
-                // 脚本行同时是默认源：这一行才是「两个标记并排」的那一档
-                previewScriptItem(
-                    name = sampleScriptSource().name,
-                    url = sampleScriptSource().url,
-                    enabled = true,
-                ),
-                previewNativeItem(name = "已禁用的样例源", url = "$SAMPLE_SOURCE_URL/disabled", enabled = false),
-            ),
-            // 默认源落在第二条（脚本行）上：证明默认源资格不看格式
-            defaultSourceUrl = sampleScriptSource().url,
-        )
-
-        BookSourcePreviewForm.ImportPreview -> BookSourceViewModel.BookSourcePageState(
-            sources = listOf(previewNativeItem(name = sampleNativeSource().rule.name, url = SAMPLE_SOURCE_URL)),
-            defaultSourceUrl = SAMPLE_SOURCE_URL,
-            preview = previewImportItems(),
-        )
-
-        BookSourcePreviewForm.ImportAllRejected -> BookSourceViewModel.BookSourcePageState(
-            preview = previewImportItems().map {
-                it.copy(
-                    validation = ValidationResult.Invalid(
-                        listOf(ValidationReason.NO_ENTRY, ValidationReason.NO_PARSE_RULE)
-                    ),
-                    scriptWarnings = emptyList(),
-                    willOverwrite = false,
-                    overwriteFormat = null,
-                )
-            },
-        )
-    }
-
-/**
- * 清单行：原生出身。
- *
- * 门面给的是书城那侧的载体（`SourceDefinition`），管理页要的是 [BookSourceItem]
- * =展示用规则 + `format` 出身位；`format` 只在管理面存在，本就不该塞进共享门面，
- * 故行样式就地给，展示名与地址仍取门面的 `sampleNativeSource()`（同一份标识，全仓不重复造名字）。
- */
-private fun previewNativeItem(name: String, url: String, enabled: Boolean = true): BookSourceItem =
-    BookSourceItem(rule = BookSourceRule(name = name, url = url, enabled = enabled))
-
-/**
- * 清单行：脚本出身。
- *
- * `rule` 只填名字/地址/启用态，与生产里 `toItem` 给脚本行合成的**展示用空壳**一致
- * （选择器一类字段一条都没有）——把规则填满了反而看不出「脚本行长得几乎和原生源一样、
- * 全靠那个出身标记区分」这件事。
- */
-private fun previewScriptItem(name: String, url: String, enabled: Boolean = true): BookSourceItem =
-    BookSourceItem(
-        rule = BookSourceRule(name = name, url = url, enabled = enabled),
-        format = SourceFormat.SCRIPT,
-    )
-
-/**
- * 导入预览的三项：通过 / 通过但带警示且跨出身覆盖 / 失败并列出四个原因。
- *
- * 第二项刻意做成「脚本条目覆盖一条已有的原生行」（`overwriteFormat = NATIVE`）——
- * 只有这一档会走 [overwriteText] 的第二个分支；警示两项（含可执行代码、依赖登录）与
- * 「条目仍然通过」同时出现，正是「警示是知情、不是错误」那条口径的画法。
- * 第三项一次列全四个原因，验的是原因行不把条目顶出弹层的高度上限（360dp 内可滚）。
- */
-private fun previewImportItems(): List<ImportPreviewItem> = listOf(
-    ImportPreviewItem(
-        format = SourceFormat.NATIVE,
-        nativeRule = sampleNativeSource().rule,
-        validation = ValidationResult.Valid,
-        willOverwrite = false,
-    ),
-    ImportPreviewItem(
-        format = SourceFormat.SCRIPT,
-        scriptRule = ScriptSourceRule(
-            bookSourceName = "含脚本的社区源",
-            bookSourceUrl = "$SAMPLE_SOURCE_URL/script",
-        ),
-        scriptRawJson = sampleScriptSource().rawJson,
-        scriptWarnings = listOf(
-            ScriptWarning.HAS_EXECUTABLE_CODE,
-            ScriptWarning.NEEDS_LOGIN,
-        ),
-        validation = ValidationResult.Valid,
-        willOverwrite = true,
-        overwriteFormat = SourceFormat.NATIVE,
-    ),
-    ImportPreviewItem(
-        format = SourceFormat.NATIVE,
-        nativeRule = BookSourceRule(name = "", url = "biquge.example.com/search/{{key}}"),
-        validation = ValidationResult.Invalid(
-            listOf(
-                ValidationReason.NAME_BLANK,
-                ValidationReason.URL_NOT_HTTP,
-                ValidationReason.NO_ENTRY,
-                ValidationReason.NO_PARSE_RULE,
-            )
-        ),
-        willOverwrite = false,
-    ),
-)

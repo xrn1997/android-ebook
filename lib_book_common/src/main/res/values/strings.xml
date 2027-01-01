@@ -1,22 +1,11 @@
 <resources>
-    <!--
-        本文件只保留仍被引用的文案：app_name 供本模块与依赖方的 manifest 使用；
-        cancel / delete / not_set 是多模块共用的通用动作文案（module_book / module_me / module_find
-        各自以 com.ebook.common.R 限定或别名引用）；其余由 module_book 以
-        com.ebook.common.R.string.* 限定引用（导入书页/详情页/评论页/下载管理页）。
-        View 时代（阅读器弹层、登录/个人资料表单）的文案已随 res/drawable、res/layout 的清理一并删除，
-        新增文案请优先放到使用方模块内。
-    -->
-    <string name="app_name">lib_book_common</string>
+    <string name="session_not_saved">登录信息未能保存，重启后可能需要重新登录</string>
+    <string name="session_expired">登录已过期，请重新登录</string>
     <string name="cancel">取消</string>
+    <string name="retry">重试</string>
+    <string name="comment_load_failed">评论加载失败</string>
+    <string name="load_more">加载更多</string>
     <string name="delete">删除</string>
     <string name="not_set">未设置</string>
-    <string name="back">返回</string>
-    <string name="scan">智能扫描</string>
-    <string name="add_book">添加书籍</string>
-    <string name="local_file">本地文件</string>
-    <string name="download">下载</string>
-    <string name="tv_read_durprogress">观看至:%s</string>
-    <string name="tv_searchbook_lastest">最新章节:%s</string>
-    <string name="tv_importbook_count">共%d个Text文件</string>
+    <string name="invalid_book_address">书籍或书源地址无效，无法打开详情</string>
 </resources>

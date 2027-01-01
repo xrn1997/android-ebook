@@ -1,7 +1,5 @@
 package com.ebook.common.analyze.source
 
-import android.content.Context
-import androidx.test.core.app.ApplicationProvider
 import com.ebook.api.entity.BookSourceRule
 import com.ebook.common.analyze.local.BookFormat
 import com.ebook.common.analyze.local.BookLocation
@@ -28,36 +26,13 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
-import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
-import org.robolectric.annotation.Config
 
-/**
- * [JsoupSourceReader] 的测试（Robolectric + [FakeBookSourceManager]）。
- *
- * 为什么要 Robolectric：本类构造要 `@ApplicationContext`（异常分支里写错误 URL 清单用），
- * 纯 JVM 下 `Context` 起不来。断言本身不碰网络——[JsoupSourceReader.resolveParser]
- * 是「按书绑源」这条判断的接缝，取源失败发生在发请求之前。
- *
- * 锁的是 ADR-0016 P3-a 的核心事实：**抓哪一站的正文由 `BookLocation.sourceUrl` 决定，
- * 与「当前默认书源」无关**（旧实现按全局默认源取 parser，多书源下会把 A 站的书按 B 站规则解）。
- * 四种「取不到源」的成因各给一种异常，也是本类的断言重点，分界只有一条判据：
- * **用户能不能自己处置**。本地书被路由到网络 reader 是接线 bug（编程错误），报成「书源已失效」
- * 会让用户去重导一个根本不存在的书源；网络书的归属为空白则是脏数据，报成编程错误会被上层
- * 按「不该发生」吞掉，用户就永远等不到那条提示。
- *
- * 2d 起本类还锁另一件事：**原生与脚本两种出身的正文走同一条存储管线**（`\n` 切段、
- * 空正文不落盘、规范化归读取层），章文件格式必须同形，否则同一本书换源后旧章文件读不回来。
- */
-@RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
 class JsoupSourceReaderTest {
 
     @get:Rule
     val tmpDir = TemporaryFolder()
 
     private lateinit var store: BookStore
-    private lateinit var context: Context
 
     /** 脚本分支用例的归属 URL：[FakeBookSourceManager] 按 URL 键控 parser，脚本行也走同一张表 */
     private val SCRIPT_SOURCE_URL = "https://script.example.com"
@@ -65,42 +40,59 @@ class JsoupSourceReaderTest {
     @Before
     fun setUp() {
         store = BookStore(tmpDir.root)
-        context = ApplicationProvider.getApplicationContext()
     }
 
     private fun readerWith(manager: SourceResolver) =
-        JsoupSourceReader(store, manager, context)
+        JsoupSourceReader(store, manager)
 
     private fun rule(sourceUrl: String) = BookSourceRule(name = "源<$sourceUrl>", url = sourceUrl)
 
     @Test
-    fun `readChapterFromFile returns content when chapter file exists`(): Unit = runTest {
-        val location = BookLocation(
-            bookId = "test-book",
-            format = BookFormat.NETWORK,
-            sourceUrl = "https://bound.example",
-        )
-        val paragraphs = listOf("段落一", "段落二", "段落三")
-        store.writeChapter(location, 0, paragraphs)
+    fun `同一章序号更换定位符或书源时不会误读旧正文`() = runTest {
+        val location = scriptLocation()
+        val old = ChapterEntry(1, "原第二章", "https://example.test/c2")
+        val next = old.copy(contentRef = "https://example.test/c1")
+        readerWithParser(FakeBookContentParser("乙")).readChapter(old, location)
+        val content = readerWithParser(FakeBookContentParser("甲")).readChapter(next, location)
+        assertEquals(listOf("甲"), content.paragraphs)
 
-        val entry = ChapterEntry(index = 0, title = "第一章", contentRef = "https://example.com/ch1")
-        val result = JsoupSourceReader.readChapterFromFile(entry, location, store)
-
-        assertEquals("第一章", result.title)
-        assertEquals(paragraphs, result.paragraphs)
+        val other = location.copy(sourceUrl = "https://other.example")
+        val parser = FakeBookContentParser("另一个版本")
+        val reader = readerWith(FakeBookSourceManager(mapOf(other.sourceUrl to parser)))
+        assertEquals(listOf("另一个版本"), reader.readChapter(next, other).paragraphs)
+        assertEquals(listOf("乙"), reader.readChapter(old, location).paragraphs)
     }
 
     @Test
-    fun `readChapterFromFile returns empty paragraphs when no file exists`(): Unit = runTest {
-        val location = BookLocation(
-            bookId = "empty-book",
-            format = BookFormat.NETWORK,
-            sourceUrl = "https://bound.example",
-        )
-        val entry = ChapterEntry(index = 0, title = "空章", contentRef = "https://example.com/empty")
+    fun `普通取章遇到仅有 BOM 或非法 UTF8 的旧文件会修复并可离线重读`() = runTest {
+        val location = scriptLocation()
+        val online = readerWithParser(FakeBookContentParser("修复正文"))
+        val offline = readerWith(FakeBookSourceManager())
+        listOf("\uFEFF  ".toByteArray(), byteArrayOf(0xc3.toByte())).forEachIndexed { index, bytes ->
+            val entry = ChapterEntry(index, "章节", "https://example.com/ch$index")
+            val file = store.chapterFile(location, index, entry.contentRef)
+            file.parentFile!!.mkdirs()
+            file.writeBytes(bytes)
+            assertEquals(listOf("修复正文"), online.readChapter(entry, location).paragraphs)
+            assertEquals(listOf("修复正文"), offline.readChapter(entry, location).paragraphs)
+        }
+    }
 
-        val result = JsoupSourceReader.readChapterFromFile(entry, location, store)
-        assertTrue(result.paragraphs.isEmpty())
+    @Test
+    fun `删源后仍能离线读 强刷返回空白时保留原副本`() = runTest {
+        val location = scriptLocation()
+        val entry = ChapterEntry(0, "第一章", "https://example.com/ch1")
+        store.writeChapter(location, 0, listOf("原文"))
+        val offline = readerWith(FakeBookSourceManager())
+        assertEquals(listOf("原文"), offline.readChapter(entry, location).paragraphs)
+        val refresh = entry.copy(forceRefresh = true)
+        val empty = readerWithParser(FakeBookContentParser("\uFEFF   "))
+        assertTrue(empty.readChapter(refresh, location).paragraphs.isEmpty())
+        assertEquals(listOf("原文"), offline.readChapter(entry, location).paragraphs)
+
+        val online = readerWithParser(FakeBookContentParser("新版"))
+        online.readChapter(refresh, location)
+        assertEquals(listOf("新版"), offline.readChapter(entry, location).paragraphs)
     }
 
     @Test
@@ -266,7 +258,7 @@ class JsoupSourceReaderTest {
         assertEquals(listOf("第一段", "第二段"), content.paragraphs)
         assertTrue(
             "抓完必须落盘，否则每页翻读都在重联网",
-            store.hasChapter(scriptLocation(), 0),
+            store.hasChapter(scriptLocation(), 0, "https://script.example.com/c1.html"),
         )
         assertEquals("取文用的定位符就是 entry 的 contentRef", listOf("https://script.example.com/c1.html"), parser.contentRefCalls)
     }
@@ -288,22 +280,11 @@ class JsoupSourceReaderTest {
         )
 
         assertTrue(content.paragraphs.isEmpty())
-        assertFalse("空正文不得写成章文件（否则重试被 hasChapter 短路）", store.hasChapter(location, 0))
+        assertFalse(store.hasChapter(location, 0, "https://script.example.com/c1.html"))
     }
 
-    /**
-     * 脚本求值的类型化异常**原样上抛**，不裹成「章节内容解析失败」。
-     *
-     * 类型化异常自带面向用户的中文消息（「需沙箱执行器」「本项目不支持的能力」），裹掉就等于把
-     * 真话换成一句查不出根因的套话；原生路径的包裹是选择器失配的口径，两者不能互相套用。
-     *
-     * 本例不断言「错误 URL 已记进诊断清单」：[com.ebook.common.manager.ErrorAnalyzeContentManager]
-     * 是即发即忘的进程级协程写外部文件，没有可观测接缝，硬测只能轮询临时文件（随机器负载而抖）。
-     */
     @Test
     fun `脚本源类型化异常原样上抛不被裹成解析失败`(): Unit = runTest {
-        // 用真实类型而不是自造同形 RuntimeException：层级已 public（ADR-0046），
-        // 这条用例同时锁住「lib_book_common 的测试源集能直接引用该类型」
         val typed = JsEvaluationPendingException("text.1@@js:xxx")
         val reader = readerWithParser(FakeBookContentParser("", typed))
 

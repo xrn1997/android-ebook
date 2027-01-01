@@ -73,7 +73,9 @@ sealed interface ReaderPageUi {
         val chapterIndex: Int,
         val durPageIndex: Int,
         val pageAll: Int,
-        val text: String
+        val text: String,
+        val contentRef: String = "",
+        val anchor: ReaderTextAnchor? = null,
     ) : ReaderPageUi
 }
 
@@ -144,6 +146,8 @@ class ReaderPagerController internal constructor(
     /** 取指定页渲染状态（未入窗口按加载中兜底） */
     fun uiOf(key: ReaderPageKey?): ReaderPageUi = store.uiOf(key)
 
+    override fun displayedPage(): ReaderPageUi.Loaded? = uiOf(durKey) as? ReaderPageUi.Loaded
+
     /** 章节标题（供加载中的页面预显标题，对齐原 loadData(title, ...) 语义） */
     fun titleOf(chapterIndex: Int): String = chapterTitle(chapterIndex)
 
@@ -166,6 +170,15 @@ class ReaderPagerController internal constructor(
 
     override fun setPosition(chapterIndex: Int, pageIndex: Int, reportProgress: Boolean) =
         setInitData(chapterIndex, pageIndex, reportProgress)
+
+    override fun chapterRefreshed(chapterIndex: Int) {
+        if (durKey.chapterIndex == chapterIndex) {
+            setInitData(chapterIndex, displayedPage()?.durPageIndex ?: durKey.pageIndex)
+        } else {
+            prevKey?.takeIf { it.chapterIndex == chapterIndex }?.let(store::reload)
+            nextKey?.takeIf { it.chapterIndex == chapterIndex }?.let(store::reload)
+        }
+    }
 
     /** 加载失败重试 */
     fun reload(key: ReaderPageKey) = store.reload(key)
@@ -208,58 +221,43 @@ class ReaderPagerController internal constructor(
      * 对齐原 initMoveSuccessAnim / initMoveFailAnim。
      */
     fun settle(totalDx: Float) {
-        if (isMoving) return
-        val widthPx = pageWidthPx
-        scope.launch {
-            isMoving = true
-            val toPrev = totalDx > 0 && prevKey != null
-            val toNext = totalDx < 0 && nextKey != null
-            val success = abs(totalDx) > turnThresholdPx
-            when {
-                toPrev -> {
-                    drag.animateTo(if (success) widthPx else 0f)
-                    if (success) commitPrev()
-                }
-                toNext -> {
-                    drag.animateTo(if (success) -widthPx else 0f)
-                    if (success) commitNext()
-                }
-                else -> drag.animateTo(0f)
-            }
-            drag.snapTo(0f)
-            isMoving = false
+        when {
+            totalDx > turnThresholdPx && prevKey != null -> turnPrev()
+            totalDx < -turnThresholdPx && nextKey != null -> turnNext()
+            else -> animateTurn(0f)
         }
     }
 
-    /** 程序化向前翻页（点击左三分区 / 音量键上）。对齐原 `initMoveSuccessAnim(viewContents[0], 0)` */
     override fun turnPrev() {
         if (isMoving) return
         if (prevKey == null) {
             ToastUtil.showShort(context, context.getString(R.string.no_prev_page))
             return
         }
-        scope.launch {
-            isMoving = true
-            drag.animateTo(pageWidthPx)
-            commitPrev()
-            drag.snapTo(0f)
-            isMoving = false
-        }
+        animateTurn(pageWidthPx, ::commitPrev)
     }
 
-    /** 程序化向后翻页（点击右三分区 / 音量键下）。对齐原 initMoveSuccessAnim(next, -width) */
     override fun turnNext() {
         if (isMoving) return
         if (nextKey == null) {
             ToastUtil.showShort(context, context.getString(R.string.no_next_page))
             return
         }
+        animateTurn(-pageWidthPx, ::commitNext)
+    }
+
+    private fun animateTurn(target: Float, commit: () -> Unit = {}) {
         scope.launch {
+            if (isMoving) return@launch
             isMoving = true
-            drag.animateTo(-pageWidthPx)
-            commitNext()
-            drag.snapTo(0f)
-            isMoving = false
+            try {
+                drag.animateTo(target)
+                commit()
+                drag.snapTo(0f)
+            } finally {
+                // 刷新或跳转会打断动画，未完成的翻页不提交。
+                isMoving = false
+            }
         }
     }
 
@@ -480,7 +478,7 @@ private fun ReaderPageSlot(
  *
  * 这里的值不是纯视觉参数，而是**分页契约**的一部分：页码行必须"无论有没有文字都占同样高度"，
  * 正文区高度才能在 Loading / Error / Loaded 三态间保持恒定（每页行数由正文区实测高度算出，
- * 见 [ReaderPageCard] 与 ReadBookActivity.rePaginate）。
+ * 见 [ReaderPageCard] 与 ReaderPagination.measure）。
  */
 internal object ReaderPageTokens {
     /** 页码行常驻高度：14sp 文本行高 + 底部留白（对齐原 tv_page 的占位节奏） */

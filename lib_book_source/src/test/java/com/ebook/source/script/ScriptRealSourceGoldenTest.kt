@@ -10,33 +10,9 @@ import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
 
-/**
- * 真实语料金标准（ADR-0029 决策 8 还债）。
- *
- * 与 [ScriptSourceEndToEndTest] 的分工：那里是**合成源**，锁解析器编排行为；本类是**真实站点的
- * 真规则串 + 真响应快照**，锁「上游真实规则在真实 HTML 上解得对」——清洁室自研的语义偏差只有
- * 拿真站点真页才照得出来（实体编码、广告残留、选择器作用域里的诱饵、真实翻页）。
- *
- * 响应是 2026-09-10 用 `curl` 从活站抓的**原始字节**冻进 `src/test/resources/scripted_real/`，
- * 之后**全程离线**：假 transport 直接回冻结文本，不发任何网络请求，站点死了也不影响本测试。
- * 时效性被「抓一次冻起来」消解（口径见与用户的约定）。
- *
- * 红线：fixture 不含生态项目名（抽取时已核命名红线词为零）。
- *
- * **该夹具目录不入 git**（经 `.gitignore` 排除）：`scripted_real/` 是本地抓取产物，含真源规则串与
- * 真站 HTML（含章节正文），与「应用不随包携带任何书源」的口径冲突。因此新克隆的机器上本类整体按
- * **跳过**处置（[requireFixtures] 守卫），而不是失败——需要真语料回归时在本机重新抓取。
- */
+/** 用本地授权的声明式规则和原始响应检查真实站点的解析语义（ADR-0072）。 */
 class ScriptRealSourceGoldenTest {
 
-    /**
-     * 夹具缺席即跳过：`scripted_real/` 不入 git（含真源规则与真站 HTML/正文，见 .gitignore）。
-     * 本类的加载方式是按 classpath 取资源（[res] 里的 `getResourceAsStream(path)!!`），故判据同样取
-     * classpath——用文件路径判会在「夹具已打进测试运行期 classpath 但不在工作目录」时给出错误结论。
-     *
-     * 守卫必须落在 [Before] 里、位于任何 try/catch 之外：`assumeTrue` 抛的
-     * `AssumptionViolatedException` 一旦被测试体里的 catch-all 接住，跳过会退化成断言失败。
-     */
     @Before
     fun requireFixtures() {
         assumeTrue(
@@ -46,7 +22,8 @@ class ScriptRealSourceGoldenTest {
     }
 
     private fun res(path: String): String =
-        javaClass.classLoader!!.getResourceAsStream(path)!!.readBytes().toString(Charsets.UTF_8)
+        checkNotNull(javaClass.classLoader!!.getResourceAsStream(path)) { "缺少离线样本 $path" }
+            .bufferedReader().use { it.readText() }
 
     /** URL → 冻结响应文本。未命中回空串，与真传输「空响应体」同形，让选择器失配自然显形。 */
     private class TableTransport(private val table: Map<String, String>) : ScriptTransport {

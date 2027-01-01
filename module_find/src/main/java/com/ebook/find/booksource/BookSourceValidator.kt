@@ -63,12 +63,12 @@ object BookSourceValidator {
      * 缺任一条连「存下来」都做不到（`SourceAdmin.addScriptSource` 同样拒收）。
      * 报的原因也用同一批 [ValidationReason] 值，预览层才不必为两种出身各写一套渲染。
      *
-     * **三项警示一律不拦导入**（ADR-0029 决策 6：逐源报告要把「依赖登录」「漫画/音频类」
+     * **三项警示一律不拦导入**（ADR-0072 决定 6：逐源报告要把「依赖登录」「漫画/音频类」
      * 「含可执行代码」明示出来）。理由是这三件事都不是「这条源坏了」，而是「这个项目现在
      * 只能给它一部分能力」：用户手上的源可能是漫画源，他知道自己要什么；
      * 拦下来只会把他要用的东西挡在门外，而拦与不拦在功能上没有任何差别（求值端另有各自的边界）。
      *
-     * @param rawJson 该源的原始 JSON（即入库的那一份原文），**必填**。可执行代码的扫描只能看它：
+     * @param rawJson 解码 Unicode 转义后的完整 JSON。
      *   `<js>` 与 `@js:` 都出现在规则块里，而那些键不在最小模型上。
      *   这里刻意不给默认空串——空串的语义是「扫过了，没有代码」，与「根本没扫」长得一模一样，
      *   一旦调用方漏传就有静默关掉 [ScriptWarning.HAS_EXECUTABLE_CODE] 这一项的路径
@@ -81,7 +81,7 @@ object BookSourceValidator {
         }
         val warnings = buildList {
             // 两种脚本形态都要扫到：整段 HTML 里嵌 <js>…</js>，以及规则字段整个以 @js: 取值
-            if (rawJson.contains("<js>") || rawJson.contains("@js:")) add(ScriptWarning.HAS_EXECUTABLE_CODE)
+            if (rawJson.contains("<js>") || rawJson.contains("@js:", ignoreCase = true)) add(ScriptWarning.HAS_EXECUTABLE_CODE)
             // 登录一族（含验证码/浏览器自动化）不在 v1 的宿主 API 白名单里（语料实测 642 条里有 110 条）
             if (source.loginUrl.isNotBlank()) add(ScriptWarning.NEEDS_LOGIN)
             // 0 = 文本；1 = 音频；2 = 图片（漫画）：本项目是文字阅读器，这两类读不出文字

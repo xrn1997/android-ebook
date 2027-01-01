@@ -1,5 +1,5 @@
 # lib_book_source：书源解析与脚本书源解释器。
-# 反射面规则按需登记（ADR-0024：无证据不写 keep）；当前迁入的解析器一族无新增反射面。
+# 反射面规则按需登记（ADR-0071：无证据不写 keep）；当前迁入的解析器一族无新增反射面。
 
 # JNI 的反射面：js_bridge.cpp 用 FindClass + GetStaticMethodID 按名字与签名找 handle，
 # 这种以字符串常量写死的引用 R8 看不见。不 keep 的后果不是崩溃而是执行器一起来就

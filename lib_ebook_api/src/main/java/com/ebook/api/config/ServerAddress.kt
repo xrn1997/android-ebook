@@ -22,30 +22,20 @@ data class ServerAddress(
     val display: String
         get() = "$scheme://${if (':' in host) "[$host]" else host}:$port"
 
-    /**
-     * 是否「非回环 http」：登录密码与双 token 会以明文发往远端主机。
-     *
-     * 设置页据此显示明文警告；回环与模拟器宿主（10.0.2.2/10.0.3.2）是本地调试的常规形态，
-     * 不提示。是否禁止 http 是产品取舍（局域网自建后端仍在用 http），本类只负责给出判据。
-     */
+    /** 仅本机回环免确认。模拟器宿主别名在真机上可能指向局域网设备。 */
     val isCleartextToRemoteHost: Boolean
-        get() = scheme == "http" && host.lowercase() !in LOCAL_DEBUG_HOSTS &&
-            !host.startsWith("127.")
+        get() = scheme == "http" && host != "localhost" && host != "::1" && !isLoopbackV4(host)
 
     companion object {
-        const val DEFAULT_SCHEME = "http"
+        private const val DEFAULT_HTTP_PORT = 9090
 
-        /** 与 ebook-server 的 server.port=9090 对齐；https 未显式给端口时按 443。 */
-        const val DEFAULT_PORT = 9090
+        private fun isLoopbackV4(host: String): Boolean {
+            if (!host.startsWith("127.")) return false
+            val octets = host.split('.')
+            return octets.size == 4 && octets.all { it.toIntOrNull()?.toString() == it && it.toInt() in 0..255 }
+        }
 
-        /** 本地调试宿主：回环 + Android 模拟器映射宿主机的固定地址，明文不提示。 */
-        private val LOCAL_DEBUG_HOSTS = setOf("localhost", "::1", "10.0.2.2", "10.0.3.2")
-
-        /**
-         * 解析用户输入：`host`、`host:port`、`scheme://host[:port][/]` 三种形态。
-         * 缺省 [DEFAULT_SCHEME]；http 缺省 [DEFAULT_PORT]，https 缺省 443。
-         * 非法输入返回 null（由调用方翻译成行内错误文案，此处不持有用户可见文本）。
-         */
+        /** 省略协议默认 HTTPS。显式 HTTP 未给端口时兼容 ebook-server 的 9090。 */
         fun parse(input: String): ServerAddress? {
             val raw = input.trim()
             if (raw.isEmpty() || raw.any { it.isWhitespace() }) return null
@@ -54,7 +44,7 @@ data class ServerAddress(
                 raw.startsWith("http://", ignoreCase = true) -> "http"
                 raw.startsWith("https://", ignoreCase = true) -> "https"
                 raw.contains("://") -> return null
-                else -> DEFAULT_SCHEME
+                else -> "https"
             }
             val rest = if (raw.contains("://")) raw.substringAfter("://") else raw
             // 反斜杠必须提前拒绝：OkHttp 会把它当路径分隔符，`http://a.com\api` 会被静默
@@ -75,7 +65,7 @@ data class ServerAddress(
             }
             val port = when {
                 hasExplicitPort -> url.port
-                scheme == "http" -> DEFAULT_PORT
+                scheme == "http" -> DEFAULT_HTTP_PORT
                 else -> 443
             }
             return ServerAddress(scheme, url.host, port)

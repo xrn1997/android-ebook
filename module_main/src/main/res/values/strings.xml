@@ -6,6 +6,4 @@
     <string name="skip_countdown">跳过 %1$ds</string>
     <string name="start_background">启动背景图</string>
     <string name="press_again_to_exit">再按一次退出程序</string>
-    <!-- 会话过期（refresh 失败）统一处置的提示文案 -->
-    <string name="session_expired">登录已过期，请重新登录</string>
 </resources>

@@ -9,6 +9,8 @@ import com.ebook.source.sandbox.JsNetworkGuard
 import com.ebook.source.sandbox.JsOutcome
 import com.ebook.source.sandbox.JsStatus
 import com.ebook.source.sandbox.SourceCookieJar
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -19,9 +21,7 @@ import kotlinx.serialization.json.JsonPrimitive
  * [ScriptJsBridge] 的真实现：把规则层的五种载荷拼成能跑的脚本、送进沙箱、把回帧解成规则层的值。
  *
  * 三个入口参数各管一件事，缺一不可：
- * - [executeTask] 是唯一的外呼口（真接线 = `JsSandboxHost::call`：挂代理 + 走客户端）。
- *   收函数而不是收 `JsSandboxHost` 对象，是为了让这层最要紧的**包装与解包口径**能在 JVM 上测透
- *   （跨进程那部分已经由 Task 6 的假通道测过，这里再测一遍是重复）。
+ * - [executeTask] 将本次任务的代理与调用一起交给 [JsSandboxHost.call]。
  * - [ctx] 现取绑定：`baseUrl`/`page` 会随翻页推进，构造时快照会在第二页拿到第一页的基准。
  * - [guard]/[transport] 交给每次调用新建的代理——沙箱里的 `java.ajax` 走的是**主进程代发**，
  *   必须过同一套白名单与限流，而不是执行器自己发（隔离进程根本没有网络）。
@@ -49,6 +49,7 @@ internal class SandboxScriptJs(
      * 没装沙箱的路径），被 cookie 族调到会报一句「cookie 面未装配」。
      */
     private val cookies: SourceCookieJar? = null,
+    private val task: Job? = null,
 ) : ScriptJsBridge {
 
     private companion object {
@@ -170,7 +171,9 @@ internal class SandboxScriptJs(
         url: String?,
         headers: Map<String, String> = emptyMap(),
     ): JsOutcome {
+        task?.ensureActive()
         val proxy = JsCallbackProxy(
+            task = task,
             guard = guard,
             transport = transport,
             statusProbe = statusProbe,
@@ -183,7 +186,9 @@ internal class SandboxScriptJs(
             initialUrl = url ?: ctx.baseUrl,
             cookies = cookies,
         )
-        return executeTask(proxy, JsInvocation(mode, source, bindingsOf(input, url, headers)))
+        val outcome = executeTask(proxy, JsInvocation(mode, source, bindingsOf(input, url, headers)))
+        task?.ensureActive()
+        return outcome
     }
 
     /**

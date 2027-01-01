@@ -1,15 +1,20 @@
 package com.ebook.source.script
 
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import com.ebook.api.service.source.MAX_SOURCE_PAGE_BYTES
+import com.ebook.api.service.source.SourceResponseTooLargeException
+import com.ebook.api.service.source.readResponse
+import com.ebook.api.service.source.readSourceBytes
+import com.ebook.source.sandbox.SourceNetworkExit
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
-import java.nio.charset.Charset
-import java.util.concurrent.TimeUnit
+import java.net.SocketTimeoutException
+import java.util.Locale
 
-/** 一次取文请求的纯数据形态：与传输实现解耦，测试与 2d 的假件都只打它 */
 internal data class ScriptRequest(
     val url: String,
     val method: String = "GET",
@@ -18,73 +23,56 @@ internal data class ScriptRequest(
     val charset: String = "UTF-8",
     val timeoutMs: Long? = null,
     val retry: Int = 0,
+    val limitBytes: Int = MAX_SOURCE_PAGE_BYTES,
 )
 
-/**
- * 传输接缝：执行请求并返回**已按选项 charset 解码**的响应文本。
- *
- * 独立成接口的理由：`mockwebserver` 不在版本目录，OkHttp 侧行为留给 2d 金标准
- * fixtures + 装机验证；单测（本段）与 2d 的解析器测试都用假件打这个接缝，
- * 断言「请求长什么样」而不是「HTTP 栈怎么发」。
- */
 internal fun interface ScriptTransport {
+    /** 按请求声明的字符集解码，忽略客户端可能改写的 Content-Type。 */
     suspend fun execute(request: ScriptRequest): String
 }
 
-/**
- * OkHttp 实现。三个刻意的细节：
- * 1. **显式字节解码**：响应按 `bytes()` 取回再 `String(bytes, charset)`——绝不走
- *    `body.string()`。`@Named("source")` 客户端挂着 `EncodingInterceptor("UTF-8")`
- *    把 Content-Type 强改成 UTF-8，`string()` 会照它解码，gbk 站点全部乱码（§6.2/§10）。
- * 2. **timeout 是每请求派生**：`newBuilder()` 共享连接池，只有配了 `timeout` 的请求
- *    才付出派生客户端的代价。
- * 3. **非 2xx 按 IOException 参与重试**（§6.2 `retry` 是重试次数，总尝试 = retry + 1）。
- */
 internal class OkHttpScriptTransport(private val client: OkHttpClient) : ScriptTransport {
 
-    override suspend fun execute(request: ScriptRequest): String = withContext(Dispatchers.IO) {
-        val target = request.timeoutMs
-            ?.let { client.newBuilder().readTimeout(it, TimeUnit.MILLISECONDS).build() }
-            ?: client
-        var lastError: IOException? = null
-        repeat(request.retry.coerceAtLeast(0) + 1) {
-            try {
-                return@withContext executeOnce(target, request)
-            } catch (e: IOException) {
-                lastError = e
-            }
+    override suspend fun execute(request: ScriptRequest): String {
+        ScriptUrlOption.checkBudget(request.timeoutMs, request.retry.toLong())
+        val target = SourceNetworkExit.withReadTimeout(client, request.timeoutMs)
+        val charset = try {
+            charset(request.charset)
+        } catch (_: IllegalArgumentException) {
+            throw RuleSyntaxException("URL 选项 charset 不可识别：${request.charset}")
         }
-        throw lastError ?: IOException("请求失败：${request.url}")
-    }
-
-    private fun executeOnce(client: OkHttpClient, request: ScriptRequest): String {
-        val charset = charsetOf(request.charset)
         val http = try {
             Request.Builder()
                 .url(request.url)
                 .apply { request.headers.forEach { (k, v) -> header(k, v) } }
-                // body 的 Content-Type 由 headers 显式给出（§6.3：文档未规定默认头），
-                // 这里不传 MediaType，避免与 headers 里的声明打架
-                .method(request.method.uppercase(), request.body?.toRequestBody())
+                .method(request.method.uppercase(Locale.ROOT), request.body?.toRequestBody())
                 .build()
         } catch (_: IllegalArgumentException) {
-            // 非法 URL、GET+body 一类写坏：OkHttp 抛未类型化的 IllegalArgumentException，
-            // 换成类型化错误如实报（§12「失败要如实报」）
             throw RuleSyntaxException("${request.method} ${request.url}")
         }
-        // 显式 return：块体函数声明了返回类型时须显式 return（标准 Kotlin 语义，
-        // 尾表达式不做隐式返回），原写法编译不过
-        return client.newCall(http).execute().use { response ->
-            if (!response.isSuccessful) throw IOException("HTTP ${response.code}：${request.url}")
-            String(response.body.bytes(), charset)
-        }
-    }
 
-    private fun charsetOf(name: String): Charset =
-        runCatching { Charset.forName(name) }.getOrElse {
-            // 作者写错的 charset 是规则值错误，不是「本仓不支持」——按语法错误报
-            throw RuleSyntaxException("URL 选项 charset 不可识别：$name")
+        suspend fun attempt(): String {
+            currentCoroutineContext().ensureActive()
+            return target.newCall(http).readResponse { response ->
+                if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
+                String(response.body.readSourceBytes(request.limitBytes), charset)
+            }
         }
+
+        // 所有尝试共用一个截止时间。自身超时按网络失败上报，外层取消仍交还给调用方。
+        return withTimeoutOrNull(ScriptUrlOption.MAX_WAIT_MS) {
+            repeat(request.retry) {
+                try {
+                    return@withTimeoutOrNull attempt()
+                } catch (e: SourceResponseTooLargeException) {
+                    throw e
+                } catch (_: IOException) {
+                    currentCoroutineContext().ensureActive()
+                }
+            }
+            attempt()
+        } ?: throw SocketTimeoutException("书源请求超时")
+    }
 }
 
 /** 一次取文的产物：请求落点的绝对地址 + 已按选项 charset 解码的响应文本（2d 加，供字段相对落位与翻页推进） */
@@ -109,7 +97,7 @@ internal class ScriptPageFetcher(
         ruleUrl: String,
         ctx: EvalContext,
         evaluateInner: (String) -> RuleResult,
-    ): String = fetchPage(ruleUrl, ctx, evaluateInner).text
+    ): String = fetchPage(ruleUrl, ctx, evaluateInner = evaluateInner).text
 
     /**
      * 取文并回传**请求落点地址**：调用方需要它做两件事——字段结果的相对落位基准（§6.5）与
@@ -122,6 +110,7 @@ internal class ScriptPageFetcher(
     suspend fun fetchPage(
         ruleUrl: String,
         ctx: EvalContext,
+        limitBytes: Int = MAX_SOURCE_PAGE_BYTES,
         evaluateInner: (String) -> RuleResult,
     ): ScriptPage {
         val bridge = ctx.js
@@ -145,6 +134,7 @@ internal class ScriptPageFetcher(
                 charset = resolved.options.charset,
                 timeoutMs = resolved.options.timeoutMs,
                 retry = resolved.options.retry,
+                limitBytes = limitBytes,
             ),
         )
         val bodyJs = resolved.options.bodyJs

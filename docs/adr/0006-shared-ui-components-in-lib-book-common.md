@@ -6,7 +6,7 @@ module_me 重设计沉淀了一套「轻卡片 + 语义色 + Material typography
 
 **收录判据**：组件语义属于本应用（书籍类 App 的卡片/标签/封面），不属于通用库 lib_common（领域无关、独立发版），故停在 `lib_book_common` 这一档；被 ≥2 个业务模块用到才上浮，只在单模块用的留在该模块。
 
-**兜底用的默认图与其组件同处**：封面占位 `img_cover_default` 与默认头像 `img_avatar_default` 都住在 `lib_book_common/src/main/res`，业务模块不再各留一份副本——同名位资产的重复副本就是「改一处漏一处」的现成事故源。两张图一律放 `drawable-xxhdpi`（与该库既有资产同档）：为一张图另开一个只含它的密度目录，会凭空引入一对互相指认的 `IconDensities` 告警（放 `drawable-xhdpi` 时该库告警数从 1 条涨到 3 条，回到 `drawable-xxhdpi` 才复原）。
+**默认图与组件同处**：封面、头像和搜索阴影由组件指定显示尺寸与缩放方式，原图统一放在 `lib_book_common/src/main/res/drawable-nodpi`，避免系统按密度预缩放。
 
 ## 动机
 

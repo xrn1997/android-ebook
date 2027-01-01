@@ -85,7 +85,7 @@ internal class ScriptTocPager(
         )
         // 恰好收满且本页再无条目时 walker 不置 truncated；上限告警仍按收满即报（与原循环一致）
         if (result.truncated || result.items.size >= MAX_TOC_CHAPTERS) {
-            Logger.w(TAG, "章节索引触及防御上限 $MAX_TOC_CHAPTERS 章，按截断处理: $entryUrl")
+            Logger.w(TAG, "章节索引触及防御上限 $MAX_TOC_CHAPTERS 章，按截断处理")
         }
         result.items.forEachIndexed { index, chapter -> chapter.durChapterIndex = index }
         return result.items.toMutableList()

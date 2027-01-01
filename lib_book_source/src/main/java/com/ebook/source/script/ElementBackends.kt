@@ -122,8 +122,7 @@ internal object ElementBackends {
             }
             ChainKind.ID -> {
                 requireSelectorName(link, body)
-                // 用 getElementById 而不是 selectFirst("#id")：id 可能含 CSS 特殊字符，
-                // 该调用限定在子树内，且 Jsoup 1.22.2 未标 deprecated；换选择器反而要自己做转义。
+                // 在子树内按原始 ID 查找，避免把 ID 中的特殊字符当作 CSS 语法。
                 from.mapNotNull { it.getElementById(link.name) }
             }
             ChainKind.TAG -> {

@@ -1,0 +1,4 @@
+<resources>
+    <string name="interrupt">拦截</string>
+    <string name="logout">退出登录</string>
+</resources>

@@ -1,24 +1,13 @@
 package com.ebook.source.sandbox
 
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicReference
 
-/**
- * 桌面（开发机）执行器：给 `ScriptBookParser` 一个**真客户端**的 `JsSandboxHost`，
- * 唯一被替换的是 [JsChannel]——binder 事务换成进程内函数调用，内核（vendored QuickJS）
- * 、垫片、帧协议、客户端的串行锁/重入守卫/限额/任务边界全部原样。
- *
- * 定位：只住 test source set。安全边界（`:js` 隔离进程、零权限）不在覆盖范围，
- * 仍归 androidTest 的 SandboxConnectionTest；这里要的是「同一份内核、同一套协议」。
- *
- * 装配照 AGENTS 那条铁律：**转子先建、同一实例既进 client 又进 host**——两边各 new 一个
- * `HostCallbackRouter` 的症状是每次 `java.ajax` 都报「主进程没有正在进行的脚本任务」。
- * `HostDispatcher.installRelay` 全 JVM 只能装一次，所以本对象是单例，中继经
- * [hostCallback] 指向「当前在飞事务」的回调口。
- *
- * `isMainThread`/`clock` 显式注入而不是用默认值：默认实现引用 `Looper`/`SystemClock`，
- * 在桌面 JVM 上语义不成立（时钟口径也不同——native 的 boot_time_ms 是含休眠的开机毫秒）。
- */
+/** 桌面测试用进程内通道替代 Binder。录制和回放共享一个客户端，串行使用同一内核。 */
 internal object DirectJsRuntime {
 
     private val limits = JsLimits()
@@ -58,21 +47,35 @@ internal object DirectJsRuntime {
         override fun close() = bridge.close()
     }
 
-    /** 生产同款主进程装配面：递给 `ScriptBookParser` 的就是它 */
-    val host: JsSandboxHost by lazy {
-        val router = HostCallbackRouter()
-        JsSandboxHost(
-            client = JsSandboxClient(
-                openChannel = { channel },
-                limits = limits,
-                clock = bootNow,
-                isMainThread = { false },
-                hostHandler = router,
-            ),
-            baseClient = OkHttpClient(),
+    private val client by lazy {
+        JsSandboxClient(
+            openChannel = { channel },
             limits = limits,
-            router = router,
+            clock = bootNow,
+            isMainThread = { false },
         )
+    }
+
+    private val offlineClient = OkHttpClient()
+    val host by lazy { replayHost(emptyMap()) }
+
+    fun hostWith(http: OkHttpClient) = JsSandboxHost(client, http, limits)
+
+    /** 取文走回放传输，responseCode 单独发 HEAD。两条路径都不能连接真实站点。 */
+    fun replayHost(pages: Map<String, String>): JsSandboxHost {
+        val http = offlineClient.newBuilder().addInterceptor { chain ->
+            val request = chain.request()
+            val code = pages["HEAD ${request.url}"]?.toIntOrNull()
+            if (request.method != "HEAD" || code == null) throw IOException("缺少离线响应 ${request.method}")
+            Response.Builder()
+                .request(request)
+                .protocol(Protocol.HTTP_1_1)
+                .code(code)
+                .message("Replay")
+                .body("".toResponseBody())
+                .build()
+        }.build()
+        return hostWith(http)
     }
 
     /*

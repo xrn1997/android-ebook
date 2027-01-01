@@ -1,16 +1,15 @@
 package com.ebook.common.repository
 
 import com.ebook.common.analyze.local.BookFormat
+import com.ebook.common.analyze.local.BookLocation
 import com.ebook.common.analyze.local.ChapterReader
 import com.ebook.common.analyze.source.FakeBookSourceManager
 import com.ebook.common.analyze.source.RecordingBookParser
 import com.ebook.common.store.BookStore
-import com.ebook.common.store.ChapterContentCache
 import com.ebook.db.entity.BookInfoEntity
-import com.ebook.db.entity.LibraryEntity
 import com.ebook.db.entity.BookShelfEntity
+import com.ebook.db.entity.ChapterAddress
 import com.ebook.db.entity.ChapterListEntity
-import com.ebook.db.entity.SearchBookEntity
 import com.ebook.db.entity.WebChapterEntity
 import com.ebook.source.analyze.BookParser
 import java.io.IOException
@@ -19,37 +18,19 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
-/**
- * [BookRepository.syncChaptersFromSource] 与目录重抓限频的单元测试（纯 JVM，假 DAO + 假 parser）。
- *
- * 前缀判定本身的边界形态由 [ChapterTocDiffTest] 穷举，本文件锁的是**编排层**那几件
- * 一旦回归就静默毁数据的事：
- * 1. **序号不撞车**：新章从 `max(dur_chapter_index) + 1` 起，且落库后全书序号唯一。
- *    远端行自带的是 parser 按位置写的序号，本地有洞时两套口径不同，
- *    直接沿用会让两行撞同一个 index —— 主键是 `content_ref`，撞号既不报错也不闪退，
- *    只是 `chapterList.getOrNull(index)` 返回错的那一章；
- * 2. **时间戳只在得出结论后写**：取源失败、抓目录异常、远端目录为空都**不写**
- *    （那是暂时性故障，写了就等于把用户永久挡在检查之外），
- *    而 `UpToDate` 与 `Diverged` 都写（都是确定结论，重试无意义）；
- * 3. **失败一律不抛、以类型化结果带回**，且失败时本地目录一行未动；
- * 4. 事件只在追加成功时发（分叉与「已是最新」都不该让消费方去重查没变的东西）。
- *
- * 关于事务回滚：假接缝 [DirectTransactionRunner] 直接执行 block、不回滚，所以本文件锁的是
- * 「失败发生在任何写之前」，回滚本身由生产实现的 Room 写事务负责，不在纯 JVM 里假装验证。
- */
+/** 目录重抓的限频、事务与事件。顺序和缺章判定见 [ChapterTocDiffTest]。 */
 class BookRepositoryChapterSyncTest {
 
     private companion object {
         const val SOURCE = "https://a.example"
 
-        // noteUrl 在本仓同时是内容仓库的目录名（filesDir/books/<noteUrl>/），
-        // 带 scheme 在 Windows 的 JVM 测试里会被当成盘符，故取不带 https:// 的形态
         const val NOTE_URL = "a.example/book/1.html"
 
         fun chapter(index: Int) = ChapterListEntity(
@@ -61,7 +42,7 @@ class BookRepositoryChapterSyncTest {
         )
     }
 
-    /** 章文件按用例隔离：BookRepository 的构造要求有 BookStore，本测试不读写章文件 */
+    /** 章文件按用例隔离。 */
     @get:Rule
     val booksRoot = TemporaryFolder()
 
@@ -83,7 +64,6 @@ class BookRepositoryChapterSyncTest {
             chapterReaders = emptyMap<BookFormat, ChapterReader>(),
             sourceResolver = manager,
             bookStore = BookStore(booksRoot.root),
-            contentCache = ChapterContentCache(capacity = 3),
             transactions = DirectTransactionRunner,
         )
     }
@@ -127,16 +107,34 @@ class BookRepositoryChapterSyncTest {
     }
 
     /** 从库里现有行造一个条目，模拟「调用方手里那份 BookShelfEntity」 */
-    private suspend fun entryForSync(): BookShelfEntity = BookShelfEntity(
-        noteUrl = NOTE_URL,
-        tag = SOURCE,
-    ).apply {
-        bookInfo = daos.info.getBookInfoByUrl(NOTE_URL)
-        chapterList = daos.chapter.getChaptersForBook(NOTE_URL)
-    }
+    private suspend fun entryForSync(): BookShelfEntity = checkNotNull(repository.getBookWithDetails(NOTE_URL))
 
     private suspend fun storedTimestamp(): Long =
         daos.info.getBookInfoByUrl(NOTE_URL)?.finalRefreshData ?: 0L
+
+    @Test
+    fun `追更不能让新增章认领旧目录遗留的同序号缓存`() = runTest {
+        seedShelfWithChapters(1)
+        val location = BookLocation(NOTE_URL, BookFormat.NETWORK, SOURCE)
+        val before = BookStore(booksRoot.root)
+        before.writeChapter(location, 0, listOf("原章"))
+        before.writeChapter(location, 1, listOf("已丢失的旧章"))
+        for (count in 2..3) {
+            givenRemote(count)
+            assertTrue(repository.syncChaptersFromSource(entryForSync(), force = true) is ChapterSyncResult.Appended)
+        }
+
+        val reopened = BookStore(booksRoot.root)
+        val addresses = entryForSync().chapterList.map { ChapterAddress(it.durChapterIndex, it.contentRef) }
+        assertEquals(listOf("原章"), reopened.cachedNetworkChapter(location, 0, chapter(0).contentRef))
+        assertNull(reopened.cachedNetworkChapter(location, 1, chapter(1).contentRef))
+        assertEquals(setOf(0), reopened.cachedChapterIndices(location, addresses.asSequence()))
+        assertEquals(listOf("新章"), reopened.loadNetworkChapter(location, 1, chapter(1).contentRef, false) {
+            listOf("新章")
+        })
+        reopened.startNetworkEntry(NOTE_URL)
+        assertEquals(setOf(1), reopened.cachedChapterIndices(location, addresses.asSequence()))
+    }
 
     // ===== 限频判窗（纯函数） =====
 
@@ -165,8 +163,7 @@ class BookRepositoryChapterSyncTest {
 
     @Test
     fun `addToShelf 把章节时间戳写成当前时间`() = runTest {
-        // 加书架那一刻已经抓过一次目录（BookShelfManager.addFromSearch 调了 getChapterList）。
-        // 不写时间戳，用户紧接着进详情页就会白爬一遍多页目录。
+        // 加书架时已抓过目录，立即进入详情页无需重抓。
         val shelf = BookShelfEntity(noteUrl = NOTE_URL, tag = SOURCE).apply {
             bookInfo = BookInfoEntity(noteUrl = NOTE_URL, name = "斗破苍穹", finalRefreshData = 0L)
             chapterList = listOf(chapter(0))
@@ -219,6 +216,22 @@ class BookRepositoryChapterSyncTest {
     }
 
     @Test
+    fun `限频时只交付本次入架的增长 同址同源重加的长目录不会接管旧进度`() = runTest {
+        seedShelfWithChapters(1)
+        val reading = entryForSync()
+        givenRemote(2)
+        repository.syncChaptersFromSource(reading, force = true)
+        val grown = requireNotNull(repository.syncAndReadGrowth(reading))
+        assertEquals(reading.entryId, grown.entryId)
+        assertEquals(2, grown.chapterList.size)
+
+        repository.removeFromShelf(grown)
+        seedShelfWithChapters(3)
+        assertTrue(entryForSync().entryId != reading.entryId)
+        assertNull(repository.syncAndReadGrowth(reading))
+    }
+
+    @Test
     fun `force 绕开限频`() = runTest {
         val parser = givenRemote(4)
         seedShelfWithChapters(localCount = 3)
@@ -248,11 +261,19 @@ class BookRepositoryChapterSyncTest {
     fun `抓目录抛异常时包成 Failed，不吞成 UpToDate`() = runTest {
         seedShelfWithChapters(localCount = 3)
         val timestampBefore = storedTimestamp()
-        manager.putParser(SOURCE, ThrowingBookParser(IOException("网络断了")))
+        val failure = IOException("网络断了")
+        val reading = entryForSync()
+        manager.putParser(SOURCE, object : BookParser by RecordingBookParser(SOURCE) {
+            override suspend fun getChapterList(bookShelf: BookShelfEntity): WebChapterEntity<BookShelfEntity> {
+                bookShelf.chapterList = emptyList()
+                throw failure
+            }
+        })
 
-        val result = repository.syncChaptersFromSource(entryForSync(), force = true)
+        val result = repository.syncChaptersFromSource(reading, force = true)
 
-        assertTrue("实际 $result", result is ChapterSyncResult.Failed)
+        assertEquals(failure, (result as ChapterSyncResult.Failed).cause)
+        assertEquals(entryForSync(), reading)
         assertEquals("网络失败不该写时间戳，否则下次进页面整个窗口内都不再重试",
             timestampBefore, storedTimestamp())
     }
@@ -273,6 +294,24 @@ class BookRepositoryChapterSyncTest {
     }
 
     // ===== 三种结论 =====
+
+    @Test
+    fun `解析器原地填充目录时保持阅读中的稀疏序号与元数据`() = runTest {
+        seedChapters(listOf(chapter(0), chapter(2)))
+        val reading = entryForSync()
+        val original = entryForSync()
+        val parser = givenRemote(3)
+        manager.putParser(SOURCE, object : BookParser by parser {
+            override suspend fun getChapterList(bookShelf: BookShelfEntity): WebChapterEntity<BookShelfEntity> {
+                bookShelf.bookInfo?.name = "临时标题"
+                bookShelf.chapterList = (0..2).map(::chapter)
+                return WebChapterEntity(data = bookShelf, next = false)
+            }
+        })
+
+        assertEquals(ChapterSyncResult.UpToDate, repository.syncChaptersFromSource(reading, force = true))
+        assertEquals(original, reading)
+    }
 
     @Test
     fun `远端与本地一致时写时间戳、不加行、不发事件`() = runTest {
@@ -412,32 +451,4 @@ class BookRepositoryChapterSyncTest {
 
         assertTrue(appended.all { it.noteUrl == NOTE_URL && it.tag == SOURCE })
     }
-}
-
-/**
- * 抓目录必然失败的 parser，用来锁「异常不吞成 UpToDate」。
- *
- * 不复用 [RecordingBookParser] 再想办法让它抛：那边是 final（同模块内共享的记录型替身），
- * 为一个抛异常的用例去改共享假件不值当。
- */
-private class ThrowingBookParser(
-    private val failure: Throwable,
-) : BookParser {
-    override suspend fun getChapterList(
-        bookShelf: BookShelfEntity,
-    ): WebChapterEntity<BookShelfEntity> = throw failure
-
-    override suspend fun searchBook(content: String, page: Int): List<SearchBookEntity> =
-        unsupported("searchBook")
-
-    override suspend fun getBookInfo(bookShelf: BookShelfEntity): BookShelfEntity =
-        unsupported("getBookInfo")
-
-    override suspend fun getKindBook(url: String, page: Int): List<SearchBookEntity> =
-        unsupported("getKindBook")
-
-    override suspend fun fetchLibraryData(): LibraryEntity = unsupported("fetchLibraryData")
-
-    private fun unsupported(who: String): Nothing =
-        throw UnsupportedOperationException("ThrowingBookParser 未实现 $who")
 }

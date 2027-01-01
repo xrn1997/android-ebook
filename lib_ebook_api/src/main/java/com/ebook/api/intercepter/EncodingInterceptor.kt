@@ -5,6 +5,7 @@ import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.asResponseBody
+import okhttp3.ResponseBody.Companion.toResponseBody
 import java.io.IOException
 
 /**
@@ -28,6 +29,11 @@ class EncodingInterceptor(
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
         val response = chain.proceed(request)
+        // 书源失败只消费状态码，直接释放错误体。
+        if (!response.isSuccessful) {
+            response.close()
+            return response.newBuilder().body(ByteArray(0).toResponseBody()).build()
+        }
         val forcedType = "application/rss+xml;charset=$encoding".toMediaTypeOrNull()
         return response.withForcedContentType(forcedType)
     }

@@ -1,6 +1,6 @@
 # compose 约定插件跨仓统一 ID `xrn1997.android.compose`：删别名留一个 ID，但同 ID 不等于同实现
 
-Status: accepted
+Status: superseded by 0069
 
 2026-09-04 与 android-foundation 对齐后定下：compose 约定插件在两个仓库里共用同一个 ID `xrn1997.android.compose`，本仓的 `xrn1997.android.library.compose` 及其版本目录条目、以及指向同一实现类的「兼容别名」注册一并删除——理由是别名把「两仓共用一套 build-logic」藏进一次隐式映射，同一能力两个名字让读者无法判断该用哪个。同时明确记录：统一的只是 ID，不是实现——本仓版会按 `isModule` 自行套用基础插件，android-foundation 版不会，还额外注入 compose ui-test 依赖。
 

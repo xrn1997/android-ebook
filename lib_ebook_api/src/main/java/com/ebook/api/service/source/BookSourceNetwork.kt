@@ -1,34 +1,30 @@
 package com.ebook.api.service.source
 
 import com.ebook.api.entity.BookSourceRule
+import com.ebook.api.utils.sameOriginAs
+import okhttp3.Headers.Companion.headersOf
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import retrofit2.HttpException
+import retrofit2.Response
 
-/**
- * 书源网络实现
- *
- * 取回 **ResponseBody 原始字节**后按 `rule.charset` 显式解码，绝不能先经
- * `body.string()`：`@Named("source")` 客户端的 `EncodingInterceptor` 会把
- * Content-Type 强改成 UTF-8，先解一次再回解会让 gbk 站点全部乱码
- * （docs/architecture.md §6.3；脚本侧同口径见 `OkHttpScriptTransport`）。
- */
+private val defaultHeaders = headersOf(
+    "Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8",
+    "Cache-Control", "no-cache",
+    "User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+)
+
 class BookSourceNetwork(
     private val rule: BookSourceRule,
-    okHttpClient: OkHttpClient
+    private val okHttpClient: OkHttpClient,
 ) : BookSourceDataSource {
 
-    private val service = BookSourceService.create(rule, okHttpClient)
-    private val headers = BookSourceService.buildHeaders(rule)
-
-    /**
-     * 逻辑地址 → 本次请求的绝对地址。
-     *
-     * 搜索/分类页把它传给字段解析，作为「相对链接写在哪页」的基准——**必须与
-     * [getPage] 真正发出的地址同源**，否则解析出的书目/封面会与站点实际响应页错位。
-     * 判据与 `TocPageUrl.join` 对齐（docs/specs/book-source-rule-grammar.md §6.5）：
-     * `http(s)://` 原样（大小写都算，`httpfoo/…` 这种路径不是协议）、`//host/path` 协议相对
-     * 取**源根**的 scheme、其余按书源根拼接。本方法只负责「源根拼接」这一层——它是 URL
-     * **规则**的落点，此刻还没有「当前页」，所以不存在按页目录相对那一支。
-     */
+    /** 请求和页面内相对链接共用同一个基准地址。 */
     fun absoluteUrl(url: String): String {
         val root = rule.url.trimEnd('/')
         return when {
@@ -39,18 +35,29 @@ class BookSourceNetwork(
         }
     }
 
-    override suspend fun getPage(url: String, method: String, body: String): String {
-        val fullUrl = absoluteUrl(url)
+    override suspend fun getPage(url: String, method: String, body: String): String =
+        fetch(url, method, body, MAX_SOURCE_PAGE_BYTES)
 
-        val requestMethod = method.ifEmpty { rule.method }
-        val requestBody = body.ifEmpty { rule.body }
+    suspend fun getTocPage(url: String): String = fetch(url, "", "", MAX_SOURCE_TOC_BYTES)
 
-        val responseBody = if (requestMethod.uppercase() == "POST" && requestBody.isNotEmpty()) {
-            service.postPage(fullUrl, headers, BookSourceService.buildRequestBody(rule, requestBody))
-        } else {
-            service.getPage(fullUrl, headers)
+    private suspend fun fetch(url: String, method: String, body: String, limitBytes: Int): String {
+        val destination = absoluteUrl(url).toHttpUrl()
+        val sameOrigin = rule.url.toHttpUrlOrNull()?.sameOriginAs(destination) == true
+        // 书目和章节的外站链接不能继承源站的表单、Cookie 或自定义头。
+        val requestMethod = method.ifEmpty { if (sameOrigin) rule.method else "GET" }
+        val requestBody = body.ifEmpty { if (sameOrigin) rule.body else "" }
+        val headers = if (sameOrigin) rule.headers else emptyMap()
+        val request = Request.Builder().url(destination).headers(defaultHeaders)
+        headers.forEach { (name, value) -> request.header(name, value) }
+        if (requestMethod.equals("POST", ignoreCase = true) && requestBody.isNotEmpty()) {
+            val type = headers.entries.lastOrNull { it.key.equals("Content-Type", ignoreCase = true) }?.value
+                ?: "application/x-www-form-urlencoded; charset=${rule.charset}"
+            request.post(requestBody.toByteArray(charset(rule.charset)).toRequestBody(type.toMediaType()))
         }
-
-        return responseBody.use { BookSourceService.decode(it.bytes(), rule.charset) }
+        return okHttpClient.newCall(request.build()).readResponse { response ->
+            if (!response.isSuccessful) throw HttpException(Response.error<Unit>(response.body, response))
+            // EncodingInterceptor 会改写 Content-Type，原始字节只按规则解码一次。
+            String(response.body.readSourceBytes(limitBytes), charset(rule.charset))
+        }
     }
 }

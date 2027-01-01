@@ -1,21 +1,23 @@
 package com.ebook.book.download
 
+import com.ebook.common.analyze.local.BookFormat
+import com.ebook.common.analyze.local.BookLocation
 import com.ebook.common.analyze.local.ChapterContent
+import com.ebook.common.analyze.source.FakeBookSourceManager
+import com.ebook.common.analyze.source.JsoupSourceReader
+import com.ebook.common.store.BookStore
 import com.ebook.db.entity.DownloadChapterEntity
 import com.ebook.source.analyze.BookSourceNotFoundException
 import java.io.IOException
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
-/**
- * [DownloadRunner] 的单章重试/出队语义（原 DownloadService.downloading 的核心）。
- *
- * 服务只剩前台生命周期与通知；把「取任务 → 重试 → 出队/跳过/暂停」抽出来后，
- * 失败耗尽必须出队、暂停中断不出队这两条铁律可以在纯 JVM 下锁住。
- */
 class DownloadRunnerTest {
+    @get:Rule val tmp = TemporaryFolder()
 
     private fun task(forceRefresh: Boolean = false) = DownloadChapterEntity(
         noteUrl = "book",
@@ -28,32 +30,30 @@ class DownloadRunnerTest {
     )
 
     private class Harness(
-        var hasChapter: Boolean = false,
+        var readable: Boolean = false,
         var content: () -> ChapterContent = { ChapterContent("章", listOf("正文")) },
         var keepRunning: () -> Boolean = { true },
         var failDeletes: Boolean = false,
+        var current: Boolean = true,
     ) {
         var reads = 0
         var deletes = 0
-        var chapterDeletes = 0
-        var invalidations = 0
+        var forced = false
         var delays = 0
 
         val runner = DownloadRunner(
-            hasChapter = { _, _ -> hasChapter },
-            deleteChapter = { _, _ ->
-                chapterDeletes++
-                hasChapter = false
-            },
-            readChapter = { _, _ ->
+            hasReadableCopy = { _, _ -> readable },
+            readChapter = { entry, _, _ ->
+                forced = entry.forceRefresh
                 reads++
                 content()
             },
+            isCurrent = { current },
             deleteTask = {
                 deletes++
                 if (failDeletes) throw IOException("db locked")
+                current
             },
-            invalidateBook = { invalidations++ },
             retryDelay = { delays++ },
             maxAttempts = 3,
         )
@@ -62,13 +62,62 @@ class DownloadRunnerTest {
     }
 
     @Test
-    fun `已有章文件且非强刷时直接完成并出队`() = runTest {
-        val h = Harness(hasChapter = true)
+    fun `任务检查返回时已删书，登记加载后不再查源或重建缓存`() = runTest {
+        val store = BookStore(tmp.root)
+        val sources = FakeBookSourceManager()
+        val reader = JsoupSourceReader(store, sources)
+        val task = task(forceRefresh = true)
+        val location = BookLocation(task.noteUrl, BookFormat.NETWORK, task.tag)
+        var checks = 0
+        val runner = DownloadRunner(
+            reader::readIfCurrent, reader::hasReadableCopy,
+            isCurrent = {
+                val beforeRemoval = checks++ == 0
+                if (beforeRemoval) store.deleteBook(location)
+                beforeRemoval
+            },
+            deleteTask = { error("旧任务不应出队") },
+            retryDelay = {},
+        )
+        assertEquals(DownloadOutcome.Superseded, runner.run(task) { true })
+        assertTrue(checks >= 2)
+        assertTrue(sources.parserForCalls.isEmpty())
+        assertTrue(!store.bookDir(location).exists())
+    }
 
-        val outcome = h.run(task())
+    @Test
+    fun `离线时仅有可读副本的章节能完成普通下载或在强刷失败后报保留`() = runTest {
+        val store = BookStore(tmp.root)
+        val sources = FakeBookSourceManager()
+        val reader = JsoupSourceReader(store, sources)
+        val runner = DownloadRunner(
+            reader::readIfCurrent, reader::hasReadableCopy, isCurrent = { true }, deleteTask = { true }, retryDelay = {},
+        )
+        val task = task()
+        val location = BookLocation(task.noteUrl, BookFormat.NETWORK, task.tag)
+        val file = store.chapterFile(location, task.durChapterIndex, task.durChapterUrl)
+        file.parentFile!!.mkdirs()
+        file.writeText("可读正文")
+        assertEquals(DownloadOutcome.Completed, runner.run(task) { true })
+        assertTrue("命中可读旧章无需查源", sources.parserForCalls.isEmpty())
+        assertEquals(DownloadOutcome.KeptCached, runner.run(task(forceRefresh = true)) { true })
+        assertEquals(3, sources.parserForCalls.size)
+        for (invalid in listOf("\uFEFF".toByteArray(), byteArrayOf(0xc3.toByte()))) {
+            file.writeBytes(invalid)
+            assertEquals(DownloadOutcome.Skipped, runner.run(task) { true })
+            assertEquals(DownloadOutcome.Skipped, runner.run(task(forceRefresh = true)) { true })
+        }
+    }
 
-        assertEquals(DownloadOutcome.Completed, outcome)
-        assertEquals("命中缓存不应再抓正文", 0, h.reads)
+    @Test
+    fun `重试中失去旧副本不能沿用开始时的命中结果`() = runTest {
+        val h = Harness(readable = true)
+        h.content = {
+            if (h.reads == 3) h.readable = false
+            throw IOException("断网")
+        }
+        assertEquals(DownloadOutcome.Skipped, h.run(task(forceRefresh = true)))
+        assertEquals(3, h.reads)
         assertEquals(1, h.deletes)
     }
 
@@ -103,30 +152,59 @@ class DownloadRunnerTest {
     }
 
     @Test
-    fun `强刷成功后失效内存缓存再出队`() = runTest {
-        val h = Harness(hasChapter = true)
+    fun `已有章仍按强刷请求取文并在成功后出队`() = runTest {
+        val h = Harness(readable = true)
 
         val outcome = h.run(task(forceRefresh = true))
 
         assertEquals(DownloadOutcome.Completed, outcome)
-        assertEquals("强刷先删旧章文件", 1, h.chapterDeletes)
-        assertEquals("重抓成功后失效内存缓存", 1, h.invalidations)
+        assertTrue(h.forced)
         assertEquals(1, h.deletes)
     }
 
     @Test
-    fun `取源失败与其他失败走同一条重试出队通道`() = runTest {
-        val h = Harness(content = { throw BookSourceNotFoundException("https://source") })
+    fun `强刷只收到空白时保留离线副本并说明刷新失败`() = runTest {
+        val h = Harness(readable = true, content = { ChapterContent("章", emptyList()) })
 
-        val outcome = h.run(task())
-
-        assertEquals(DownloadOutcome.Skipped, outcome)
-        assertEquals(3, h.reads)
+        assertEquals(DownloadOutcome.KeptCached, h.run(task(forceRefresh = true)))
         assertEquals(1, h.deletes)
     }
 
     @Test
-    fun `成功抓取后出队且不失效缓存`() = runTest {
+    fun `抓取完成时已暂停不移除队列记录`() = runTest {
+        var active = true
+        val h = Harness(content = {
+            active = false
+            ChapterContent("章", listOf("正文"))
+        }, keepRunning = { active })
+        assertEquals(DownloadOutcome.Paused, h.run(task()))
+        assertEquals(0, h.deletes)
+    }
+
+    @Test
+    fun `重试前已撤销的任务不会再写文件或删除新任务`() = runTest {
+        val h = Harness()
+        h.content = {
+            h.current = false
+            throw BookSourceNotFoundException("https://source")
+        }
+        assertEquals(DownloadOutcome.Superseded, h.run(task()))
+        assertEquals(1, h.reads)
+        assertEquals(0, h.deletes)
+    }
+
+    @Test
+    fun `下载中取消的任务即使拿到正文也不计为完成`() = runTest {
+        val h = Harness()
+        h.content = {
+            h.current = false
+            ChapterContent("章", listOf("正文"))
+        }
+        assertEquals(DownloadOutcome.Superseded, h.run(task()))
+    }
+
+    @Test
+    fun `普通下载成功抓取后出队`() = runTest {
         val h = Harness()
 
         val outcome = h.run(task())
@@ -134,8 +212,7 @@ class DownloadRunnerTest {
         assertEquals(DownloadOutcome.Completed, outcome)
         assertEquals(1, h.reads)
         assertEquals(1, h.deletes)
-        assertEquals(0, h.invalidations)
-        assertTrue("普通抓取没有强刷语义", h.chapterDeletes == 0)
+        assertTrue("普通抓取没有强刷语义", !h.forced)
     }
 
     @Test

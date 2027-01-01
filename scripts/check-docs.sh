@@ -15,7 +15,11 @@ tmp_links="$(mktemp)"
 trap 'rm -f "$tmp_links"' EXIT
 
 # 1. 根 AGENTS 字符预算（中文按字符数，不按词数）
-chars="$(wc -m < AGENTS.md | tr -d '[:space:]')"
+if locale -a 2>/dev/null | grep -qiE '^C\.UTF-?8$'; then
+  chars="$(LC_ALL=C.UTF-8 wc -m < AGENTS.md | tr -d '[:space:]')"
+else
+  chars="$(wc -m < AGENTS.md | tr -d '[:space:]')"
+fi
 if [ "$chars" -gt "$budget" ]; then
   printf 'FAIL AGENTS.md: %s chars > budget %s\n' "$chars" "$budget"
   fail=1

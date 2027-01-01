@@ -7,7 +7,6 @@ import com.ebook.common.analyze.local.ChapterEntry
 import com.ebook.common.analyze.local.ChapterReader
 import com.ebook.common.analyze.source.FakeBookSourceManager
 import com.ebook.common.store.BookStore
-import com.ebook.common.store.ChapterContentCache
 import com.ebook.db.entity.BookShelfEntity
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -36,7 +35,6 @@ class LocalContentReadTest {
     fun setUp() {
         daos = FakeDaos()
         reader = RecordingReader(ChapterContent("章标题", listOf("段落一", "段落二")))
-        val cache = ChapterContentCache(capacity = 3)
         val store = BookStore(File(System.getProperty("java.io.tmpdir"), "test-books"))
         repository = BookRepository(
             bookShelfDao = daos.shelf,
@@ -47,7 +45,6 @@ class LocalContentReadTest {
             chapterReaders = mapOf(BookFormat.TXT to reader),
             sourceResolver = FakeBookSourceManager(),
             bookStore = store,
-            contentCache = cache,
             transactions = DirectTransactionRunner,
         )
     }
@@ -148,7 +145,6 @@ class LocalContentReadTest {
         chapterReaders = mapOf(format to chapterReader),
         sourceResolver = FakeBookSourceManager(),
         bookStore = BookStore(File(System.getProperty("java.io.tmpdir"), "test-books")),
-        contentCache = ChapterContentCache(capacity = 3),
         transactions = DirectTransactionRunner,
     )
 

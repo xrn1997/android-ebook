@@ -28,7 +28,7 @@ import com.ebook.common.ui.CommonUiTokens
 import com.ebook.common.ui.preview.AppPreview
 import com.ebook.me.R
 import com.therouter.router.Route
-import com.xrn1997.common.mvvm.compose.BaseActivity
+import com.xrn1997.common.mvi.compose.BaseComposeActivity
 
 /**
  * 协议文本页：用户协议 / 隐私政策共用一个纯静态展示页。
@@ -38,7 +38,7 @@ import com.xrn1997.common.mvvm.compose.BaseActivity
  * 避免为两份同类文本各建一个页面。
  */
 @Route(path = KeyCode.Me.DOC_PATH)
-class DocActivity : BaseActivity() {
+class DocActivity : BaseComposeActivity() {
 
     /** 文档类型（intent extra），只读取一次供标题与内容共用 */
     private val docType: Int by lazy {
@@ -215,14 +215,14 @@ private class DocSectionsProvider : PreviewParameterProvider<List<DocSection>> {
  */
 private const val previewDocRaw = """
 # 一、服务说明
-本应用仅提供阅读工具，不存储、不分发任何书籍内容。
-所有章节由用户自行导入的书源在设备上实时解析。
+可导入本地书，也可使用自行导入的书源阅读网络书。
+登录后可以手动上传书籍原件和书源。
 
 # 二、书源与第三方站点
 书源由用户导入，访问第三方站点时不携带任何账号凭证。
 
 # 三、账号与本地数据
-阅读进度、书架与书源清单只保存在本机；注销账号不删除本地数据。
+注销账号前请备份您在服务器书库中保存的原件。
 """
 
 /** 只有一行标题、没有正文的协议（`body` 解出来是空串） */

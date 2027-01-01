@@ -16,7 +16,9 @@ add_library(quickjs STATIC
 # **不再** PUBLIC 给消费者，原因见下面 ebook_js 那段。
 target_include_directories(quickjs SYSTEM PRIVATE ${QJS_DIR})
 # CONFIG_VERSION 必须定义：JS_DumpMemoryUsage() 无条件拼接它，漏了那一行编不过
-target_compile_definitions(quickjs PRIVATE _GNU_SOURCE CONFIG_VERSION="2026-06-04")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${QJS_DIR}/VERSION")
+file(STRINGS "${QJS_DIR}/VERSION" QJS_VERSION LIMIT_COUNT 1)
+target_compile_definitions(quickjs PRIVATE _GNU_SOURCE CONFIG_VERSION="${QJS_VERSION}")
 # -fwrapv / -funsigned-char 是内核依赖的行为，不是风格选项；-Werror 刻意不开
 # （NDK clang 对 bionic 头会给出上游没有的额外警告）
 target_compile_options(quickjs PRIVATE

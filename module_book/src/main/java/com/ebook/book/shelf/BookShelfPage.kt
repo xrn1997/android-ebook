@@ -33,11 +33,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -47,13 +43,13 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ebook.book.importer.ImportBookActivity
-import com.ebook.book.reader.ReadBookActivity
-import com.ebook.book.reader.BookReadViewModel.Companion.OPEN_FROM_APP
+import com.ebook.book.reader.BookReadIntent
+import com.ebook.book.reader.openReader
 import com.ebook.book.download.DownloadManageViewModel
-import com.ebook.book.manager.BitIntentDataManager
-import com.ebook.common.event.FROM_BOOKSHELF
 import com.ebook.common.event.KeyCode
+import com.ebook.common.event.detailRoute
 import com.ebook.book.importer.ParsingBook
 import com.ebook.common.ui.BookItemFrame
 import com.ebook.common.ui.BookItemLayout
@@ -64,10 +60,8 @@ import com.ebook.common.ui.bookItemLineCount
 import com.ebook.common.ui.preview.AppPreview
 import com.ebook.common.ui.preview.sampleShelfBook
 import com.ebook.common.ui.preview.sampleShelfBooks
-import com.ebook.db.entity.BookShelfEntity
+import com.ebook.db.entity.BookShelfSummary
 import com.therouter.TheRouter
-import com.xrn1997.common.mvvm.IBaseRefreshView
-import com.xrn1997.common.mvvm.util.MvvmBinder
 import com.xrn1997.common.ui.RefreshableList
 import com.ebook.book.R
 
@@ -75,7 +69,7 @@ import com.ebook.book.R
  * 书架页（Compose）：替代原 MainBookFragment（ViewBinding + RefreshView 壳）。
  *
  * - 顶栏：[TopAppBar] 文字标题 + 导入/下载 actions（对齐书城页形态，ADR-0006 共享设计语言）
- * - 刷新容器：lib_common 的 [RefreshableList]；刷新信号经 [MvvmBinder] 映射到本地状态
+ * - 刷新容器：lib_common 的 [RefreshableList]，由 [BookListViewModel.uiState] 的 `refresh` 快照驱动
  * - 下载入口：下载图标跳转下载管理页（[com.ebook.book.download.DownloadManageActivity]），
  *   有任务时以角标显示队列剩余数（原 80dp 小弹窗已下线）。角标由 [DownloadQueueAction]
  *   自行排布、贴在图标右上角，不是 M3 BadgedBox 的悬浮形态（理由见其 KDoc）
@@ -88,36 +82,13 @@ fun BookShelfPage(
     downloadViewModel: DownloadManageViewModel = hiltViewModel(),
     onGoBookstore: (() -> Unit)? = null,
 ) {
-    val books by viewModel.list.collectAsState()
-    // 正在解析中的导入：书架行要等落库才有，占位行由进程级导入协调器供数（spec §6）
-    val parsingBooks by viewModel.parsingBooks.collectAsState()
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    var isRefreshing by remember { mutableStateOf(false) }
-    // 首轮刷新是否已落定。空态只能等第一次查询回来才判：list 的初值恒为空列表，
-    // 若首帧就按"空"渲染，有书用户冷启动会先看到一帧「书架还是空的 / 去书城挑一本」的误导文案
-    // （与书城 LibrarySourceState.Unknown 同一条口径：还没有结论时不画结论）。落定后即恒定，
-    // 之后再下拉刷新时空态保持在场、不来回闪。
-    var initialLoadDone by remember { mutableStateOf(false) }
     // 队列剩余数（下载图标角标）：任务增删时由 Room Flow 自动重推，无任务时为 0（角标隐藏）
-    val downloadRemaining by downloadViewModel.remainingCount.collectAsState()
-    // 刷新信号绑定（@Composable 版）：绑定生命周期归组合控制，进出 Tab 自动绑/解绑，
-    // 不再残留孤儿 collector（原 refreshVersion 自建模式已删除）。view 用 remember 稳定引用避免重组重绑
-    val refreshView = remember {
-        object : IBaseRefreshView {
-            override fun finishRefresh() {
-                isRefreshing = false
-                // 刷新收尾（成功、失败都走 finally 里的 updateStopRefresh）即视为已落定：
-                // 失败时也不能一直留空——那时确实没有可展示的数据，空态比无限留白更诚实
-                initialLoadDone = true
-            }
-        }
-    }
-    MvvmBinder.bindRefresh(view = refreshView, viewModel = viewModel)
+    val downloadState by downloadViewModel.uiState.collectAsStateWithLifecycle()
 
-    // 书架首次加载：拉一次数据
-    LaunchedEffect(Unit) {
-        isRefreshing = true
-        viewModel.refreshData()
+    LaunchedEffect(viewModel) {
+        viewModel.onPageAttached()
     }
 
     // Scaffold 在本页只承担两件事，且都不产生内容偏移：
@@ -160,41 +131,27 @@ fun BookShelfPage(
                     }
                     // 下载管理入口：跳转下载管理页；有任务时角标展示队列剩余数，
                     // 让用户不点开也能知道“还有多少在下”（原小弹窗已下线）
-                    DownloadQueueAction(remaining = downloadRemaining) {
+                    DownloadQueueAction(remaining = downloadState.remainingCount) {
                         TheRouter.build(KeyCode.Book.DOWNLOAD_PATH).navigation(context)
                     }
                 }
             )
 
             RefreshableList(
-                isRefreshing = isRefreshing,
+                isRefreshing = state.refresh.isRefreshing,
                 isLoadingMore = false,
-                onRefresh = {
-                    isRefreshing = true
-                    viewModel.refreshData()
-                },
-                onLoadMore = { viewModel.loadMore() },
+                onRefresh = { viewModel.dispatch(BookShelfIntent.Refresh) },
+                onLoadMore = {},
                 enableLoadMore = false,
             ) { listState ->
                 BookShelfBody(
                     listState = listState,
-                    books = books,
-                    parsingBooks = parsingBooks,
-                    initialLoadDone = initialLoadDone,
+                    books = state.list,
+                    parsingBooks = state.parsingBooks,
+                    initialLoadDone = state.initialLoadDone,
                     onGoBookstore = onGoBookstore,
-                    onItemClick = { bookShelf ->
-                        val intent = Intent(context, ReadBookActivity::class.java)
-                        intent.putExtra("from", OPEN_FROM_APP)
-                        intent.putExtra("data_key", BitIntentDataManager.putData(bookShelf.copy()))
-                        context.startActivity(intent)
-                    },
-                    onItemLongClick = { bookShelf ->
-                        val key = BitIntentDataManager.putData(bookShelf.copy())
-                        TheRouter.build(KeyCode.Book.DETAIL_PATH)
-                            .withInt("from", FROM_BOOKSHELF)
-                            .withString("data_key", key)
-                            .navigation()
-                    }
+                    onItemClick = { context.openReader(BookReadIntent.OpenFromStore(it.noteUrl, it.entryId, fromShelf = true)) },
+                    onItemLongClick = { it.detailRoute().navigation(context) },
                 )
             }
         } // Column
@@ -212,12 +169,12 @@ fun BookShelfPage(
 @Composable
 internal fun BookShelfBody(
     listState: LazyListState,
-    books: List<BookShelfEntity>,
+    books: List<BookShelfSummary>,
     parsingBooks: List<ParsingBook>,
     initialLoadDone: Boolean,
     onGoBookstore: (() -> Unit)?,
-    onItemClick: (BookShelfEntity) -> Unit,
-    onItemLongClick: (BookShelfEntity) -> Unit,
+    onItemClick: (BookShelfSummary) -> Unit,
+    onItemLongClick: (BookShelfSummary) -> Unit,
 ) {
     // 书目与"解析中"占位都为空即是真空态。二者分开判：只剩占位行时该显示的是
     // 那几行"解析中"，不是空态文案（导入落库的那几秒正是用户唯一在看的反馈）。
@@ -319,10 +276,10 @@ internal fun DownloadQueueAction(remaining: Int, onClick: () -> Unit) {
 @Composable
 fun BookShelfList(
     listState: LazyListState,
-    books: List<BookShelfEntity>,
+    books: List<BookShelfSummary>,
     parsing: List<ParsingBook> = emptyList(),
-    onItemClick: (BookShelfEntity) -> Unit,
-    onItemLongClick: (BookShelfEntity) -> Unit,
+    onItemClick: (BookShelfSummary) -> Unit,
+    onItemLongClick: (BookShelfSummary) -> Unit,
 ) {
     LazyColumn(
         state = listState,
@@ -464,17 +421,13 @@ private fun ParsingShelfItem(title: String) {
  */
 @Composable
 fun BookShelfItem(
-    bookShelf: BookShelfEntity,
+    bookShelf: BookShelfSummary,
     onItemClick: () -> Unit,
     onItemLongClick: () -> Unit,
 ) {
     val typography = MaterialTheme.typography
-    // 读 bookShelf.chapterList（书架查询时由 getAllBooksWithDetails() 回填；本地书由
-    // LocalBookImporter 回填），不用 bookInfo.chapterList——它是 @Ignore 不入库、书架流不填充，
-    // 会导致"读至："后为空。与 ReadBookActivity.kt 取章节列表的约定一致。
-    val chapters = bookShelf.chapterList
-    val readToChapter = chapters.getOrNull(bookShelf.durChapter)?.durChapterName.orEmpty()
-    val author = bookShelf.bookInfo?.author ?: ""
+    val readToChapter = bookShelf.readTo.orEmpty()
+    val author = bookShelf.author.orEmpty()
     val maxLines = bookItemLineCount(
         columnHeight = BookItemLayout.columnHeight,
         nameStyle = typography.titleSmall,
@@ -494,15 +447,15 @@ fun BookShelfItem(
             )
         }
     }
-    val coverUrl = bookShelf.bookInfo?.coverUrl ?: ""
+    val coverUrl = bookShelf.coverUrl.orEmpty()
     val coverDescription = stringResource(R.string.cover)
-    val title = bookShelf.bookInfo?.name ?: ""
-    val bottomRight = if (chapters.isNotEmpty()) {
-        stringResource(R.string.chapter_count_format, chapters.size)
+    val title = bookShelf.name.orEmpty()
+    val bottomRight = if (bookShelf.chapterCount > 0) {
+        stringResource(R.string.chapter_count_format, bookShelf.chapterCount)
     } else {
         ""
     }
-    if (shelfInfoRows(readToChapter, author, chapters.size) >= 3) {
+    if (shelfInfoRows(readToChapter, author, bookShelf.chapterCount) >= 3) {
         ShelfItemFull(
             coverUrl = coverUrl,
             coverDescription = coverDescription,
@@ -539,7 +492,12 @@ private fun BookShelfListPreview() {
     AppPreview {
         BookShelfList(
             listState = rememberLazyListState(),
-            books = sampleShelfBooks(3) + sampleShelfBook(index = 4, durChapter = 0),
+            books = (sampleShelfBooks(3) + sampleShelfBook(index = 4, durChapter = 0)).map { book ->
+                BookShelfSummary(
+                    book.noteUrl, book.entryId, book.bookInfo?.name, book.bookInfo?.author, book.bookInfo?.coverUrl,
+                    book.durChapter, book.chapterList.size, book.chapterList.getOrNull(book.durChapter)?.durChapterName,
+                )
+            },
             parsing = listOf(ParsingBook(id = "parsing-1", title = "雾都手记")),
             onItemClick = {},
             onItemLongClick = {},

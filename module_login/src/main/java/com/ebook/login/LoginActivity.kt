@@ -19,7 +19,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -35,86 +34,61 @@ import androidx.compose.ui.tooling.preview.PreviewParameter
 import androidx.compose.ui.tooling.preview.PreviewParameterProvider
 import androidx.compose.ui.unit.dp
 import com.ebook.common.event.KeyCode
+import com.ebook.common.interceptor.interceptedRoute
 import com.ebook.common.ui.preview.AppPreview
+import com.ebook.login.mvvm.viewmodel.LoginEffect
+import com.ebook.login.mvvm.viewmodel.LoginIntent
+import com.ebook.login.mvvm.viewmodel.LoginState
 import com.ebook.login.mvvm.viewmodel.LoginViewModel
+import com.therouter.TheRouter
 import com.therouter.router.Route
-import com.xrn1997.common.mvvm.compose.BaseMvvmActivity
+import com.xrn1997.common.mvi.compose.BaseMviComposeActivity
 import dagger.hilt.android.AndroidEntryPoint
 
-/**
- * 登录页：标准 M3 表单页（邮箱 + 密码；邮箱为登录主标识）。
- *
- * 历史上本页使用固定品牌背景图 + inverse 语义色对；认证域 UI 统一改造时改为
- * 与应用主体一致的标准风格——background 底色 + OutlinedTextField + 语义色，
- * 深浅色模式随主题自动适配。
- *
- * 本页 [enableToolbar] 关闭、[enableFitsSystemWindows] 关闭（内容延伸至状态栏，
- * 由内容自行 [statusBarsPadding] 避让），品牌标题区取代顶栏。
- *
- * 分层：本页是**有状态外壳**，只负责三件事——表单编辑态、intent 预填的落点、跨页跳转；
- * 排版全在 [LoginScreen] 那个无状态根里（参数只有值与回调），于是它能被预览、
- * 也能被 `LoginScreensRenderTest` 在 JVM 上组合。
- */
 @AndroidEntryPoint
 @Route(path = KeyCode.Login.LOGIN_PATH)
-class LoginActivity : BaseMvvmActivity<LoginViewModel>() {
+class LoginActivity : BaseMviComposeActivity<LoginState, LoginIntent, LoginEffect, LoginViewModel>() {
     override val viewModel: LoginViewModel by viewModels()
 
-    /**
-     * 登录页是 singleTask：已存在实例时新 intent 经 onNewIntent 投递，
-     * 而 PageContent 的初始 LaunchedEffect 不会重跑——用状态触发重组，
-     * 否则注册成功等场景携带的预填参数（如 email）无法被消费。
-     */
-    private var prefillEmail by mutableStateOf("")
+    // singleTask 会复用登录页。即使回填同一邮箱，新请求也必须清空上一份密码。
+    private var newRequest by mutableStateOf<Intent?>(null)
 
-    /**
-     * 禁止显示Toolbar，默认为true
-     */
-    override fun enableToolbar(): Boolean {
-        return false
+    override fun enableToolbar() = false
+    override fun enableFitsSystemWindows() = false
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        newRequest = intent
     }
 
-    /**
-     * 外壳：`email`/`password` 仍是本页的 `remember` 编辑态，两个 [LaunchedEffect] 的写入点
-     * 也留在这里（`viewModel.bundle = intent.extras` 这一句必须和预填同一个时机发生，
-     * 挪进无状态根就等于让排版层去读 Activity）。值与回调整体下传 [LoginScreen]。
-     */
     @Composable
-    override fun PageContent() {
-        // 状态管理
-        var email by remember { mutableStateOf("") }
-        var password by remember { mutableStateOf("") }
-        LaunchedEffect(Unit) {
-            email = intent.getStringExtra("email").orEmpty()
-            viewModel.bundle = intent.extras
-        }
-        // singleTask 复用实例时的预填通道（见 prefillEmail 注释）
-        LaunchedEffect(prefillEmail) {
-            if (prefillEmail.isNotEmpty()) {
-                email = prefillEmail
-                viewModel.bundle = intent.extras
-            }
-        }
+    override fun PageContent(state: LoginState) {
+        val request = newRequest ?: intent
+        var email by remember(request) { mutableStateOf(request.getStringExtra("email").orEmpty()) }
+        var password by remember(request) { mutableStateOf("") }
         LoginScreen(
             email = email,
             password = password,
             onEmailChange = { email = it },
             onPasswordChange = { password = it },
-            onLogin = { viewModel.login(email, password) },
+            onLogin = { viewModel.dispatch(LoginIntent.Login(email, password)) },
             onRegisterClick = { toRegisterActivity() },
             onForgetPwdClick = { toForgetPwdActivity() },
         )
     }
 
-    override fun enableFitsSystemWindows(): Boolean {
-        return false
-    }
-
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        prefillEmail = intent.getStringExtra("email").orEmpty()
+    override suspend fun handleEffect(effect: LoginEffect) {
+        when (effect) {
+            is LoginEffect.ShowToast -> showToast(effect.text)
+            LoginEffect.SignedIn -> {
+                showToast(getString(R.string.login_success))
+                val target = intent.interceptedRoute() ?: TheRouter.build(KeyCode.Main.MAIN_PATH)
+                    .withFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                target.navigation(this)
+                finish()
+            }
+        }
     }
 
     private fun toRegisterActivity() {
@@ -126,25 +100,6 @@ class LoginActivity : BaseMvvmActivity<LoginViewModel>() {
     }
 }
 
-/**
- * 登录表单（**无状态根**）：品牌标题区 + 邮箱 / 密码 + 主操作 + 两个次级入口。
- *
- * 形参只有不可变状态与回调，不接 ViewModel / Activity / Context——`@Preview` 只能标注无参
- * Composable、设计期不经 Hilt，因此屏幕必须收成这一层才能被预览（约定见 docs/architecture.md「无状态根与预览」）。
- *
- * 没有「校验错误文本 / 提交中禁用」这类入参可传，是本页的事实而不是遗漏：非空校验、
- * 账号密码正确性都由 ViewModel 判定后经 `sendToast` 提示（客户端不做假语义校验），
- * 提交在途走基类消费 `BaseViewModel.uiState` 的 loading 覆盖层。把 `isSubmitting` 传进来
- * 去禁用按钮会改行为（原本靠 VM 的 `isLoggingIn` 防重复点击），故不传。
- *
- * @param email 邮箱输入值（登录主标识；注册/重置成功跳回本页时由路由参数预填）
- * @param password 密码输入值
- * @param onEmailChange 邮箱输入变更
- * @param onPasswordChange 密码输入变更，超过 64 位不回调（与服务端约束一致）
- * @param onLogin 点击「登　录」
- * @param onRegisterClick 点击「注册」
- * @param onForgetPwdClick 点击「忘记密码」
- */
 @Composable
 fun LoginScreen(
     email: String,

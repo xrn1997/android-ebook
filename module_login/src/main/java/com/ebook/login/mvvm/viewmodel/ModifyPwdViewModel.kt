@@ -1,157 +1,135 @@
 package com.ebook.login.mvvm.viewmodel
 
-import android.text.TextUtils
+import androidx.annotation.StringRes
 import androidx.lifecycle.viewModelScope
+import com.ebook.api.auth.SessionVersion
 import com.ebook.common.domain.UserSessionManager
-import com.ebook.common.event.KeyCode
 import com.ebook.common.util.reportFailure
-import com.ebook.login.ModifyPwdActivity
 import com.ebook.login.R
 import com.ebook.login.repository.UserRepository
-import com.therouter.TheRouter.build
-import com.xrn1997.common.BaseApplication.Companion.context
-import com.xrn1997.common.mvvm.viewmodel.BaseViewModel
-import com.xrn1997.common.util.Logger
+import com.xrn1997.common.mvi.MviViewModel
+import com.xrn1997.common.mvi.Overlay
+import com.xrn1997.common.mvi.OverlayState
+import com.xrn1997.common.mvi.UiEffect
+import com.xrn1997.common.mvi.UiIntent
+import com.xrn1997.common.mvi.UiText
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import javax.inject.Inject
+import kotlin.coroutines.EmptyCoroutineContext
 
-/**
- * 密码管理 ViewModel：承载双路径（已登录改密 / 忘记密码重置）。
- *
- * - 忘记密码路径：[sendForgotCode] 按邮箱发码 → [toResetPage] 携 email+验证码进入
- *   [ModifyPwdActivity] 的 RESET 模式 → [reset] 由服务端校验验证码并重置；
- * - 已登录改密路径：[modify] 携旧密码调改密端点（旧密码由服务端校验，A0210）。
- *
- * 页间跳转一律 TheRouter 同步直跳，不走「sendFinish + sendNavigate」事件组合
- * （事件先后消费顺序曾导致导航丢失）。
- */
+/** 密码管理页（验证身份 / 修改重置密码）共用状态。 */
+data class ModifyPwdState(
+    val codeCountdown: Int = 0,
+    override val overlay: Overlay = Overlay.None,
+) : OverlayState
+
+/** 密码管理页用户意图。 */
+sealed interface ModifyPwdIntent : UiIntent {
+    data class SendForgotCode(val email: String) : ModifyPwdIntent
+    data class ToResetPage(val email: String, val code: String) : ModifyPwdIntent
+    data class Modify(val oldPwd: String, val newPwd: String, val confirmPwd: String) : ModifyPwdIntent
+    data class Reset(
+        val email: String,
+        val code: String,
+        val newPwd: String,
+        val confirmPwd: String,
+    ) : ModifyPwdIntent
+}
+
+/** 密码管理页一次性副作用。 */
+sealed interface ModifyPwdEffect : UiEffect {
+    data class ShowToast(val text: UiText) : ModifyPwdEffect
+    data class NavigateToReset(val email: String, val code: String) : ModifyPwdEffect
+    data class NavigateToLogin(val email: String? = null) : ModifyPwdEffect
+    data object Finish : ModifyPwdEffect
+}
+
 @HiltViewModel
 class ModifyPwdViewModel @Inject constructor(
     private val userRepository: UserRepository,
-    private val userSessionManager: UserSessionManager
-) : BaseViewModel<UserRepository>(userRepository) {
+    private val userSessionManager: UserSessionManager,
+) : MviViewModel<ModifyPwdState, ModifyPwdIntent, ModifyPwdEffect>(ModifyPwdState()) {
 
-    /** 发码倒计时的共享实现（60 秒频控口径见 [CodeResendCountdown]） */
-    private val codeResendCountdown = CodeResendCountdown()
+    private val countdown = CodeResendCountdown { seconds -> setState { copy(codeCountdown = seconds) } }
+    private val formSession = userSessionManager.currentUser.value?.session
 
-    /**
-     * 发码倒计时秒数（0 = 可再次发码）。
-     *
-     * 与服务端发码端点的 60 秒频控对齐：倒计时期间禁用「获取验证码」，
-     * 避免客户端连点触发 A0241（尝试超限）报错。
-     */
-    val codeCountdown: StateFlow<Int> = codeResendCountdown.seconds
+    override fun handleIntent(intent: ModifyPwdIntent) {
+        if (currentState.overlay == Overlay.Loading) return
+        when (intent) {
+            is ModifyPwdIntent.SendForgotCode -> sendForgotCode(intent.email)
+            is ModifyPwdIntent.ToResetPage -> toResetPage(intent.email, intent.code)
+            is ModifyPwdIntent.Modify -> modify(intent.oldPwd, intent.newPwd, intent.confirmPwd)
+            is ModifyPwdIntent.Reset -> reset(intent.email, intent.code, intent.newPwd, intent.confirmPwd)
+        }
+    }
 
-    /**
-     * 忘记密码发码：纯邮箱入参，服务端发 6 位验证码邮件（频控命中返回 A0241）。
-     * 仅在请求成功后启动倒计时：失败（邮箱为空/网络错误等）不锁按钮，用户可立即重试。
-     */
-    fun sendForgotCode(email: String) {
-        if (TextUtils.isEmpty(email)) {
-            sendToast(context.getString(R.string.email_empty))
+    private fun sendForgotCode(email: String) {
+        if (currentState.codeCountdown > 0) return
+        if (email.isBlank()) return toast(R.string.email_empty)
+        submit(request = { userRepository.sendForgotPasswordCode(email.trim()) }) {
+            countdown.start(viewModelScope)
+            toast(R.string.code_sent)
+        }
+    }
+
+    private fun toResetPage(email: String, code: String) {
+        if (email.isBlank()) return toast(R.string.email_empty)
+        if (code.trim().length != 6) return toast(R.string.verify_code_invalid)
+        sendEffect(ModifyPwdEffect.NavigateToReset(email.trim(), code.trim()))
+    }
+
+    private fun modify(oldPwd: String, newPwd: String, confirmPwd: String) {
+        if (oldPwd.isEmpty()) return toast(R.string.pwd_incomplete)
+        if (!validPassword(newPwd, confirmPwd)) return
+        val owner = formSession
+        if (owner == null || !userSessionManager.version.sameSession(owner)) {
+            sendEffect(ModifyPwdEffect.Finish)
             return
         }
-        viewModelScope.launch {
-            val result = userRepository.sendForgotPasswordCode(email)
-            result.onSuccess {
-                sendToast(context.getString(R.string.code_sent))
-                startResendCountdown()
-            }.onFailure { exception ->
-                reportFailure(exception)
+        submit(owner, { userRepository.modifyPwd(oldPwd, newPwd) }) {
+            if (!userSessionManager.endSession(owner)) return@submit
+            toast(R.string.modify_success)
+            sendEffect(ModifyPwdEffect.NavigateToLogin())
+            sendEffect(ModifyPwdEffect.Finish)
+        }
+    }
+
+    private fun reset(email: String, code: String, newPwd: String, confirmPwd: String) {
+        if (!validPassword(newPwd, confirmPwd)) return
+        submit(request = { userRepository.resetPassword(email, code, newPwd) }) {
+            toast(R.string.pwd_reset_success)
+            sendEffect(ModifyPwdEffect.NavigateToLogin(email))
+            sendEffect(ModifyPwdEffect.Finish)
+        }
+    }
+
+    private fun validPassword(password: String, confirmation: String): Boolean {
+        when {
+            password.isEmpty() || confirmation.isEmpty() -> toast(R.string.pwd_incomplete)
+            password != confirmation -> toast(R.string.pwd_mismatch)
+            else -> return true
+        }
+        return false
+    }
+
+    private fun submit(
+        owner: SessionVersion? = null,
+        request: suspend () -> Result<Unit>,
+        success: suspend () -> Unit,
+    ) {
+        setState { copy(overlay = Overlay.Loading) }
+        viewModelScope.launch(owner ?: EmptyCoroutineContext) {
+            try {
+                if (owner != null && !userSessionManager.version.sameSession(owner)) return@launch
+                request().onSuccess { success() }.onFailure { error ->
+                    reportFailure(TAG, error) { sendEffect(ModifyPwdEffect.ShowToast(UiText.Raw(it))) }
+                }
+            } finally {
+                setState { copy(overlay = Overlay.None) }
             }
         }
     }
 
-    /**
-     * 启动 60 秒重发倒计时（秒级递减，归零后按钮恢复可点）。
-     * 倒计时驻留 ViewModel 而非 Compose 局部状态：配置变更（旋转）不丢倒计时进度。
-     */
-    private fun startResendCountdown() = codeResendCountdown.start(viewModelScope)
-
-    /**
-     * 携邮箱与验证码进入改密页 RESET 模式。
-     *
-     * 客户端只校验填写完整性；验证码正确性由服务端在 [reset] 时校验，
-     * 避免本地校验与服务端状态（过期/次数）脱节。
-     */
-    fun toResetPage(email: String, code: String) {
-        if (TextUtils.isEmpty(email)) {
-            sendToast(context.getString(R.string.email_empty))
-            return
-        }
-        if (code.trim().length != 6) {
-            sendToast(context.getString(R.string.verify_code_invalid))
-            return
-        }
-        Logger.d(TAG, "toResetPage: email:$email")
-        build(KeyCode.Login.MODIFY_PWD_PATH)
-            .withString(ModifyPwdActivity.EXTRA_MODE, ModifyPwdActivity.MODE_RESET)
-            .withString(ModifyPwdActivity.EXTRA_EMAIL, email)
-            .withString(ModifyPwdActivity.EXTRA_CODE, code.trim())
-            .navigation()
-    }
-
-    /**
-     * 已登录改密：旧密码由服务端校验（A0210 旧密码错误）。
-     * 改密成功即视为会话失效：清会话并回登录页（服务端改密已使该用户全部 token 失效）。
-     *
-     * [UserSessionManager.endSession] 是清会话的挂起出口（线程/取消/失败日志契约收在接口，
-     * ADR-0056），内部单点经 `clearSession` 一次覆盖用户会话的三处镜像
-     * （`user_session` SP、`spUtils` 兼容键、ProfileRepository 进程内身份流），
-     * 故此处不得再补调资料侧的清理方法。
-     */
-    fun modify(oldPwd: String, newPwd: String, confirmPwd: String) {
-        if (oldPwd.isEmpty() || newPwd.isEmpty() || confirmPwd.isEmpty()) {
-            sendToast(context.getString(R.string.pwd_incomplete))
-            return
-        }
-        if (newPwd != confirmPwd) { //两次密码不一致
-            sendToast(context.getString(R.string.pwd_mismatch))
-            return
-        }
-        // 日志不输出密码，避免敏感信息进入 logcat（release 裁剪之前的残留风险）
-        Logger.d(TAG, "modify: 已登录改密")
-        viewModelScope.launch {
-            val result = userRepository.modifyPwd(oldPwd, newPwd)
-            result.onSuccess {
-                sendToast(context.getString(R.string.modify_success))
-                // 清会话单点收口：token + isLoggedIn + 三处镜像，见方法 KDoc。
-                userSessionManager.endSession()
-                build(KeyCode.Login.LOGIN_PATH)
-                    .navigation()
-                sendFinish()
-            }.onFailure { exception ->
-                reportFailure(exception)
-            }
-        }
-    }
-
-    /**
-     * 忘记密码重置：邮箱 + 验证码 + 新密码（验证码由服务端校验，A0132/A0241）。
-     * 重置成功后引导用户主动登录（预填邮箱）。
-     */
-    fun reset(email: String, code: String, newPwd: String, confirmPwd: String) {
-        if (newPwd.isEmpty() || confirmPwd.isEmpty()) {
-            sendToast(context.getString(R.string.pwd_incomplete))
-            return
-        }
-        if (newPwd != confirmPwd) { //两次密码不一致
-            sendToast(context.getString(R.string.pwd_mismatch))
-            return
-        }
-        viewModelScope.launch {
-            val result = userRepository.resetPassword(email, code, newPwd)
-            result.onSuccess {
-                sendToast(context.getString(R.string.pwd_reset_success))
-                build(KeyCode.Login.LOGIN_PATH)
-                    .withString("email", email)
-                    .navigation()
-                sendFinish()
-            }.onFailure { exception ->
-                reportFailure(exception)
-            }
-        }
-    }
+    private fun toast(@StringRes text: Int) = sendEffect(ModifyPwdEffect.ShowToast(UiText.Res(text)))
 }

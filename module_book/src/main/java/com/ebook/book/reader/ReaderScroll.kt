@@ -14,13 +14,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -39,6 +39,22 @@ import androidx.compose.ui.unit.sp
 import com.ebook.book.R
 import kotlin.math.abs
 
+private data class VisiblePosition(val index: Int, val key: Any, val previousFullyVisible: Boolean)
+
+/** 块高取整行实测值。滚到底时上一块可能仍露出几像素，此时按完整显示的末块定位。 */
+private fun LazyListState.visiblePosition(): VisiblePosition? {
+    val layout = layoutInfo
+    val visible = layout.visibleItemsInfo
+    val first = visible.firstOrNull() ?: return null
+    val last = visible.last()
+    val atEnd = !canScrollForward && canScrollBackward && last.index == layout.totalItemsCount - 1 &&
+        last.offset >= layout.viewportStartOffset && last.offset + last.size <= layout.viewportEndOffset
+    val item = if (atEnd) last else first
+    val previousFullyVisible = atEnd && visible.size > 1 &&
+        visible[visible.lastIndex - 1].offset >= layout.viewportStartOffset
+    return VisiblePosition(item.index, item.key, previousFullyVisible)
+}
+
 /**
  * 上下滚屏容器（与 [ReaderPager] 并列的另一种承载方式）。
  *
@@ -55,7 +71,7 @@ import kotlin.math.abs
  * 块高由 [blockHeightPx] 给定（排版实测，见 [ReaderTypesetter.measureBlock]），
  * 每块恰好一屏、块与块精确无缝拼接。
  *
- * @param onViewportSizeChanged 视口宽高回调（喂 `ReadBookActivity.rePaginate` 测算一屏几行）
+ * @param onViewportSizeChanged 视口宽高回调
  * @param onCenterTap 点击中间三分之一区域唤出菜单（与翻页模式同一分区口径）
  */
 @Composable
@@ -72,32 +88,51 @@ internal fun ReaderScroll(
     modifier: Modifier = Modifier,
 ) {
     val listState = rememberLazyListState()
+    if (controller.resizing) LaunchedEffect(controller) {
+        while (controller.resizing) withFrameNanos { controller.resizeAboveAnchor() }
+    }
     val touchSlop = LocalViewConfiguration.current.touchSlop
     val itemCount = controller.itemCount
     val jump = controller.jump
 
+    fun reportVisible(position: VisiblePosition) {
+        // 上方插入新块后，旧布局的序号可能已指向另一项。
+        if (position.key == controller.itemKey(position.index)) {
+            controller.onScrolledToItem(position.index, position.previousFullyVisible)
+        }
+    }
+
     // 落点：跳章与冷启动恢复是瞬移，点击/按键滚一屏是动画滚动（连续列表里滚一屏
     // 就是滚到下一项，跨章也照样动画过去）。token 每次都变，故同一落点也能重复触发。
     //
-    // **本 effect 必须声明在下面「上报滚动位置」那个 effect 之前**：容器刚进入组合时
-    // LazyListState 是全新的、`firstVisibleItemIndex` 恒为 0，而 0 号项是「最早物化的那一章」
-    // 的标题（章段形如 [c-1, c, c+1]）。先落点、后上报，上报读到的就是落点之后的序号；
-    // 顺序反过来会先报 0 号项，把进度写成上一章章首——实测 progress 变成 [(0,0), (1,0)]，
-    // 随后才被纠正，而中间那一刻进程被杀就丢位置。回归由 ReaderScrollSeamlessTest 锁住。
-    LaunchedEffect(jump) {
+    // 先落点再观察可见项，避免新容器把第 0 项误报为已读。重排后即使序号和 key 都没变，
+    // 也要在瞬移完成后重新确认。动画期间的观测独立运行，手势打断动画不会停止上报。
+    LaunchedEffect(controller, jump) {
         val target = jump ?: return@LaunchedEffect
+        val index = controller.flatIndexOf(target.item)
+        if (index < 0) return@LaunchedEffect
         if (target.animate) {
-            listState.animateScrollToItem(target.itemIndex)
+            listState.animateScrollToItem(index)
         } else {
-            listState.scrollToItem(target.itemIndex)
+            listState.scrollToItem(index)
+            val visible = listState.visiblePosition() ?: return@LaunchedEffect
+            val titleWithLastBlock = target.item is ScrollItem.Title && visible.previousFullyVisible &&
+                visible.index == index + 1
+            if (visible.index == index || titleWithLastBlock) reportVisible(visible)
         }
     }
 
     // 滚动位置原样上报，换算成 (章, 块) 是控制器的事（章段在它手里）。
     // 锚点上方插入 item 时这个序号会整体平移，而 LazyColumn 已按 key 保住了画面，
     // 故控制器按语义值判「是否同一屏」，平移不会被误当成阅读推进。
-    val visibleIndex by remember { derivedStateOf { listState.firstVisibleItemIndex } }
-    LaunchedEffect(visibleIndex) { controller.onScrolledToItem(visibleIndex) }
+    LaunchedEffect(controller, listState) {
+        var previous: VisiblePosition? = null
+        snapshotFlow { listState.visiblePosition() to listState.isScrollInProgress }.collect { (visible, moving) ->
+            // 手势打断动画时首项可能始终没变，停止后仍要把导航目标校正到实际位置。
+            if (visible != null && (!moving || visible != previous)) reportVisible(visible)
+            previous = visible
+        }
+    }
 
     Column(
         modifier = modifier
@@ -146,7 +181,7 @@ internal fun ReaderScroll(
                 .fillMaxWidth()
                 .weight(1f)
                 // 视口尺寸**只在这里回报一次**。绝不能让块自己也回报：块高是由视口高
-                // 算出来的（measureBlock），块再把自己回报成"正文区高度"会让 rePaginate
+                // 算出来的（measureBlock），块再把自己回报成"正文区高度"会让分页器
                 // 拿块高当视口高、算出更少的行数、得到更矮的块——一路自我收缩到空。
                 .onSizeChanged { onViewportSizeChanged(it.width, it.height) }
         ) {
@@ -176,11 +211,12 @@ internal fun ReaderScroll(
                         is ScrollItem.Block -> {
                             // 画出来的块自己请求加载：fling 时 firstVisibleItemIndex 会跳过
                             // 中间块号，只靠预取覆盖不到（理由见 ReaderScrollController.ensureLoaded）
-                            LaunchedEffect(item) {
+                            val ui = controller.uiOf(item.chapterIndex, item.blockIndex)
+                            if (ui == ReaderPageUi.Loading) LaunchedEffect(item) {
                                 controller.ensureLoaded(item.chapterIndex, item.blockIndex)
                             }
                             ScrollBlock(
-                                ui = controller.uiOf(item.chapterIndex, item.blockIndex),
+                                ui = ui,
                                 textColor = textColor,
                                 textSizeSp = textSizeSp,
                                 lineHeight = lineHeight,

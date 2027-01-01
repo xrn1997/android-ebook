@@ -8,356 +8,147 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.os.Build
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
 import androidx.annotation.RequiresApi
+import androidx.annotation.StringRes
 import androidx.core.content.ContextCompat
 import com.xrn1997.common.util.Logger
 import com.xrn1997.common.util.ToastUtil
 import androidx.core.app.NotificationCompat
 import com.ebook.book.R
 import com.ebook.common.analyze.source.JsoupSourceReader
-import com.ebook.common.store.BookStore
-import com.ebook.common.store.ChapterContentCache
 import com.ebook.db.entity.DownloadChapterEntity
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
-/**
- * 离线下载前台服务：调度单章下载并维护 `download_chapter` 任务队列（正文抓取与落盘见
- * [DownloadRunner] / [JsoupSourceReader]）。
- *
- * 对外契约全部是 Intent（无 binder，[onBind] 返回 null）：
- * - 信号启动：[buildStartIntent]（空载；任务经 [DownloadRepository.startDownload] 先入 `download_chapter`
- *   库、本服务读库取篇，携带整份章节列表的旧链路已删——见 buildStartIntent 的 KDoc）
- * - 控制动作：[ACTION_PAUSE] / [ACTION_RESUME] / [ACTION_CANCEL]（通知按钮与下载管理页共用；
- *   这三条是**全局**动作。按书暂停不经 Intent——它是取篇时的队列策略，落在 `paused_book` 表，
- *   由 [DownloadRepository.getNextDownloadTask] 遍历时跳过，见 ADR-0036）
- * - 进度回传：[DownloadRepository.downloadState]（Service → UI）+ 常驻通知
- *
- * 为何不用命令总线：原 `DownloadCommand` SharedFlow 通道 replay=0，唯一订阅者就是本服务，
- * 服务未存活/被回收时命令静默丢失（任务不跑、按钮没反应）；Intent 由系统保证送达
- * （START_STICKY 重启后仍能按库中未完成任务续跑）。
- */
-@Suppress("unused")
+/** 队列持久化后才启动。服务处理前台生命周期和通知，命令串行化交给 DownloadCoordinator。 */
 @AndroidEntryPoint
 class DownloadService : Service() {
     @Inject lateinit var downloadRepository: DownloadRepository
     @Inject lateinit var jsoupSourceReader: JsoupSourceReader
-    @Inject lateinit var bookStore: BookStore
 
-    /**
-     * 正文内存缓存（进程级单例）。强制刷新重抓后必须失效它，见 [DownloadRunner]。
-     */
-    @Inject lateinit var contentCache: ChapterContentCache
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private lateinit var notifyManager: NotificationManager
+    private var notification: Job? = null
+    private var pausedWatcher: Job? = null
+    private var foreground = false
 
-    /**
-     * 单章执行器在首次使用时装配：Hilt 字段注入发生在 onStartCommand 之前，
-     * by lazy 保证读到的是已注入的三个字段。
-     */
-    private val downloadRunner by lazy {
-        DownloadRunner(
-            hasChapter = bookStore::hasChapter,
-            deleteChapter = bookStore::deleteChapter,
-            readChapter = jsoupSourceReader::readChapter,
+    private val coordinator by lazy {
+        val runner = DownloadRunner(
+            readChapter = jsoupSourceReader::readIfCurrent,
+            hasReadableCopy = jsoupSourceReader::hasReadableCopy,
+            isCurrent = downloadRepository::isCurrent,
             deleteTask = downloadRepository::deleteTask,
-            invalidateBook = contentCache::invalidateBook,
         )
-    }
-
-    /**
-     * 批次循环：取篇、跑章、跳过计数、章间隔与终态判定都归它。
-     *
-     * 同样 by lazy：Hilt 字段注入发生在 onStartCommand 之前，这里读到的是已注入的仓库与执行器。
-     */
-    private val downloadBatchLoop by lazy {
-        DownloadBatchLoop(
-            // 空 noteUrl 是脏行：旧路径按「取不到任务」处置，不把它当可跑任务
-            nextTask = { downloadRepository.getNextDownloadTask()?.takeIf { it.noteUrl.isNotEmpty() } },
-            runChapter = { task, isRunning -> downloadRunner.run(task, isRunning) },
+        val loop = DownloadBatchLoop(
+            nextTask = downloadRepository::getNextDownloadTask,
+            runChapter = runner::run,
             deleteOrphans = downloadRepository::deleteTasksOutsideShelf,
             countTasks = downloadRepository::countTasks,
             chapterIntervalMs = CHAPTER_INTERVAL_MS,
         )
+        DownloadCoordinator(serviceScope, loop, downloadRepository::clearAllTasks, ::progress, ::finishBatch)
     }
-    private lateinit var notifyManager: NotificationManager
-    private var isStartDownload = false
-    private var isInit = false
-
-    /**
-     * 前台化是否失败（AndroidManifest 声明了 dataSync 类型，配额用尽/后台启动被拒时 startForeground 会抛）。
-     *
-     * 仅用于“无携带任务”的自动续跑分支：没有前台态的下载服务既跑不久、又会被 START_STICKY
-     * 反复拉起刷同一异常，不如直接收尾并提示用户（见 [onStartCommand]）。
-     */
-    private var fgUnavailable = false
-    private var isDownloading = false
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     override fun onDestroy() {
-        super.onDestroy()
         serviceScope.cancel()
-        isInit = false
+        super.onDestroy()
     }
 
-    /**
-     * 前台服务时长配额超时回调（Android 15 / API 35 引入，对 targetSdk 35+ 生效；本项目 targetSdk 37）。
-     *
-     * 本服务在 manifest 里声明为 `foregroundServiceType="dataSync"`（见 module_book/src/main/AndroidManifest.xml），
-     * 系统只允许 dataSync 前台服务在任意 24 小时内累计运行 6 小时——整本书逐章抓取（每章之间还刻意
-     * 间隔 800ms）很容易撞上。到点时系统**先摘掉前台态**再回调本方法，并且只留数秒钟让服务自行退出；
-     * 没有及时 `stopSelf()` 会被记
-     * `RemoteServiceException: A foreground service of type dataSync did not stop within its timeout`，
-     * 现象就是"下载跑到后段整个应用闪退"。
-     *
-     * 所以方法体内只做"数秒内必定完成"的收尾，禁止任何挂起/IO 操作：
-     * - 关掉 [isStartDownload]/[isDownloading]，让按章推进的循环在下一个检查点就地停住；
-     * - 不动 `download_chapter` 队列：表里本就只存未完成任务，用户把应用切回前台（这会重置 24h 配额）
-     *   后从下载管理页或通知「继续」即可续跑；
-     * - 状态改走 [DownloadRepository.tryEmitState] 同步写入 replay 缓冲：收尾路径不依赖协程
-     *   调度与消息队列顺序（`serviceScope` 虽为 Main、launch 块实际能先于 onDestroy 执行，
-     *   但此处不赌这个顺序），状态必在 stopSelf 前落入 replay；
-     * - 提示以通知为主：超时多发生在应用已退到后台之后，Toast 用户根本看不到。
-     */
     @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)
     override fun onTimeout(startId: Int, fgsType: Int) {
-        Logger.w(TAG, "前台服务时长配额用尽（fgsType=$fgsType, startId=$startId），停止下载并保留任务")
-        isStartDownload = false
-        isDownloading = false
+        serviceScope.cancel()
         downloadRepository.tryEmitState(DownloadState.Paused)
-        postAttentionNotification(getString(R.string.notification_fgs_timeout_text))
+        postResult(R.string.offline_download, getString(R.string.notification_fgs_timeout_text))
         stopSelf()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (!isInit) {
-            isInit = true
+        if (!foreground) {
             notifyManager = getSystemService(NotificationManager::class.java)
-
-            // 前台化初始化：通道 + 驻留通知 + startForeground。
-            // 设备侧包归属缓存错乱（"Package xxx is not owned by uid"）时通知类 API 可能抛
-            // SecurityException；此处兜底不让初始化失败阻断任务接入——前台化失败时系统可能
-            // 后续回收服务，但优于在 onStartCommand 直接崩溃（任务彻底丢失）
             try {
                 createNotificationChannels()
-                // 必须同步 startForeground：startForegroundService 拉起后 5s 内必须交出前台通知；
-                // 剩余数传 null（不额外查库），第一条进度通知紧随其后覆盖文案
                 startForeground(
                     ONGOING_NOTIFY_ID,
-                    buildOngoingNotification(
-                        getString(R.string.notification_preparing),
-                        remaining = null,
-                        paused = false
-                    )
+                    buildOngoingNotification(getString(R.string.notification_preparing), null, false),
                 )
-            } catch (e: Throwable) {
-                // 通知不可用并不走这里（Android 13+ 未授权时 notify 被静默丢弃、startForeground 仍成功），
-                // 能走到这里基本就是“没法前台化”：记下该标记，让自动续跑分支知道再跑也没有意义
-                fgUnavailable = true
-                Logger.e(TAG, "前台服务初始化失败（本次不再自动续跑）: ", e)
-            }
-        }
-
-        // 控制动作（通知按钮 / 书架弹窗按钮）经 Intent action 直达：原命令通道是 replay=0 的
-        // SharedFlow，服务被回收后无订阅者，命令静默丢失（按钮"点了没反应"）
-        when (intent?.action) {
-            ACTION_PAUSE -> {
-                pauseDownload()
-                return START_STICKY
-            }
-            ACTION_RESUME -> {
-                // 已在跑则不重复 startDownload：toDownload 会重置 isDownloading 并再取一次任务，
-                // 同一章节可能被并发抓取
-                if (!isStartDownload) startDownload()
-                return START_STICKY
-            }
-            ACTION_CANCEL -> {
-                cancelDownload()
-                return START_STICKY
-            }
-        }
-
-        // 启动 Intent 是空载信号（不再携带章节列表，见 DownloadRepository.startDownload 与 buildStartIntent）：
-        // 任务先入库、服务从库取篇——冷启动/START_STICKY 重启/通知续跑统一走这条读库续跑分支。
-        if (!isStartDownload && !isDownloading) {
-            // 无任务则收尾退出，避免前台服务空转；弹窗/通知上的"继续"按钮另走上方 ACTION_RESUME 分支
-            if (fgUnavailable) {
-                // 前台态拿不到（dataSync 配额用尽、后台启动被拒、或通知链路异常）：以普通后台服务
-                // 续跑既跑不久、又会被系统反复重启刷同一异常，故直接收尾并留一条可点回应用的提示。
-                // 回 START_NOT_STICKY：配额/可见性未恢复前，让系统别重建这个注定空转的服务，
-                // 任务仍在库里，用户回到前台重试即可
-                Logger.w(TAG, "前台态不可用，跳过自动续跑（任务保留）")
-                postAttentionNotification(getString(R.string.notification_fgs_timeout_text))
-                // 与 onTimeout 同一写法：tryEmitState 同步落 replay，不赌 serviceScope 调度顺序
+                foreground = true
+            } catch (e: Exception) {
+                Logger.e(TAG, "下载无法进入前台，队列已保留", e)
                 downloadRepository.tryEmitState(DownloadState.Paused)
-                stopService(Intent(application, DownloadService::class.java))
+                postResult(R.string.offline_download, getString(R.string.download_start_restricted))
+                stopSelfResult(startId)
                 return START_NOT_STICKY
             }
-            serviceScope.launch {
-                try {
-                    val next = downloadRepository.getNextDownloadTask()
-                    if (next != null && next.noteUrl.isNotEmpty()) {
-                        isStartDownload = true
-                        toDownload()
-                    } else {
-                        // 无任务：静默退出（不能走 finishDownload，其"下载全部完成"提示仅限真正跑完任务）
-                        stopService(Intent(application, DownloadService::class.java))
-                    }
-                } catch (e: Throwable) {
-                    Logger.e(TAG, "onError: ", e)
-                }
-            }
         }
+        pausedWatcher?.cancel()
+        pausedWatcher = null
+        val command = when (intent?.action) {
+            ACTION_PAUSE -> DownloadCommand.Pause
+            ACTION_CANCEL -> DownloadCommand.Cancel
+            else -> DownloadCommand.Start
+        }
+        coordinator.submit(startId, command)
         return START_STICKY
     }
 
-    override fun onBind(intent: Intent): IBinder? {
-        return null
-    }
+    override fun onBind(intent: Intent): IBinder? = null
 
-    /**
-     * 驱动一批下载：循环与终态判定归 [DownloadBatchLoop]，本类只按结局做收尾。
-     *
-     * 三种结局的收尾动作不同（见 [BatchEnd]）：跑空发完成通知并停服；只剩暂停书的任务时
-     * 转入暂停态并静默停服（不发「全部下载完成」，暂停书的任务没下完，那是误报）；被用户
-     * 暂停或 runner 打断则保持服务常驻、改写通知，等 ACTION_RESUME 续跑。
-     * 停服路径不赌协程调度：tryEmitState 同步落 replay（与 onTimeout 同写法）。
-     */
-    private fun toDownload() {
-        isDownloading = true
-        if (!isStartDownload) {
-            isPause()
-            return
-        }
-        serviceScope.launch {
-            try {
-                val end = downloadBatchLoop.run(
-                    isRunning = { isStartDownload },
-                    onChapterStart = ::isProgress,
-                )
-                isDownloading = false
-                when (end) {
-                    BatchEnd.Finished -> finishDownload()
-
-                    BatchEnd.PausedRemaining -> {
-                        downloadRepository.tryEmitState(DownloadState.Paused)
-                        stopService(Intent(application, DownloadService::class.java))
-                    }
-
-                    BatchEnd.Interrupted -> {
-                        // 可能是队列写失败导致的停摆（此时 isStartDownload 仍为 true）；
-                        // pauseDownload() 置 false 并改写通知，才能让 ACTION_RESUME 重新拉起，
-                        // 而不是留下一条「正在下载」却不再有下一章调度的常驻通知
-                        pauseDownload()
-                        isPause()
-                    }
-                }
-            } catch (e: CancellationException) {
-                // 服务销毁/作用域取消：原样上抛，不能记成一次失败
-                throw e
-            } catch (e: Throwable) {
-                // 循环/依赖里逃出的意外异常：不能只记日志就撒手——isStartDownload 仍为 true 时
-                // 通知会停在「正在下载」而再也没有下一章调度（流水线静默死亡）。按旧 downloading
-                // 的处置停在暂停态：保留任务，用户可续跑或取消。
-                Logger.e(TAG, "下载循环异常，停在暂停态: ", e)
-                isDownloading = false
-                pauseDownload()
-                isPause()
-            }
-        }
-    }
-
-    /** 恢复/开始下载（仅供 [ACTION_RESUME] 分支调用：对外契约统一为 Intent action） */
-    private fun startDownload() {
-        isStartDownload = true
-        toDownload()
-    }
-
-    /** 暂停当前批次（任务保留）：供 [ACTION_PAUSE] 与 runner 返回 [DownloadOutcome.Paused] 的分支调用 */
-    private fun pauseDownload() {
-        isStartDownload = false
-        // 不能 cancelAll：那会把前台服务常驻通知一并清掉——服务还活着（暂停态）但用户
-        // 以为任务没了。这里只把常驻通知改写为"已暂停"。
+    private fun progress(task: DownloadChapterEntity) {
+        pausedWatcher?.cancel()
+        pausedWatcher = null
+        downloadRepository.tryEmitState(DownloadState.Progress(task))
         updateOngoingNotification(
-            getString(R.string.notification_paused_text),
-            paused = true
+            getString(R.string.notification_progress_format, task.bookName, task.durChapterName),
+            paused = false,
         )
     }
 
-    /** 清空队列并收尾退出，供 [ACTION_CANCEL] 分支调用 */
-    private fun cancelDownload() {
-        isStartDownload = false
-        // 终态走 tryEmitState 同步落 replay（与 finishDownload、前台态不可用分支同一写法）：
-        // 不依赖协程调度，界面立刻收 Finished、通知即刻撤下，不用等 DB 清队耗时
-        downloadRepository.tryEmitState(DownloadState.Finished)
-        // 只撤常驻通知（不用 cancelAll）：保留同时存在于其它 id 上的结果通知
-        cancelOngoingNotify()
-        serviceScope.launch {
-            try {
-                downloadRepository.clearAllTasks()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                // 清队失败不阻断停服（取消意图优先），但必须留痕：否则残留任务会在下次批次里
-                // 复活已取消的书，且无日志无从排查
-                Logger.w(TAG, "取消下载清空队列失败，任务可能残留", e)
-            }
-            // stopService 必须跟在清队之后（同一协程内）：onDestroy → serviceScope.cancel
-            // 是清队协程唯一的取消源，停服先发出会让清队被吞 → 取消的书复活
-            stopService(Intent(application, DownloadService::class.java))
+    private fun finishBatch(result: DownloadResult) {
+        notification?.cancel()
+        pausedWatcher?.cancel()
+        pausedWatcher = null
+        val finished = result.end == BatchEnd.Finished
+        if (result.end == BatchEnd.Interrupted) {
+            updateOngoingNotification(getString(R.string.notification_paused_text), paused = true)
+            watchPausedQueue(result.startId)
+        } else if (!stopSelfResult(result.startId)) return
+        downloadRepository.tryEmitState(if (finished) DownloadState.Finished else DownloadState.Paused)
+        val message = when {
+            result.retained > 0 && result.skipped > 0 ->
+                getString(R.string.download_kept_format, result.retained, result.skipped)
+            result.retained > 0 ->
+                getString(R.string.download_kept_only_format, result.retained)
+            result.skipped > 0 -> getString(R.string.download_finished_with_skipped_format, result.skipped)
+            finished && result.worked -> getString(R.string.download_all_complete)
+            else -> return
         }
+        val title = if (finished && result.skipped + result.retained == 0) {
+            R.string.notification_done_title
+        } else {
+            R.string.offline_download
+        }
+        postResult(title, message)
+        ToastUtil.showShort(applicationContext, message)
     }
 
-    /**
-     * 暂停收尾：只判当前队列状态并广播，不停服（用户还会继续）。
-     *
-     * 终态判定归 [DownloadBatchLoop.terminalState]：取不到可跑任务但表里仍有任务时是
-     * 「已暂停」而不是「已完成」（ADR-0036）。
-     */
-    private fun isPause() {
-        isDownloading = false
-        serviceScope.launch {
-            try {
-                val end = downloadBatchLoop.terminalState()
-                downloadRepository.emitState(
-                    if (end == BatchEnd.Finished) DownloadState.Finished else DownloadState.Paused
-                )
-            } catch (e: Throwable) {
-                Logger.e(TAG, "onError: ", e)
+    /** 暂停期间用户在下载中心取消或删除全部书籍后，自动退出前台服务释放配额。 */
+    private fun watchPausedQueue(startId: Int) {
+        pausedWatcher = serviceScope.launch {
+            downloadRepository.observeRemainingCount().first { it == 0 }
+            if (downloadRepository.countTasks() == 0 && stopSelfResult(startId)) {
+                downloadRepository.tryEmitState(DownloadState.Finished)
             }
         }
     }
-
-    /**
-     * 每章开抓时推进度：回传 UI 状态 + 刷新常驻通知。
-     *
-     * 两者都不得抛回调用链：[isProgress] 由 [DownloadBatchLoop.run] 的 `onChapterStart` 同步调用，
-     * 原实现里通知异常会沿 downloading → toDownload 的 catch 吞掉并置 isDownloading=false，
-     * **整条下载流水线静默死亡**（后续章节不下载、也不再发 Progress）；
-     * 现收敛到 [updateOngoingNotification] 内部整体兜底。
-     */
-    private fun isProgress(downloadChapter: DownloadChapterEntity) {
-        serviceScope.launch {
-            downloadRepository.emitState(DownloadState.Progress(downloadChapter))
-        }
-        updateOngoingNotification(
-            getString(
-                R.string.notification_progress_format,
-                downloadChapter.bookName,
-                downloadChapter.durChapterName
-            ),
-            paused = false
-        )
-    }
-
-    // ---------------- 通知 ----------------
 
     /**
      * 创建下载通知通道，并清理历史通道。
@@ -423,10 +214,11 @@ class DownloadService : Service() {
      *
      * 通知不可用时（Android 13+ 未授予 POST_NOTIFICATIONS，或用户关了开关）直接跳过：
      * 此时 notify 会被系统静默丢弃，而前台服务本身不受影响——**下载不得因为通知发不出去而停摆**。
-     * 查库与发送整体兜底，异常一律不回抛（调用链在同步下载循环上，见 [isProgress]）。
+     * 查库与发送整体兜底，异常一律不回抛（调用链在同步下载循环上，见 [progress]）。
      */
     private fun updateOngoingNotification(contentText: String, paused: Boolean) {
-        serviceScope.launch {
+        notification?.cancel()
+        notification = serviceScope.launch {
             try {
                 if (!notifyManager.areNotificationsEnabled()) {
                     Logger.d(TAG, "通知不可用，跳过下载通知更新")
@@ -436,69 +228,29 @@ class DownloadService : Service() {
                     ONGOING_NOTIFY_ID,
                     buildOngoingNotification(contentText, downloadRepository.countTasks(), paused)
                 )
-            } catch (e: Throwable) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
                 Logger.e(TAG, "下载通知更新失败（不影响下载流程）: ", e)
             }
         }
     }
 
-    /**
-     * 发送"下载完成"通知（可点、可划走；失败不影响服务收尾）。
-     *
-     * [skipped] > 0 时换文案：失败章是被跳过的（见 [DownloadBatchLoop.run]），继续说"全部已入库"
-     * 会让用户误以为离线能读到那几章。
-     */
-    private fun postCompletedNotification(skipped: Int) {
+    // 服务停止时常驻通知随之消失，结果与超时提示共用一条独立通知。
+    private fun postResult(@StringRes title: Int, contentText: String) {
         try {
             if (!notifyManager.areNotificationsEnabled()) return
-            val contentText = if (skipped > 0) {
-                getString(R.string.notification_done_with_skipped_format, skipped)
-            } else {
-                getString(R.string.notification_done_text)
-            }
             val notification = NotificationCompat.Builder(this, CHANNEL_DONE)
                 .setSmallIcon(R.drawable.ic_notification_download)
-                .setContentTitle(getString(R.string.notification_done_title))
+                .setContentTitle(getString(title))
                 .setContentText(contentText)
                 .setOngoing(false)
                 .setAutoCancel(true)
                 .setContentIntent(launcherPendingIntent())
                 .build()
             notifyManager.notify(DONE_NOTIFY_ID, notification)
-        } catch (e: Throwable) {
-            Logger.e(TAG, "完成通知发送失败（不影响下载流程）: ", e)
-        }
-    }
-
-    /**
-     * 发送一条"需要用户回到应用"的提示通知（尽力而为）。
-     *
-     * 不复用常驻通知：服务一停，前台服务通知会被系统一并移除，配额超时恰恰是"服务已经不在了"
-     * 的场景，必须留一条可点回应用的独立通知（复用 [DONE_NOTIFY_ID] 与 DEFAULT 通道，允许弹横幅）。
-     */
-    private fun postAttentionNotification(text: String) {
-        try {
-            if (!notifyManager.areNotificationsEnabled()) return
-            val notification = NotificationCompat.Builder(this, CHANNEL_DONE)
-                .setSmallIcon(R.drawable.ic_notification_download)
-                .setContentTitle(getString(R.string.offline_download))
-                .setContentText(text)
-                .setOngoing(false)
-                .setAutoCancel(true)
-                .setContentIntent(launcherPendingIntent())
-                .build()
-            notifyManager.notify(DONE_NOTIFY_ID, notification)
-        } catch (e: Throwable) {
-            Logger.e(TAG, "超时提示通知发送失败（不影响收尾）: ", e)
-        }
-    }
-
-    /** 撤销常驻通知（不用 cancelAll：会连带抹掉其他用途的通知） */
-    private fun cancelOngoingNotify() {
-        try {
-            notifyManager.cancel(ONGOING_NOTIFY_ID)
-        } catch (e: Throwable) {
-            Logger.e(TAG, "取消通知失败: ", e)
+        } catch (e: Exception) {
+            Logger.e(TAG, "下载通知发送失败", e)
         }
     }
 
@@ -530,33 +282,6 @@ class DownloadService : Service() {
             Intent(this, DownloadService::class.java).setAction(action),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-
-    /**
-     * 队列跑空：发完成态 + 完成通知 + Toast，然后停服务。
-     *
-     * 有跳过章时换带章数的文案（[DownloadBatchLoop.skippedCount]）：一律说"全部下载完成"会让用户
-     * 以为重试耗尽被跳过的章节也下好了。
-     */
-    private fun finishDownload() {
-        val skipped = downloadBatchLoop.skippedCount
-        // 终态走 tryEmitState 同步落 replay（与 onTimeout、前台态不可用分支同一写法）：
-        // 不起协程就不赌调度顺序，避免紧随的 stopService → onDestroy 取消 serviceScope 把它吞掉，
-        // 那会让界面停在"正在下载"（同下方通知"必须同步发送"的理由）
-        downloadRepository.tryEmitState(DownloadState.Finished)
-        // 完成通知走独立 id + 可弹横幅的通道：常驻通知会随服务停止被系统移除，
-        // 若继续复用同一 id，用户回头看不到"下完了"（原先只有一条易错过的 Toast）。
-        // 必须同步发送：紧接的 stopService → onDestroy 会 cancel serviceScope，异步发送可能被吞
-        postCompletedNotification(skipped)
-        Handler(Looper.getMainLooper()).post {
-            val message = if (skipped > 0) {
-                getString(R.string.download_finished_with_skipped_format, skipped)
-            } else {
-                getString(R.string.download_all_complete)
-            }
-            ToastUtil.showShort(applicationContext, message)
-            stopService(Intent(application, DownloadService::class.java))
-        }
-    }
 
     companion object {
         private val TAG: String = DownloadService::class.java.simpleName

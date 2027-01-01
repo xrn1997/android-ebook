@@ -11,27 +11,13 @@ import kotlinx.coroutines.delay
 import kotlin.time.Duration.Companion.milliseconds
 
 /** 单章一次执行的结局；暂停与失败耗尽必须分开，前者不出队、后者出队。 */
-internal sealed class DownloadOutcome {
-    data object Completed : DownloadOutcome()
-    data object Skipped : DownloadOutcome()
-    data object Paused : DownloadOutcome()
-}
+internal enum class DownloadOutcome { Completed, Skipped, KeptCached, Superseded, Paused }
 
-/**
- * 单章下载执行器：缓存命中、强刷、抓取、空正文校验、重试与出队。
- *
- * 从 `DownloadService.downloading` 抽出的理由：Service 只剩前台生命周期与通知，
- * 这段「重试耗尽必须出队、暂停中断不出队」的铁律才能用假仓库与假时钟在纯 JVM 下锁住。
- *
- * 依赖以函数传入而不是直接取 Service 的字段：测试可替换假实现，生产由 Service 绑定
- * `BookStore` / `JsoupSourceReader` / `ChapterContentCache` / `DownloadRepository`。
- */
 internal class DownloadRunner(
-    private val hasChapter: (BookLocation, Int) -> Boolean,
-    private val deleteChapter: (BookLocation, Int) -> Unit,
-    private val readChapter: suspend (ChapterEntry, BookLocation) -> ChapterContent,
-    private val deleteTask: suspend (DownloadChapterEntity) -> Unit,
-    private val invalidateBook: suspend (String) -> Unit,
+    private val readChapter: suspend (ChapterEntry, BookLocation, suspend () -> Boolean) -> ChapterContent,
+    private val hasReadableCopy: suspend (ChapterEntry, BookLocation) -> Boolean,
+    private val isCurrent: suspend (DownloadChapterEntity) -> Boolean,
+    private val deleteTask: suspend (DownloadChapterEntity) -> Boolean,
     private val retryDelay: suspend (Long) -> Unit = { delay(it.milliseconds) },
     private val maxAttempts: Int = RETRY_TIMES,
 ) {
@@ -43,79 +29,40 @@ internal class DownloadRunner(
         if (!shouldContinue()) return DownloadOutcome.Paused
         // data.tag = 这本书的书源归属 URL：正文按书绑源抓取，不按「当前默认源」
         val location = BookLocation(task.noteUrl, BookFormat.NETWORK, task.tag)
-
-        // 缓存检查是本地 IO：异常不能逃出服务协程（会让整批停摆），按「未缓存」继续抓取
-        val cached = try {
-            if (task.forceRefresh) {
-                // 强刷只删这一章的章文件；不能图省事删整本书目录
-                if (hasChapter(location, task.durChapterIndex)) {
-                    deleteChapter(location, task.durChapterIndex)
-                }
-                false
-            } else {
-                hasChapter(location, task.durChapterIndex)
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Throwable) {
-            Logger.e(TAG, "缓存检查失败，按未缓存继续: ${task.durChapterUrl}", e)
-            false
-        }
-        if (cached) return dequeue(task, DownloadOutcome.Completed)
-
-        var attempt = 0
-        var fetched = false
-        while (attempt < maxAttempts && shouldContinue()) {
-            attempt++
-            try {
-                val content = readChapter(
-                    ChapterEntry(
-                        index = task.durChapterIndex,
-                        title = task.durChapterName,
-                        contentRef = task.durChapterUrl,
-                    ),
-                    location,
-                )
-                // 空正文判失败：站点常以 HTTP 200 空壳页回应选择器失配；若当成功，
-                // 任务被删而缓存里空着，离线打开就是空白页且 hasChapter 也救不回来。
-                if (content.paragraphs.none { it.isNotBlank() }) {
-                    throw IllegalStateException("章节内容解析失败: ${task.durChapterUrl}")
-                }
-                // 先失效再出队：章文件已是新正文，缓存若继续供给旧正文，正是强刷要消除的现象
-                if (task.forceRefresh) invalidateBook(task.noteUrl)
-                fetched = true
-                break
+        val entry = ChapterEntry(
+            index = task.durChapterIndex,
+            title = task.durChapterName,
+            contentRef = task.durChapterUrl,
+            forceRefresh = task.forceRefresh,
+        )
+        for (attempt in 1..maxAttempts) {
+            if (!shouldContinue()) return DownloadOutcome.Paused
+            if (!isCurrent(task)) return DownloadOutcome.Superseded
+            val valid = try {
+                // 网络读取只交付可读的离线副本或已成功发布的正文。
+                readChapter(entry, location) { isCurrent(task) }.paragraphs.isNotEmpty()
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Throwable) {
-                Logger.e(
-                    TAG,
-                    "章节下载失败（第 $attempt/$maxAttempts 次）: ${task.durChapterUrl}",
-                    e,
-                )
-                if (attempt < maxAttempts) retryDelay(RETRY_DELAY_MS)
+            } catch (_: Exception) {
+                false
             }
+            if (!shouldContinue()) return DownloadOutcome.Paused
+            if (valid) return dequeue(task, DownloadOutcome.Completed)
+            if (attempt < maxAttempts) retryDelay(RETRY_DELAY_MS)
         }
-
-        if (fetched) return dequeue(task, DownloadOutcome.Completed)
-        // 暂停打断不是失败耗尽：任务保留，点继续后从头重试
+        val cached = hasReadableCopy(entry, location)
         if (!shouldContinue()) return DownloadOutcome.Paused
-        Logger.w(TAG, "重试 $maxAttempts 次仍失败，跳过本章: ${task.durChapterUrl}")
-        return dequeue(task, DownloadOutcome.Skipped)
+        Logger.w(TAG, "下载重试耗尽，跳过任务 ${task.id}")
+        return dequeue(task, if (cached) DownloadOutcome.KeptCached else DownloadOutcome.Skipped)
     }
 
-    /**
-     * 出队失败时任务还在队头，继续排下一章会无限重试同一任务；停在暂停态等用户续跑。
-     * 出队与抓取分开收口：成功抓取后的出队失败不重抓正文（那只会白耗三次网络）。
-     */
     private suspend fun dequeue(task: DownloadChapterEntity, success: DownloadOutcome): DownloadOutcome =
         try {
-            deleteTask(task)
-            success
+            if (deleteTask(task)) success else DownloadOutcome.Superseded
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Throwable) {
-            Logger.e(TAG, "任务出队失败: ${task.durChapterUrl}", e)
+        } catch (e: Exception) {
+            Logger.e(TAG, "任务出队失败，id=${task.id}", e)
             DownloadOutcome.Paused
         }
 

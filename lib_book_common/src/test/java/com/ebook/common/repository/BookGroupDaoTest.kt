@@ -1,81 +1,74 @@
 package com.ebook.common.repository
 
+import android.content.Context
+import androidx.room3.Room
+import androidx.test.core.app.ApplicationProvider
+import com.ebook.common.domain.ParsedBookMeta
+import com.ebook.db.AppDatabase
 import com.ebook.db.entity.BookGroupEntity
+import com.ebook.db.entity.BookInfoEntity
+import com.ebook.db.entity.BookShelfEntity
+import com.ebook.db.entity.ImportMatch
 import kotlinx.coroutines.test.runTest
-import org.junit.Assert.*
-import org.junit.Before
+import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
 class BookGroupDaoTest {
+    private val db = Room.inMemoryDatabaseBuilder(
+        ApplicationProvider.getApplicationContext<Context>(), AppDatabase::class.java,
+    ).build()
 
-    private lateinit var dao: FakeBookGroupDao
+    @After
+    fun close() = db.close()
 
-    @Before
-    fun setUp() {
-        dao = FakeBookGroupDao()
+    @Test
+    fun `判重只返回当前主键相同且信息完整的书 并保留显示名和入架身份`() = runTest {
+        val group = db.bookGroupDao()
+        val key = ParsedBookMeta("《山海》", "佚名").commentKey
+        val other = ParsedBookMeta("山海", "甲").commentKey
+        suspend fun add(url: String, tag: String, lastRead: Long, name: String, author: String) {
+            db.bookShelfDao().insert(BookShelfEntity(
+                noteUrl = url, tag = tag, finalDate = lastRead, entryId = "id-$url",
+            ))
+            db.bookInfoDao().insert(BookInfoEntity(noteUrl = url, tag = tag, name = name, author = author))
+            group.insert(BookGroupEntity(ParsedBookMeta(name, author).commentKey, url, isPrimary = true))
+        }
+        add("local", BookShelfEntity.LOCAL_TAG, 1, "山海", "未知")
+        add("remote", "source", 2, "别名", "")
+        group.clearPrimary("remote")
+        group.insert(BookGroupEntity(key, "remote", isPrimary = true))
+        add("different", "source", 3, "山海", "甲")
+        group.addSecondary(BookGroupEntity(key, "different"))
+        db.bookShelfDao().insert(BookShelfEntity(noteUrl = "orphan"))
+        group.insert(BookGroupEntity(key, "orphan", isPrimary = true))
+
+        assertEquals(listOf(
+            ImportMatch("remote", "别名", "", false, "id-remote"),
+            ImportMatch("local", "山海", "未知", true, "id-local"),
+        ), group.findImportMatches(key))
+        assertEquals("different", group.findImportMatches(other).single().noteUrl)
     }
 
     @Test
-    fun `getPrimaryForNoteUrl returns the primary key`() = runTest {
-        dao.insert(BookGroupEntity("ck1:aaa", "url1", isPrimary = true))
-        dao.insert(BookGroupEntity("ck1:bbb", "url1", isPrimary = false))
+    fun `吸收关联和拆分只影响目标书的次键`() = runTest {
+        val dao = db.bookGroupDao()
+        val primary = BookGroupEntity("main", "book", isPrimary = true)
+        val other = BookGroupEntity("old", "other", isPrimary = true)
+        dao.insert(primary)
+        dao.insert(other)
+        dao.addSecondary(primary.copy(isPrimary = false))
+        dao.addSecondary(BookGroupEntity("old", "book"))
+        assertEquals(setOf("main", "old"), dao.getAllForNoteUrl("book").map { it.commentKey }.toSet())
 
-        assertEquals("ck1:aaa", dao.getPrimaryForNoteUrl("url1"))
-    }
-
-    @Test
-    fun `getPrimaryForNoteUrl returns null when no rows`() = runTest {
-        assertNull(dao.getPrimaryForNoteUrl("nonexistent"))
-    }
-
-    @Test
-    fun `getAllForNoteUrl returns all rows for a noteUrl`() = runTest {
-        dao.insert(BookGroupEntity("ck1:aaa", "url1", isPrimary = true))
-        dao.insert(BookGroupEntity("ck1:bbb", "url1", isPrimary = false))
-        dao.insert(BookGroupEntity("ck1:ccc", "url2", isPrimary = true))
-
-        val rows = dao.getAllForNoteUrl("url1")
-        assertEquals(2, rows.size)
-        assertTrue(rows.any { it.commentKey == "ck1:aaa" && it.isPrimary })
-        assertTrue(rows.any { it.commentKey == "ck1:bbb" && !it.isPrimary })
-    }
-
-    @Test
-    fun `deleteSpecific removes only the targeted key`() = runTest {
-        dao.insert(BookGroupEntity("ck1:aaa", "url1", isPrimary = true))
-        dao.insert(BookGroupEntity("ck1:bbb", "url1", isPrimary = false))
-
-        dao.deleteSpecific("url1", "ck1:bbb")
-
-        val remaining = dao.getAllForNoteUrl("url1")
-        assertEquals(1, remaining.size)
-        assertEquals("ck1:aaa", remaining[0].commentKey)
-    }
-
-    @Test
-    fun `switchPrimary demotes old row and keeps exactly one primary`() = runTest {
-        dao.insert(BookGroupEntity("ck1:aaa", "url1", isPrimary = true))
-        dao.insert(BookGroupEntity("ck1:bbb", "url1", isPrimary = false))
-
-        // 生产形态（BookRepository.updateMatchMeta）：清零后插入新键行，而非提升既有行
-        dao.clearPrimary("url1")
-        dao.insert(BookGroupEntity("ck1:ccc", "url1", isPrimary = true))
-
-        val rows = dao.getAllForNoteUrl("url1")
-        assertEquals(3, rows.size)
-        assertEquals("ck1:ccc", rows.single { it.isPrimary }.commentKey)
-        assertEquals("ck1:ccc", dao.getPrimaryForNoteUrl("url1"))
-        assertTrue(rows.filter { !it.isPrimary }.map { it.commentKey }.containsAll(listOf("ck1:aaa", "ck1:bbb")))
-    }
-
-    @Test
-    fun `addSecondary inserts non-primary row`() = runTest {
-        dao.insert(BookGroupEntity("ck1:aaa", "url1", isPrimary = true))
-
-        dao.addSecondary(BookGroupEntity("ck1:bbb", "url1", isPrimary = false))
-
-        val rows = dao.getAllForNoteUrl("url1")
-        assertEquals(2, rows.size)
-        assertTrue(rows.any { it.commentKey == "ck1:bbb" && !it.isPrimary })
+        dao.deleteSpecific("book", "main")
+        dao.deleteSpecific("book", "old")
+        assertEquals(listOf(primary), dao.getAllForNoteUrl("book"))
+        assertEquals(listOf(other), dao.getAllForNoteUrl("other"))
     }
 }

@@ -1,9 +1,10 @@
 package com.ebook.source.analyze
 
+import com.ebook.api.service.source.MAX_SOURCE_PAGE_BYTES
+import com.ebook.api.service.source.MAX_SOURCE_TOC_BYTES
 import com.ebook.db.entity.BookInfoEntity
 import com.ebook.db.entity.BookShelfEntity
 import com.ebook.db.entity.LibraryEntity
-import com.ebook.db.entity.LibraryKindBookListEntity
 import com.ebook.db.entity.SearchBookEntity
 import com.ebook.db.entity.WebChapterEntity
 import com.ebook.source.sandbox.JsNetworkGuard
@@ -27,8 +28,6 @@ import com.ebook.source.script.ScriptTocPager
 import com.ebook.source.script.ScriptTransport
 import com.ebook.source.script.ScriptUrlOption
 import com.ebook.source.script.firstText
-import com.xrn1997.common.util.Logger
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
@@ -83,12 +82,6 @@ class ScriptBookParser internal constructor(
         ScriptPageFetcher(okHttpClient = null, sourceRoot = rules.sourceUrl, transport = transport)
     }
 
-    /**
-     * 日志 TAG。`by lazy` 而不是构造期初始化：`rules.name` 要等首次求值才装载，
-     * 构造期摸它会破坏「构造不失败」的 resolveSource 契约（见类 KDoc「装载是惰性的」）
-     */
-    private val tag by lazy { "ScriptBookParser[${rules.name}]" }
-
     /** 本源可解析 host 白名单：从规则原文导出（Task 5），首次用到才算（`rules` 是惰性的） */
     private val allowlist by lazy {
         SourceHostAllowlist.of(
@@ -134,7 +127,7 @@ class ScriptBookParser internal constructor(
      * 入口只有一个 `contentRef` 字符串，章名要查 Room 才有，而本层禁止碰持久层（§5.1 分工）——
      * 显式传 null 让脚本里 `chapter` 是 `undefined`，比给一个空对象让脚本以为「这本书没有章节」好。
      */
-    private fun newContext(
+    private suspend fun newContext(
         baseUrl: String,
         key: String = "",
         page: Int = 1,
@@ -269,7 +262,8 @@ class ScriptBookParser internal constructor(
         ruleUrl: String,
         ctx: EvalContext,
         evaluator: ScriptRuleEvaluator,
-    ): ScriptPage = fetcher.fetchPage(ruleUrl, ctx) { inner ->
+        limitBytes: Int = MAX_SOURCE_PAGE_BYTES,
+    ): ScriptPage = fetcher.fetchPage(ruleUrl, ctx, limitBytes) { inner ->
         evaluator.evaluate(inner, RuleValue.Page(""))  // 取文前的 URL 没有页面上下文：@@ 递归按空文档求值
     }
 
@@ -288,8 +282,7 @@ class ScriptBookParser internal constructor(
      * 两种 init 的判定在 [ScriptRuleEvaluator.evaluateInitObject] 里做（那里才看得出是不是
      * **单个** JS 段）。
      *
-     * **canReName（§1.4）在本管道无行为差**：入参 shelf 不携带搜索值（`addFromSearch`
-     * 只装 noteUrl/tag），字段解出即填——与原生 getBookInfo 的无条件覆盖同形（§11 登记）。
+     * 搜索展示值不传入解析器，canReName 不改变结果（§1.4）。
      *
      * **tocUrl 只支持单个 URL**（§1.4）：多 URL 形态是 `downloadUrls` 一族能力（导入报告
      * 已登记不支持），本管道对解出的文本直接落位。
@@ -378,7 +371,9 @@ class ScriptBookParser internal constructor(
             val ctx = newContext(stripTail(entryUrl), bindings = bookBindings(bookShelf))
             val evaluator = ScriptRuleEvaluator(ctx)
             val extractor = ScriptFieldExtractor(evaluator, rules.sourceUrl)
-            val pager = ScriptTocPager(extractor, rules) { urlRule -> fetchPage(urlRule, ctx, evaluator) }
+            val pager = ScriptTocPager(extractor, rules) { urlRule ->
+                fetchPage(urlRule, ctx, evaluator, MAX_SOURCE_TOC_BYTES)
+            }
             bookShelf.chapterList = pager.collect(
                 entryUrl = entryUrl,
                 ctx = ctx,
@@ -392,58 +387,16 @@ class ScriptBookParser internal constructor(
      * 分类页（发现链路的翻页入口）：`url` 是 `ExploreUrlFormat` 条目里的 urlRule（可含 `{{page}}`），
      * 页码换算与渲染收在 [loadExplorePage] 的取文层（脚本 URL 语义，不套 `ListPageUrl` 的
      * 首页裁剪——对算好的 URL 再裁一次会裁掉真实页码段）。
-     *
-     * 与原生 `JsoupBookParser.getKindBook` 同一取舍：分类页失败按**空列表**返回而不是抛，
-     * 页面按「没数据」处置；取消（[CancellationException]）原样上抛——吞掉它会让被取消的
-     * 调用方误判成「本分类无书」。
      */
     override suspend fun getKindBook(url: String, page: Int): List<SearchBookEntity> =
         withContext(Dispatchers.IO) {
-            if (url.isBlank()) return@withContext emptyList()
-            try {
-                loadExplorePage(url, page)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Logger.w(tag, "getKindBook 失败: url=$url", e)
-                emptyList()
-            }
+            if (url.isBlank()) emptyList() else loadExplorePage(url, page)
         }
 
-    /**
-     * 书库数据（纯网络解析，发现链路的书城首页入口）：`exploreUrl` 条目切分后逐分类抓首页，
-     * 拼装成一个 [LibraryEntity]。**不碰缓存**——读哪份缓存、何时过期、要不要回写全是仓库层
-     * （`module_find` 的 `BookSourceRepository`）的策略，与原生 `JsoupBookParser.fetchLibraryData`
-     * 的分工同一条。
-     *
-     * 三个口径（均对齐原生）：
-     * - 未配 `exploreUrl` 或 `enabledExplore=false` 返回空实体（`kindBooks` 为 null）：配置形态而非错误，
-     *   页面按「书城无数据」处理；后者是作者关闭发现入口（不是整条源），书城首屏与
-     *   `ScriptExplore.entries` 的分类胶囊一起收口；
-     * - 单个分类抓取失败按**空区块**计入而不中断整批：书城少一个分类仍是可用页面，整批失败会连
-     *   别的分类一起丢；代价是「网络全挂」体现为「区块在、书全空」，由调用方（仓库）以
-     *   「全部分类都没书」为信号拒绝回写缓存；
-     * - 取消（[CancellationException]）原样上抛，不吞成空区块。
-     */
     override suspend fun fetchLibraryData(): LibraryEntity = withContext(Dispatchers.IO) {
-        // 作者关闭发现入口：书城首屏与分类胶囊是同一份发现数据的两个读面，必须一起收口，
-        // 不能只让 getExploreEntries 返回空、这里照样抓分类页。
         if (!rules.enabledExplore) return@withContext LibraryEntity()
-        val exploreUrl = rules.exploreUrl ?: return@withContext LibraryEntity()  // 未配发现 = 配置形态非错误（对齐原生 kinds 为空）
-        val entries = ExploreUrlFormat.split(exploreUrl)
-        if (entries.isEmpty()) return@withContext LibraryEntity()
-        val blocks = mutableListOf<LibraryKindBookListEntity>()
-        for ((title, urlRule) in entries) {
-            try {
-                blocks += LibraryKindBookListEntity(title, urlRule, loadExplorePage(urlRule, 1))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Logger.w(tag, "发现分类抓取失败: $title", e)
-                blocks += LibraryKindBookListEntity(title, "", emptyList())
-            }
-        }
-        LibraryEntity().apply { kindBooks = blocks }
+        val explore = rules.exploreUrl ?: return@withContext LibraryEntity()
+        loadLibrary(ExploreUrlFormat.split(explore).map { it.title to it.urlRule })
     }
 
     /**

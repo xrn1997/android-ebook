@@ -6,13 +6,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/**
- * 下载选章计划（`ChapterSelectionPlan.kt`）的纯 JVM 用例。
- *
- * 预勾选、任务构造、跳过计数与书头三态原本散在 ViewModel 与 选章页里各算一遍；
- * 任何一处算错都不会编译失败或闪退，只会静默下发错的任务集或给出错的按钮态，
- * 所以集中到纯函数上用这些用例锁住。
- */
 class ChapterSelectionPlanTest {
 
     private fun chapter(index: Int) = ChapterListEntity(
@@ -30,8 +23,7 @@ class ChapterSelectionPlanTest {
         paused: Boolean = false,
         focus: Int = -1,
     ) = BookChapterSelection(
-        noteUrl = "book",
-        tag = "src",
+        book = DownloadBook("book", "src", "entry"),
         bookName = "书",
         coverUrl = "cover",
         chapters = chapters,
@@ -44,116 +36,96 @@ class ChapterSelectionPlanTest {
     )
 
     @Test
-    fun `预勾选取焦点章起五十章并过滤缓存与排队`() {
+    fun `排队优先于缓存 暂停和迟到的进度不会误标下载中`() {
+        val sheet = selection(listOf(0, 2, 3, 6).map(::chapter), cached = setOf(0, 2, 3), queued = setOf(2, 3))
+            .copy(activeChapterIndex = 3)
+        assertEquals(ChapterDownloadStatus.CACHED, sheet.statusAt(0))
+        assertEquals(ChapterDownloadStatus.QUEUED, sheet.statusAt(1))
+        assertEquals(ChapterDownloadStatus.DOWNLOADING, sheet.statusAt(2))
+        assertEquals(ChapterDownloadStatus.QUEUED, sheet.copy(paused = true).statusAt(2))
+        assertEquals(ChapterDownloadStatus.NOT_DOWNLOADED, sheet.copy(activeChapterIndex = 6).statusAt(3))
+    }
+
+    @Test
+    fun `预勾选只在焦点章起的五十章内排除缓存和队列`() {
         val chapters = (0..60).map(::chapter)
         val selected = initialChapterSelection(
-            chapters = chapters,
-            cachedIndices = setOf(0, 2),
-            queuedIndices = setOf(1),
-            focusChapter = 0,
+            chapters, cachedIndices = setOf(0, 2), queuedIndices = setOf(1), focusChapter = 0,
         )
-        assertEquals((3..50).toSet(), selected)
-    }
-
-    @Test
-    fun `无有效焦点章时预勾选为空`() {
-        val selected = initialChapterSelection(
-            chapters = (0..5).map(::chapter),
-            cachedIndices = emptySet(),
-            queuedIndices = emptySet(),
-            focusChapter = -1,
-        )
-        assertTrue(selected.isEmpty())
-    }
-
-    @Test
-    fun `焦点章窗口封顶最后一章`() {
-        val selected = initialChapterSelection(
-            chapters = (0..3).map(::chapter),
-            cachedIndices = emptySet(),
-            queuedIndices = emptySet(),
-            focusChapter = 2,
-        )
-        assertEquals(setOf(2, 3), selected)
-    }
-
-    @Test
-    fun `未缓存集合同样排除排队`() {
-        assertEquals(
-            setOf(2, 3),
-            uncachedChapterSelection((0..3).map(::chapter), cachedIndices = setOf(0), queuedIndices = setOf(1)),
-        )
+        assertEquals((3..49).toSet(), selected)
+        assertEquals(setOf(60), initialChapterSelection(chapters, emptySet(), emptySet(), focusChapter = 60))
+        assertTrue(initialChapterSelection(chapters, emptySet(), emptySet(), focusChapter = -1).isEmpty())
     }
 
     @Test
     fun `确认计划按序构造任务并统计跳过`() {
         val chapters = (0..3).map(::chapter)
-        val plan = planChapterDownload(
+        val plan = ChapterDownloadPlan(
             selection(chapters, cached = setOf(0), queued = setOf(1)),
             selected = setOf(2, 0, 1),
         )
 
-        assertEquals(listOf(0, 2), plan.tasks.map { it.durChapterIndex })
+        val tasks = plan.tasks()
+        assertEquals(listOf(0, 2), tasks.map { it.durChapterIndex })
         assertEquals(2, plan.effectiveCount)
         assertEquals(1, plan.skippedCount)
-        assertEquals(BookDownloadAction.Pause, plan.bookAction)
         assertEquals(setOf(2, 3), plan.uncachedIndices)
-        assertTrue(plan.tasks.all { it.forceRefresh })
-        assertEquals("book", plan.tasks[0].noteUrl)
-        assertEquals("src", plan.tasks[0].tag)
-        assertEquals("书", plan.tasks[0].bookName)
-        assertEquals("cover", plan.tasks[0].coverUrl)
-        assertEquals("第1章", plan.tasks[0].durChapterName)
-        assertEquals("c0", plan.tasks[0].durChapterUrl)
+        assertTrue(tasks.all { it.forceRefresh })
+        assertEquals("book", tasks.first().noteUrl)
+        assertEquals("src", tasks.first().tag)
+        assertEquals("c0", tasks.first().durChapterUrl)
+    }
+
+    @Test
+    fun `稀疏目录按位置勾选 按章节持久序号跳过缓存和队列`() {
+        val chapters = listOf(0, 2, 3).map(::chapter)
+        val sheet = selection(chapters, cached = setOf(0), queued = setOf(2))
+        assertEquals(setOf(2), initialChapterSelection(chapters, sheet.cachedIndices, sheet.queuedIndices, 0))
+
+        val plan = ChapterDownloadPlan(sheet, setOf(1, 2))
+        assertEquals(setOf(2), plan.uncachedIndices)
+        assertEquals(1, plan.skippedCount)
+        assertEquals(3, plan.tasks().single().durChapterIndex)
     }
 
     @Test
     fun `越界勾选不虚增有效数`() {
-        val plan = planChapterDownload(selection((0..1).map(::chapter)), selected = setOf(0, 9))
+        val plan = ChapterDownloadPlan(selection((0..1).map(::chapter)), selected = setOf(0, 9))
         assertEquals(1, plan.effectiveCount)
-        assertEquals(listOf(0), plan.tasks.map { it.durChapterIndex })
+        assertEquals(listOf(0), plan.tasks().map { it.durChapterIndex })
     }
 
     @Test
-    fun `三态动作矩阵`() {
-        val chapters = (0..1).map(::chapter)
-        assertEquals(
-            BookDownloadAction.Pause,
-            planChapterDownload(selection(chapters, queued = setOf(0)), setOf(1)).bookAction,
-        )
-        assertEquals(
-            BookDownloadAction.Resume,
-            planChapterDownload(selection(chapters, queued = setOf(0), paused = true), emptySet()).bookAction,
-        )
-        assertEquals(
-            BookDownloadAction.Download,
-            planChapterDownload(selection(chapters), setOf(0)).bookAction,
-        )
+    fun `有队列先暂停，暂停后只勾到已排队章节时继续，勾新章才下载`() {
+        val running = selection(listOf(chapter(0), chapter(1)), queued = setOf(0))
+        val paused = running.copy(paused = true)
+        val stop = ChapterDownloadPlan(running, emptySet())
+        assertEquals(BookDownloadAction.Pause, stop.bookAction)
+        assertTrue(stop.actionEnabled)
+        assertEquals(BookDownloadAction.Pause, ChapterDownloadPlan(running, setOf(1)).bookAction)
+
+        val resume = ChapterDownloadPlan(paused, setOf(0))
+        assertEquals(BookDownloadAction.Resume, resume.bookAction)
+        assertTrue(resume.actionEnabled)
+        assertTrue(resume.tasks().isEmpty())
+
+        val add = ChapterDownloadPlan(paused, setOf(0, 1))
+        assertEquals(BookDownloadAction.Download, add.bookAction)
+        assertTrue(add.actionEnabled)
+        assertEquals(1, add.tasks().single().durChapterIndex)
     }
 
     @Test
-    fun `有队列已暂停但勾中未排队章节时仍为下载`() {
-        val plan = planChapterDownload(
-            selection((0..1).map(::chapter), queued = setOf(0), paused = true),
-            selected = setOf(1),
-        )
+    fun `队列清空后即使仍有暂停标记也不能继续`() {
+        val plan = ChapterDownloadPlan(selection(listOf(chapter(0)), paused = true), emptySet())
         assertEquals(BookDownloadAction.Download, plan.bookAction)
-        assertEquals(1, plan.effectiveCount)
+        assertFalse(plan.actionEnabled)
     }
 
     @Test
-    fun `空勾选已暂停有队列时继续且不下发`() {
-        val plan = planChapterDownload(selection((0..1).map(::chapter), queued = setOf(0), paused = true), emptySet())
-        assertTrue(plan.tasks.isEmpty())
-        assertEquals(0, plan.effectiveCount)
-        assertEquals(0, plan.skippedCount)
-        assertEquals(BookDownloadAction.Resume, plan.bookAction)
-    }
-
-    @Test
-    fun `空勾选无队列时下载不可用`() {
-        val plan = planChapterDownload(selection((0..1).map(::chapter)), emptySet())
-        assertEquals(BookDownloadAction.Download, plan.bookAction)
-        assertFalse(plan.bookAction.isEnabledWith(plan.effectiveCount))
+    fun `只在实际新增超过五百章时要求二次确认`() {
+        val sheet = selection((0..501).map(::chapter), queued = setOf(0), paused = true)
+        assertFalse(ChapterDownloadPlan(sheet, (0..500).toSet()).needsConfirmation)
+        assertTrue(ChapterDownloadPlan(sheet, (0..501).toSet()).needsConfirmation)
     }
 }

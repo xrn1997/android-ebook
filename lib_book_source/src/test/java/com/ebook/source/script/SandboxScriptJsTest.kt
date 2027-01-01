@@ -19,14 +19,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/**
- * 主进程侧「模式包装 + 结果解包」的锁形，以及沙箱回调代理的挂载时序。
- *
- * `executeTask` 是唯一的接缝：真的接线里它等于 `JsSandboxHost::call`（挂代理 + 走客户端），
- * 这里换成记录器，于是五种模式各自的 wrapper 文本、绑定表、以及 `JsOutcome` 到 `RuleResult`
- * 的映射全在 JVM 上可断言。代理是**实现内部造的**（Task 9 的 `JsCallbackProxy`），
- * 所以记录器顺手把 handler 交出来，用 `handle(...)` 直接驱动它验递归与网络。
- */
+/** 验证模式、绑定表及宿主回调的行为，不依赖 Binder。 */
 class SandboxScriptJsTest {
 
     private val invocations = mutableListOf<JsInvocation>()

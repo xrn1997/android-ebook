@@ -9,7 +9,7 @@
 # 产物：lib_book_source/build/desktop-js/{ebook_js.dll | libebook_js.so}
 # 消费方：DesktopJsHostTest 经 QuickJsNative 的 System.loadLibrary + 测试任务的
 # java.library.path 加载。库缺席时测试按「跳过」处置，所以本脚本**不进** test 依赖链，
-# 只由 :lib_book_source:buildDesktopJsLib 显式触发。
+# 由 :lib_book_source:buildDesktopJsLib 或 :lib_book_source:verifyDesktopJs 显式触发。
 #
 # android/log.h 垫片在这里**现场生成**：本机加密工具会把新落盘的 .h 变成密文，
 # 构建期生成绕开这个窗口（本脚本自己每跑一次重写一份）。
@@ -50,7 +50,11 @@ if [ -z "$JH" ]; then
 fi
 [ -n "$JH" ] || { echo "找不到 JDK（JAVA_HOME 未设置且 PATH 里没有 java）" >&2; exit 2; }
 
+[ -f "$JH/include/jni.h" ] || { echo "请将 JAVA_HOME 指向包含 JNI 头文件的完整 JDK" >&2; exit 2; }
+QJS_VERSION="$(tr -d '\r\n' < "$Q/VERSION")"
 KSRC="quickjs libregexp libunicode cutils dtoa"
+OBJECTS=("$OUT/obj/js_bridge.o")
+for f in $KSRC; do OBJECTS+=("$OUT/obj/$f.o"); done
 
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)
@@ -69,25 +73,25 @@ case "$(uname -s)" in
     GXX="$MINGW_BIN/x86_64-w64-mingw32-g++.exe"
     echo "compiler: $("$GCC" --version | head -1)"
     for f in $KSRC; do
-      "$GCC" -O2 -fwrapv -funsigned-char -D_GNU_SOURCE -DCONFIG_VERSION='"2026-06-04"' \
+      "$GCC" -O2 -fwrapv -funsigned-char -D_GNU_SOURCE -DCONFIG_VERSION="\"$QJS_VERSION\"" \
           -I"$Q" -c "$Q/$f.c" -o "$OUT/obj/$f.o"
     done
     "$GXX" -O2 -I"$TP" -I"$OUT/shim" -I"$JH/include" -I"$JH/include/win32" \
         -c "$BR/js_bridge.cpp" -o "$OUT/obj/js_bridge.o"
     # 静态带 libgcc/libstdc++/winpthread：DLL 自包含，开发机不用再配运行时 PATH
-    "$GXX" -shared -o "$OUT/ebook_js.dll" "$OUT"/obj/*.o \
+    "$GXX" -shared -o "$OUT/ebook_js.dll" "${OBJECTS[@]}" \
         -static-libgcc -static-libstdc++ -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic -lm
     echo "built: $OUT/ebook_js.dll"
     ;;
   *)
     echo "compiler: $(gcc --version | head -1)"
     for f in $KSRC; do
-      gcc -O2 -fwrapv -funsigned-char -fPIC -D_GNU_SOURCE -DCONFIG_VERSION='"2026-06-04"' \
+      gcc -O2 -fwrapv -funsigned-char -fPIC -D_GNU_SOURCE -DCONFIG_VERSION="\"$QJS_VERSION\"" \
           -I"$Q" -c "$Q/$f.c" -o "$OUT/obj/$f.o"
     done
     g++ -O2 -fPIC -I"$TP" -I"$OUT/shim" -I"$JH/include" -I"$JH/include/linux" \
         -c "$BR/js_bridge.cpp" -o "$OUT/obj/js_bridge.o"
-    g++ -shared -o "$OUT/libebook_js.so" "$OUT"/obj/*.o -ldl -lpthread -lm
+    g++ -shared -o "$OUT/libebook_js.so" "${OBJECTS[@]}" -ldl -lpthread -lm
     echo "built: $OUT/libebook_js.so"
     ;;
 esac

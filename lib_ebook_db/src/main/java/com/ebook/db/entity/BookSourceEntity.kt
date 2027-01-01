@@ -67,12 +67,12 @@ data class BookSourceEntity(
     val group: String = "小说",
 
     /**
-     * 书源格式出身（决策见 ADR-0029）：`native` = 原生规则书源（[ruleJson] 是本仓 `BookSourceRule`
+     * 书源格式出身（决策见 ADR-0072）：`native` = 原生规则书源（[ruleJson] 是本仓 `BookSourceRule`
      * （`lib_ebook_api`）的序列化）；`script` = 脚本书源（[ruleJson] 是社区通用格式的原始 JSON，
      * 整块存储不翻译）。两种格式共存于同一张表，本列是解析链路的**路由键**。
      *
      * 存枚举名而不是加 TypeConverter：判别列要能在 SQL 侧直接读写与排查，转换器链只是多一层失败面。
-     * 落库值一律小写（`native` / `script`，与 ADR-0029 的措辞一致），读取侧经 `lib_ebook_api` 的
+     * 落库值一律小写（`native` / `script`，与 ADR-0072 的措辞一致），读取侧经 `lib_ebook_api` 的
      * `SourceFormat.fromRaw` 还原成枚举，未知值按 native 处理——本模块依赖不到那个枚举，
      * 故此处只约定列的取值、不做校验。
      */

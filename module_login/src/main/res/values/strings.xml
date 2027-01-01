@@ -17,9 +17,6 @@
     <string name="next">下一步</string>
 
     <string name="print_new_pwd_again">请再次输入新密码</string>
-    <string name="define">确\u3000定</string>
-    <string name="interrupt">拦截</string>
-    <string name="logout">退出登录</string>
 
     <!-- 注册/验证身份/修改密码页标题与文案 -->
     <string name="title_reset_pwd">重置密码</string>

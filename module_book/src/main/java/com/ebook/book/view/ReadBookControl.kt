@@ -1,11 +1,10 @@
 package com.ebook.book.view
 
 import androidx.compose.runtime.Immutable
+import androidx.core.content.edit
 import androidx.core.graphics.toColorInt
 import com.ebook.book.R
-import com.ebook.common.util.SPUtil
-import com.xrn1997.common.BaseApplication.Companion.context
-import com.xrn1997.common.util.DisplayUtil
+import com.ebook.common.store.ReaderPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,7 +20,8 @@ import kotlinx.coroutines.flow.asStateFlow
 data class ReaderSettings(
     val textKindIndex: Int,
     val textSize: Int,
-    val textExtra: Int,
+    /** 段距（dp）：由页面按当前 density 换算，不能在单例初始化时固化成 px。 */
+    val textExtraDp: Float,
     val textDrawableIndex: Int,
     val textColor: Int,
     val textBackground: Int,
@@ -36,7 +36,7 @@ data class ReaderSettings(
  */
 object ReadBookControl {
 
-    private const val SP_NAME = "CONFIG"
+    private val preferences get() = ReaderPreferences.config
     const val DEFAULT_TEXT = 2
     const val DEFAULT_BG = 1
     const val DEFAULT_TURN_MODE = 0
@@ -45,7 +45,7 @@ object ReadBookControl {
     private const val TURN_MODE_COUNT = 2
 
     /** 字体样式 */
-    data class TextKind(val textSize: Int, val textExtra: Int)
+    data class TextKind(val textSize: Int, val textExtraDp: Float)
 
     /**
      * 背景主题
@@ -55,16 +55,16 @@ object ReadBookControl {
      */
     data class TextDrawable(val textColor: Int, val textBackground: Int, val labelRes: Int)
 
-    /** 字体样式列表（初始化一次） */
+    /** 字体样式列表（初始化一次；段距保持 dp，由渲染层按当前 density 换算） */
     private val textKindList: List<TextKind> = listOf(
-        TextKind(14, DisplayUtil.dp2px(context, 6.5f)),
-        TextKind(16, DisplayUtil.dp2px(context, 8f)),
-        TextKind(17, DisplayUtil.dp2px(context, 9f)),
-        TextKind(20, DisplayUtil.dp2px(context, 11f)),
-        TextKind(22, DisplayUtil.dp2px(context, 13f)),
-        TextKind(24, DisplayUtil.dp2px(context, 15f)),
-        TextKind(26, DisplayUtil.dp2px(context, 17f)),
-        TextKind(30, DisplayUtil.dp2px(context, 21f))
+        TextKind(14, 6.5f),
+        TextKind(16, 8f),
+        TextKind(17, 9f),
+        TextKind(20, 11f),
+        TextKind(22, 13f),
+        TextKind(24, 15f),
+        TextKind(26, 17f),
+        TextKind(30, 21f)
     )
 
     /** 背景主题列表（初始化一次，顺序即字体面板色卡的展示顺序） */
@@ -84,7 +84,7 @@ object ReadBookControl {
         private set
     var textSize: Int
         private set
-    var textExtra: Int
+    var textExtraDp: Float
         private set
     var textColor: Int
         private set
@@ -107,20 +107,20 @@ object ReadBookControl {
 
     init {
         // 从 SP 初始化（只读一次）
-        textKindIndex = SPUtil.get("textKindIndex", DEFAULT_TEXT, SP_NAME)
+        textKindIndex = preferences.getInt("textKindIndex", DEFAULT_TEXT)
         if (textKindIndex !in textKindList.indices) textKindIndex = DEFAULT_TEXT
         textSize = textKindList[textKindIndex].textSize
-        textExtra = textKindList[textKindIndex].textExtra
+        textExtraDp = textKindList[textKindIndex].textExtraDp
 
-        textDrawableIndex = SPUtil.get("textDrawableIndex", DEFAULT_BG, SP_NAME)
+        textDrawableIndex = preferences.getInt("textDrawableIndex", DEFAULT_BG)
         if (textDrawableIndex !in textDrawableList.indices) textDrawableIndex = DEFAULT_BG
         textColor = textDrawableList[textDrawableIndex].textColor
         textBackground = textDrawableList[textDrawableIndex].textBackground
 
-        canClickTurn = SPUtil.get("canClickTurn", true, SP_NAME)
-        canKeyTurn = SPUtil.get("canKeyTurn", true, SP_NAME)
+        canClickTurn = preferences.getBoolean("canClickTurn", true)
+        canKeyTurn = preferences.getBoolean("canKeyTurn", true)
 
-        turnModeIndex = SPUtil.get("turnModeIndex", DEFAULT_TURN_MODE, SP_NAME)
+        turnModeIndex = preferences.getInt("turnModeIndex", DEFAULT_TURN_MODE)
         // 越界回落默认：默认是左右翻页，老用户升级后行为不变，不会一觉醒来变成滚屏
         if (turnModeIndex !in 0 until TURN_MODE_COUNT) turnModeIndex = DEFAULT_TURN_MODE
     }
@@ -134,7 +134,7 @@ object ReadBookControl {
     private fun snapshot() = ReaderSettings(
         textKindIndex = textKindIndex,
         textSize = textSize,
-        textExtra = textExtra,
+        textExtraDp = textExtraDp,
         textDrawableIndex = textDrawableIndex,
         textColor = textColor,
         textBackground = textBackground,
@@ -156,8 +156,8 @@ object ReadBookControl {
         if (index !in textKindList.indices) return
         textKindIndex = index
         textSize = textKindList[index].textSize
-        textExtra = textKindList[index].textExtra
-        SPUtil.put("textKindIndex", index, SP_NAME)
+        textExtraDp = textKindList[index].textExtraDp
+        preferences.edit { putInt("textKindIndex", index) }
         publish()
     }
 
@@ -166,26 +166,26 @@ object ReadBookControl {
         textDrawableIndex = index
         textColor = textDrawableList[index].textColor
         textBackground = textDrawableList[index].textBackground
-        SPUtil.put("textDrawableIndex", index, SP_NAME)
+        preferences.edit { putInt("textDrawableIndex", index) }
         publish()
     }
 
     fun setCanClickTurn(enable: Boolean) {
         canClickTurn = enable
-        SPUtil.put("canClickTurn", enable, SP_NAME)
+        preferences.edit { putBoolean("canClickTurn", enable) }
         publish()
     }
 
     fun setCanKeyTurn(enable: Boolean) {
         canKeyTurn = enable
-        SPUtil.put("canKeyTurn", enable, SP_NAME)
+        preferences.edit { putBoolean("canKeyTurn", enable) }
         publish()
     }
 
     fun updateTurnModeIndex(index: Int) {
         if (index !in 0 until TURN_MODE_COUNT) return
         turnModeIndex = index
-        SPUtil.put("turnModeIndex", index, SP_NAME)
+        preferences.edit { putInt("turnModeIndex", index) }
         publish()
     }
 

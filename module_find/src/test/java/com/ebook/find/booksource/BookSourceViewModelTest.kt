@@ -1,5 +1,6 @@
 package com.ebook.find.booksource
 
+import app.cash.turbine.test
 import com.ebook.api.entity.BookSourceRule
 import com.ebook.api.entity.ContentRule
 import com.ebook.api.entity.FindRule
@@ -7,73 +8,32 @@ import com.ebook.api.entity.SearchRule
 import com.ebook.api.entity.ScriptSourceRule
 import com.ebook.api.entity.SourceFormat
 import com.ebook.common.analyze.source.BookSourceItem
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.test.StandardTestDispatcher
+import com.ebook.common.testing.ViewModelRule
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.advanceUntilIdle
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.test.setMain
 import org.json.JSONObject
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
-/**
- * [BookSourceViewModel] 的导入/导出与清单编排测试。
- *
- * 锁的是「用户点一下导入之后到底发生了什么」这六件事：
- * 1. **两种 JSON 形态都要吃下**（社区既有整包数组也有单条对象），整段读不出时给的是提示、
- *    不是空弹层；
- * 2. **预览不落库**：解析阶段一条都不能进 `addSource`，用户确认前必须可以反悔；
- * 3. **统计口径**：只把校验通过的条目落库，且「成功含覆盖 / 失败 = 校验未通过 + 写库失败」；
- * 4. **导出再导入是往返的**：导出的文件必须能原样导回，否则「备份书源」这句话是假的；
- * 5. **清单状态只带规则与出身**（`BookSourceItem` 现只有 `rule` + `format`）：应用不随包携带
- *    书源，表里每一行都是用户导入的、删除无保护；删除失败后的提示分流只看
- *    「清单里还有没有这一行」（理由见 `BookSourceViewModel.removeSource`），
- *    而 [FakeBookSourceManager] 的拒绝消息刻意与真实现不同措辞——用例因此锁住
- *    「提示不把跨模块文案当协议」；
- * 6. **两种出身各走各路**：按键集判别格式、警示只知情不拦导入、整块解不出的对象
- *    只坏它自己那一条、「将覆盖」要认得出被覆盖的是哪种出身、脚本书源不参与导出。
- *
- * 替身是 [FakeBookSourceManager]（手抄的内存实现，语义逐条对齐接口 KDoc）。
- * **`SourceStorageJson` 刻意不做成替身**：它是 `lib_book_common` 的真解码器（与 `addScriptSource`
- * 共用同一个实例），这里的用例因此能真跑到「社区 JSON 字段值漂移」这类解码失败，
- * 不必假造一个会抛的解码器；至于「预览的接受集 == 落库的接受集」这条本身，
- * 由 `lib_book_common` 的 `SourceStorageJsonTest` 与 `BookSourceManagerImplTest` 锁
- * （假件的 `addScriptSource` 是按正则取键的，本模块编译类路径上没有 `-json` 制品）。
- * 断言都走 [BookSourceViewModel.bookSourceState] 与假件的调用记录——一次性提示经状态流
- * 而不是命令通道下发，正是因为 lib_common 的命令通道在测试里观测不到（见 `SettingViewModelTest`）。
- *
- * 用 Robolectric 的理由：解析路径落在 `org.json`（Android SDK 自带），纯 JVM 下它是抛
- * 「Stub!」的桩实现。调度器仍全部挂在测试时钟上，故 [advanceUntilIdle] 就足够，
- * 不需要 `SettingViewModelTest` 里那种与真实 IO 线程轮询竞态的 awaitUntil。
- */
+/** Robolectric 提供 Android org.json，导入预览与提交沿用真实计划。 */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class BookSourceViewModelTest {
 
-    private val mainDispatcher = StandardTestDispatcher()
-
-    @Before
-    fun setUp() {
-        Dispatchers.setMain(mainDispatcher)
-    }
-
-    @After
-    fun tearDown() {
-        Dispatchers.resetMain()
-    }
+    @get:Rule val viewModels = ViewModelRule()
 
     /** 三面注入同一个假件：书源管理页同时消费清单、管理与编解码 */
-    private fun viewModelWith(fake: FakeBookSourceManager) = BookSourceViewModel(fake, fake, fake, SourceImportPlan(fake, fake, fake))
+    private fun viewModelWith(fake: FakeBookSourceManager) =
+        BookSourceViewModel(fake, fake, fake, SourceImportPlan(fake, fake)).also(viewModels::track)
 
     /** 四条规则齐备的规则；不设置 body/headers/method 等字段，好让「导出再导入」能逐字段相等 */
     private fun rule(
@@ -109,7 +69,7 @@ class BookSourceViewModelTest {
     """.trimIndent()
 
     @Test
-    fun `页面状态合并清单与默认源，已启用数只数启用项`(): Unit = runTest(mainDispatcher) {
+    fun `页面状态合并清单与默认源，已启用数只数启用项`(): Unit = runTest {
         val fake = FakeBookSourceManager(
             initial = listOf(
                 rule("https://a.example", name = "甲站", weight = 1),
@@ -119,8 +79,7 @@ class BookSourceViewModelTest {
         )
         val viewModel = viewModelWith(fake)
 
-        advanceUntilIdle()
-        val state = viewModel.bookSourceState.value
+        val state = viewModel.uiState.first { it.sources.isNotEmpty() }
         assertEquals("清单按 weight 定序，禁用项也留在列表里", 3, state.sources.size)
         assertEquals("乙站", state.sources.first().rule.name)
         assertEquals("默认源是启用清单的第一条", "https://b.example", state.defaultSourceUrl)
@@ -128,23 +87,21 @@ class BookSourceViewModelTest {
     }
 
     @Test
-    fun `全部禁用后页面状态里没有默认源`(): Unit = runTest(mainDispatcher) {
+    fun `全部禁用后页面状态里没有默认源`(): Unit = runTest {
         val fake = FakeBookSourceManager(initial = listOf(rule("https://a.example", name = "甲站")))
         val viewModel = viewModelWith(fake)
-        advanceUntilIdle()
-        assertEquals("https://a.example", viewModel.bookSourceState.value.defaultSourceUrl)
+        assertEquals("https://a.example", viewModel.uiState.first { it.sources.isNotEmpty() }.defaultSourceUrl)
 
-        viewModel.setEnabled("https://a.example", enabled = false)
-        advanceUntilIdle()
+        viewModel.dispatch(BookSourceIntent.SetEnabled("https://a.example", enabled = false))
 
-        val state = viewModel.bookSourceState.value
+        val state = viewModel.uiState.first { it.enabledCount == 0 && it.defaultSourceUrl == null }
         assertNull("没有任何启用源时不再有默认源（书城据此展示引导态）", state.defaultSourceUrl)
         assertEquals(0, state.enabledCount)
         assertEquals("源本身仍在清单里，只是禁用", 1, state.sources.size)
     }
 
     @Test
-    fun `导入数组形态的 JSON 得到逐条预览且顺序跟随文件`(): Unit = runTest(mainDispatcher) {
+    fun `导入数组形态的 JSON 得到逐条预览且顺序跟随文件`(): Unit = runTest {
         val viewModel = viewModelWith(FakeBookSourceManager())
 
         val items = viewModel.parseImportJson(
@@ -160,11 +117,11 @@ class BookSourceViewModelTest {
         assertEquals(2, items.size)
         assertEquals(listOf("甲站", "乙站"), items.map { it.displayName })
         assertTrue("两条都应校验通过", items.all { it.isValid })
-        assertEquals("预览必须同时进状态流供弹层渲染", items, viewModel.bookSourceState.value.preview)
+        assertEquals("预览必须同时进状态流供弹层渲染", items, viewModel.uiState.value.preview)
     }
 
     @Test
-    fun `导入单条对象形态的 JSON 也认`(): Unit = runTest(mainDispatcher) {
+    fun `导入单条对象形态的 JSON 也认`(): Unit = runTest {
         val viewModel = viewModelWith(FakeBookSourceManager())
 
         val items = viewModel.parseImportJson(sourceJson("甲站", "https://a.example"))
@@ -175,30 +132,31 @@ class BookSourceViewModelTest {
     }
 
     @Test
-    fun `读不出书源对象时给提示而不是弹一个空预览`(): Unit = runTest(mainDispatcher) {
+    fun `读不出书源对象时给提示而不是弹一个空预览`(): Unit = runTest {
         val fake = FakeBookSourceManager(initial = listOf(rule("https://a.example")))
         val viewModel = viewModelWith(fake)
         advanceUntilIdle()
 
         // 三种「文件里没有一个书源对象」的形态：纯文本、数组里没有对象、空串
-        listOf("这不是 JSON", "[1, 2, 3]", "").forEach { text ->
-            val items = viewModel.parseImportJson(text)
-            advanceUntilIdle()
+        viewModel.uiEffect.test {
+            listOf("这不是 JSON", "[1, 2, 3]", "").forEach { text ->
+                val items = viewModel.parseImportJson(text)
+                advanceUntilIdle()
 
-            assertTrue("「$text」应一条都解析不出", items.isEmpty())
-            assertNull("没有条目时不该弹一个空预览层", viewModel.bookSourceState.value.preview)
-            assertEquals(
-                "「$text」应给出可读性提示",
-                BookSourceViewModel.Notice.ImportUnreadable,
-                viewModel.bookSourceState.value.notice,
-            )
-            viewModel.consumeNotice()
+                assertTrue("「$text」应一条都解析不出", items.isEmpty())
+                assertNull("没有条目时不该弹一个空预览层", viewModel.uiState.value.preview)
+                assertEquals(
+                    "「$text」应给出可读性提示",
+                    BookSourceEffect.ShowNotice(BookSourceViewModel.Notice.ImportUnreadable),
+                    awaitItem(),
+                )
+            }
         }
-        assertEquals("解析阶段不得落库", emptyList<String>(), fake.addedUrls)
+        assertEquals(listOf(rule("https://a.example")), fake.rules())
     }
 
     @Test
-    fun `预览项里已存在同 URL 的标为将覆盖`(): Unit = runTest(mainDispatcher) {
+    fun `预览项里已存在同 URL 的标为将覆盖`(): Unit = runTest {
         val fake = FakeBookSourceManager(initial = listOf(rule("https://a.example", name = "甲站")))
         val viewModel = viewModelWith(fake)
 
@@ -220,7 +178,7 @@ class BookSourceViewModelTest {
     }
 
     @Test
-    fun `确认导入只落库校验通过的条目并按三类统计`(): Unit = runTest(mainDispatcher) {
+    fun `确认导入只落库校验通过的条目并按三类统计`(): Unit = runTest {
         val fake = FakeBookSourceManager(initial = listOf(rule("https://a.example", name = "甲站")))
         val viewModel = viewModelWith(fake)
         advanceUntilIdle()
@@ -235,23 +193,47 @@ class BookSourceViewModelTest {
             """.trimIndent()
         )
         advanceUntilIdle()
-        fake.addedUrls.clear()
 
-        viewModel.confirmImport(items)
-        advanceUntilIdle()
+        viewModel.uiEffect.test {
+            viewModel.dispatch(BookSourceIntent.ConfirmImport(items))
+            viewModel.dispatch(BookSourceIntent.ConfirmImport(items))
+            advanceUntilIdle()
 
-        assertEquals("丙站缺正文规则，不该被写库", listOf("https://a.example", "https://b.example"), fake.addedUrls)
-        assertEquals(
-            "统计口径：成功 2（其中覆盖 1），失败 1（校验未通过）",
-            BookSourceViewModel.Notice.Imported(success = 2, overwritten = 1, failed = 1),
-            viewModel.bookSourceState.value.notice,
-        )
-        assertNull("确认完必须收起预览层", viewModel.bookSourceState.value.preview)
-        assertEquals("落库后清单是甲(覆盖)/乙两条，丙没进来", 2, viewModel.bookSourceState.value.sources.size)
+            assertEquals(
+                "统计口径：成功 2（其中覆盖 1），失败 1（校验未通过）",
+                BookSourceEffect.ShowNotice(
+                    BookSourceViewModel.Notice.Imported(success = 2, overwritten = 1, failed = 1)
+                ),
+                awaitItem(),
+            )
+            expectNoEvents()
+        }
+        assertNull("确认完必须收起预览层", viewModel.uiState.value.preview)
+        val imported = viewModel.uiState.first { it.sources.size == 2 }
+        assertEquals(setOf("https://a.example", "https://b.example"), imported.sources.map { it.rule.url }.toSet())
     }
 
     @Test
-    fun `写库失败计入失败条数并另走失败上报`(): Unit = runTest(mainDispatcher) {
+    fun `预览后仅解析规则发生变化也要提示冲突并保留新规则`() = runTest {
+        val original = rule("https://a.example", name = "甲站")
+        val fake = FakeBookSourceManager(initial = listOf(original))
+        val viewModel = viewModelWith(fake)
+        val items = viewModel.parseImportJson(sourceJson("准备导入", original.url))
+        val newer = original.copy(ruleContent = ContentRule(content = "#new"))
+        fake.addSource(newer).getOrThrow()
+
+        viewModel.uiEffect.test {
+            viewModel.dispatch(BookSourceIntent.ConfirmImport(items))
+            assertEquals(
+                BookSourceEffect.ShowNotice(BookSourceViewModel.Notice.Imported(0, 0, 1, conflicts = 1)),
+                awaitItem(),
+            )
+        }
+        assertEquals(newer, fake.rules().single())
+    }
+
+    @Test
+    fun `写库失败计入失败条数并另走失败上报`(): Unit = runTest {
         val fake = FakeBookSourceManager()
         fake.failingAddUrls = setOf("https://b.example")
         val viewModel = viewModelWith(fake)
@@ -266,74 +248,77 @@ class BookSourceViewModelTest {
         )
         advanceUntilIdle()
 
-        viewModel.confirmImport(items)
-        advanceUntilIdle()
+        viewModel.uiEffect.test {
+            viewModel.dispatch(BookSourceIntent.ConfirmImport(items))
+            advanceUntilIdle()
 
-        assertEquals(
-            "两条都过了校验，但乙写库失败 → 成功 1 / 覆盖 0 / 失败 1",
-            BookSourceViewModel.Notice.Imported(success = 1, overwritten = 0, failed = 1),
-            viewModel.bookSourceState.value.notice,
-        )
+            val first = awaitItem()
+            assertTrue("写库失败应交由页面上报", first is BookSourceEffect.ReportError)
+            assertEquals(
+                "两条都过了校验，但乙写库失败 → 成功 1 / 覆盖 0 / 失败 1",
+                BookSourceEffect.ShowNotice(
+                    BookSourceViewModel.Notice.Imported(success = 1, overwritten = 0, failed = 1)
+                ),
+                awaitItem(),
+            )
+        }
     }
 
-    /**
-     * 清单里**还有这一行**时删除失败，提示不该编出一句人话——它交回只记日志的失败上报。
-     *
-     * 这是「删除失败的分流判据是清单里有没有这一行、不是 Manager 的消息措辞」的锁：
-     * 假件的拒绝消息刻意含「不在清单中」这段与真实现不同的字眼（见 [FakeBookSourceManager] 类注释），
-     * 若 [BookSourceViewModel.removeSource] 退回按关键字分流，本用例会拿到
-     * [BookSourceViewModel.Notice.DeleteMissing] 而非 null——而那会把一条本该只有日志的写库异常
-     * 说成「这个源已经没了」，把用户支去检查一个其实还在的清单。
-     */
     @Test
-    fun `行仍在清单里时删除失败只走失败上报不编人话`(): Unit = runTest(mainDispatcher) {
+    fun `行仍在清单里时删除失败只走失败上报不编人话`(): Unit = runTest {
         val fake = FakeBookSourceManager(initial = listOf(rule("https://a.example", name = "甲站")))
         fake.failingRemoveUrls = setOf("https://a.example")
         val viewModel = viewModelWith(fake)
-        advanceUntilIdle()
+        viewModel.uiState.first { it.sources.isNotEmpty() }
 
-        viewModel.removeSource("https://a.example")
-        advanceUntilIdle()
+        viewModel.uiEffect.test {
+            viewModel.dispatch(BookSourceIntent.RemoveSource("https://a.example"))
+            advanceUntilIdle()
 
-        assertNull(
-            "清单里查得到这一行，说明失败另有成因（写库异常等），不该弹「已不在清单中」",
-            viewModel.bookSourceState.value.notice,
-        )
+            val effect = awaitItem()
+            assertFalse(
+                "清单里查得到这一行，说明失败另有成因（写库异常等），不该弹「已不在清单中」",
+                effect is BookSourceEffect.ShowNotice,
+            )
+        }
         assertEquals("行必须还在清单里：不能提示失败却又把条目从界面上删掉", 1, fake.rules().size)
     }
 
     /** 「这一行已不在库里」的判据是清单里查不到它（而不是 Manager 消息里有没有「不存在」） */
     @Test
-    fun `删除不存在的源时给已不在清单中的解释`(): Unit = runTest(mainDispatcher) {
+    fun `删除不存在的源时给已不在清单中的解释`(): Unit = runTest {
         val viewModel = viewModelWith(FakeBookSourceManager())
 
-        viewModel.removeSource("https://gone.example")
-        advanceUntilIdle()
+        viewModel.uiEffect.test {
+            viewModel.dispatch(BookSourceIntent.RemoveSource("https://gone.example"))
+            advanceUntilIdle()
 
-        assertEquals(
-            BookSourceViewModel.Notice.DeleteMissing,
-            viewModel.bookSourceState.value.notice,
-        )
+            assertEquals(
+                BookSourceEffect.ShowNotice(BookSourceViewModel.Notice.DeleteMissing),
+                awaitItem(),
+            )
+        }
     }
 
     @Test
-    fun `删除任一源成功后不再发提示`(): Unit = runTest(mainDispatcher) {
+    fun `删除任一源成功后不再发提示`(): Unit = runTest {
         val fake = FakeBookSourceManager(
             initial = listOf(rule("https://a.example"), rule("https://b.example")),
         )
         val viewModel = viewModelWith(fake)
         advanceUntilIdle()
 
-        viewModel.removeSource("https://b.example")
-        advanceUntilIdle()
+        viewModel.uiEffect.test {
+            viewModel.dispatch(BookSourceIntent.RemoveSource("https://b.example"))
+            advanceUntilIdle()
 
-        assertEquals(listOf("https://b.example"), fake.removedUrls)
-        assertEquals("清单只剩另一条", 1, viewModel.bookSourceState.value.sources.size)
-        assertNull("删除成功由清单变化自证，不额外弹一条", viewModel.bookSourceState.value.notice)
+            assertEquals("https://a.example", viewModel.uiState.first { it.sources.size == 1 }.sources.single().rule.url)
+            expectNoEvents()
+        }
     }
 
     @Test
-    fun `导出的全部书源能被原样解析回预览`(): Unit = runTest(mainDispatcher) {
+    fun `导出的全部书源能被原样解析回预览`(): Unit = runTest {
         val fake = FakeBookSourceManager(
             initial = listOf(
                 rule("https://a.example", name = "甲站", weight = 1),
@@ -366,14 +351,24 @@ class BookSourceViewModelTest {
     }
 
     @Test
-    fun `库里没有书源时导出空串`(): Unit = runTest(mainDispatcher) {
+    fun `文件选择器返回前不能覆盖待导出的清单，结果只能取一次`() = runTest {
+        val model = viewModelWith(FakeBookSourceManager())
+        assertTrue(model.stageExport("甲"))
+        assertFalse(model.stageExport("乙"))
+        assertEquals("甲", model.takeExport())
+        assertNull(model.takeExport())
+        assertTrue(model.stageExport("丙"))
+    }
+
+    @Test
+    fun `库里没有书源时导出空串`(): Unit = runTest {
         val viewModel = viewModelWith(FakeBookSourceManager())
 
         assertEquals("", viewModel.exportAll())
     }
 
     @Test
-    fun `设为默认会转发到管理器且顺带启用由管理器负责`(): Unit = runTest(mainDispatcher) {
+    fun `设为默认会转发到管理器且顺带启用由管理器负责`(): Unit = runTest {
         val fake = FakeBookSourceManager(
             initial = listOf(
                 rule("https://a.example", name = "甲站", weight = 0),
@@ -384,17 +379,16 @@ class BookSourceViewModelTest {
         advanceUntilIdle()
 
         // 页面不必「先启用、再设默认」：setDefaultSource 自己会把禁用源带上（接口 KDoc 的副作用）
-        viewModel.setDefaultSource("https://b.example")
+        viewModel.dispatch(BookSourceIntent.SetDefaultSource("https://b.example"))
         advanceUntilIdle()
 
-        assertEquals(listOf("https://b.example"), fake.defaultCalls)
-        val state = viewModel.bookSourceState.value
+        val state = viewModel.uiState.first { it.defaultSourceUrl == "https://b.example" && it.enabledCount == 2 }
         assertEquals("https://b.example", state.defaultSourceUrl)
         assertEquals("被设为默认的禁用源应同时变为启用，否则默认源成了禁用态", 2, state.enabledCount)
     }
 
     @Test
-    fun `预览项校验不通过时保留全部原因供弹层展示`(): Unit = runTest(mainDispatcher) {
+    fun `预览项校验不通过时保留全部原因供弹层展示`(): Unit = runTest {
         val viewModel = viewModelWith(FakeBookSourceManager())
 
         // 一条既没有搜索地址也没有解析规则的 JSON（只有名称与地址是好的）
@@ -434,7 +428,7 @@ class BookSourceViewModelTest {
     }
 
     @Test
-    fun `脚本书源按特征键判为脚本出身并给出三项警示`(): Unit = runTest(mainDispatcher) {
+    fun `脚本书源按特征键判为脚本出身并给出三项警示`(): Unit = runTest {
         val fake = FakeBookSourceManager()
         val viewModel = viewModelWith(fake)
 
@@ -468,48 +462,33 @@ class BookSourceViewModelTest {
             emptyList<ValidationReason>(),
             (item.validation as? ValidationResult.Invalid)?.reasons.orEmpty(),
         )
-        assertEquals("预览阶段一条都不落库", emptyList<String>(), fake.addedUrls)
+        assertTrue(fake.observeSources().first().isEmpty())
     }
 
     @Test
-    fun `确认导入脚本项交出的是原文整块且不走 addSource`(): Unit = runTest(mainDispatcher) {
+    fun `脚本导入保留预览原文和模型未声明的规则字段`() = runTest {
         val fake = FakeBookSourceManager()
         val viewModel = viewModelWith(fake)
-
         val items = viewModel.parseImportJson(
             scriptSourceJson("甲脚本站", "https://s.example", content = "<js>getHost()</js>")
         )
-        advanceUntilIdle()
-        val shownRaw = items.single().scriptRawJson
 
-        viewModel.confirmImport(items)
-        advanceUntilIdle()
-
-        assertEquals("脚本项不走原生写面", emptyList<String>(), fake.addedUrls)
+        viewModel.uiEffect.test {
+            viewModel.dispatch(BookSourceIntent.ConfirmImport(items))
+            assertEquals(
+                BookSourceEffect.ShowNotice(BookSourceViewModel.Notice.Imported(1, 0, 0)),
+                awaitItem(),
+            )
+        }
         val written = fake.scriptRawSources().getValue("https://s.example")
-        assertEquals("确认时写下去的必须是预览那一份原文", shownRaw, written)
-        // 注意不能直接对原文做子串比较：`obj.toString()` 会把斜杠转义成 `\/`（真解码会还原，
-        // 见 FakeBookSourceManager 的同一条说明），所以这里用 org.json 把存进去的文本再解一遍，
-        // 断言的是「那个值还在」而不是「那串字面量长得一样」
-        val writtenJson = JSONObject(written)
-        assertEquals(
-            "零翻译：模型未声明的规则键与脚本内容都得原样留着（转一道就会全丢）",
-            "<js>getHost()</js>",
-            writtenJson.getJSONObject("ruleContent").getString("content"),
-        )
-        assertTrue(
-            "搜索模板这类模型看不见的顶层键也要留在原文里",
-            writtenJson.has("searchUrl"),
-        )
-        assertEquals(
-            "脚本项计入成功条数",
-            BookSourceViewModel.Notice.Imported(success = 1, overwritten = 0, failed = 0),
-            viewModel.bookSourceState.value.notice,
-        )
+        assertEquals(items.single().scriptRawJson, written)
+        val json = JSONObject(written)
+        assertEquals("<js>getHost()</js>", json.getJSONObject("ruleContent").getString("content"))
+        assertTrue(json.has("searchUrl"))
     }
 
     @Test
-    fun `脚本书源里坏一条不该带崩整包`(): Unit = runTest(mainDispatcher) {
+    fun `脚本书源里坏一条不该带崩整包`(): Unit = runTest {
         val fake = FakeBookSourceManager()
         val viewModel = viewModelWith(fake)
 
@@ -546,24 +525,24 @@ class BookSourceViewModelTest {
         assertTrue("其余条目不受影响：好脚本项通过", items.first { it.displayName == "好脚本站" }.isValid)
         assertTrue("其余条目不受影响：好原生项通过", items.first { it.displayName == "甲规则站" }.isValid)
 
-        viewModel.confirmImport(items)
-        advanceUntilIdle()
+        viewModel.uiEffect.test {
+            viewModel.dispatch(BookSourceIntent.ConfirmImport(items))
+            advanceUntilIdle()
 
-        assertEquals("只有原生那条走 addSource", listOf("https://native.example"), fake.addedUrls)
-        assertEquals(
-            "好脚本条目照常入库，坏的那条不在其中",
-            listOf("https://good.example"),
-            fake.scriptRawSources().keys.toList(),
-        )
-        assertEquals(
-            "统计口径：成功 2 / 失败 1（校验未通过）",
-            BookSourceViewModel.Notice.Imported(success = 2, overwritten = 0, failed = 1),
-            viewModel.bookSourceState.value.notice,
-        )
+            assertEquals(
+                "统计口径：成功 2 / 失败 1（校验未通过）",
+                BookSourceEffect.ShowNotice(
+                    BookSourceViewModel.Notice.Imported(success = 2, overwritten = 0, failed = 1)
+                ),
+                awaitItem(),
+            )
+        }
+        assertEquals("https://native.example", fake.rules().single().url)
+        assertEquals(setOf("https://good.example"), fake.scriptRawSources().keys)
     }
 
     @Test
-    fun `将覆盖判定认得跨出身的同URL行`(): Unit = runTest(mainDispatcher) {
+    fun `将覆盖判定认得跨出身的同URL行`(): Unit = runTest {
         val fake = FakeBookSourceManager(initial = listOf(rule("https://a.example", name = "甲站")))
         val viewModel = viewModelWith(fake)
         advanceUntilIdle()
@@ -578,8 +557,8 @@ class BookSourceViewModelTest {
         )
         assertEquals(SourceFormat.NATIVE, scriptItem.overwriteFormat)
 
-        viewModel.confirmImport(scriptItems)
-        advanceUntilIdle()
+        viewModel.dispatch(BookSourceIntent.ConfirmImport(scriptItems))
+        viewModel.uiState.first { it.sources.singleOrNull()?.format == SourceFormat.SCRIPT }
 
         // ② 反向：库里现在是脚本行，导一条同 URL 的原生规则
         //    旧写法拿 getAllSources() 预取 URL 集合判覆盖，那个面看不见脚本行，
@@ -590,17 +569,14 @@ class BookSourceViewModelTest {
         assertTrue(nativeItem.willOverwrite)
         assertEquals("覆盖的是脚本出身", SourceFormat.SCRIPT, nativeItem.overwriteFormat)
 
-        viewModel.confirmImport(nativeItems)
-        advanceUntilIdle()
-
-        // 一主键一行：写原生就把那条脚本行整行换掉了。库里如果同时留着两份，
-        // getFormatByUrl 就会报出被覆盖前的出身，下一步预览又是错的
+        viewModel.dispatch(BookSourceIntent.ConfirmImport(nativeItems))
+        viewModel.uiState.first { it.sources.singleOrNull()?.format == SourceFormat.NATIVE }
         assertEquals(listOf("https://a.example"), fake.rules().map { it.url })
         assertTrue("脚本行不再残留", fake.scriptRawSources().isEmpty())
     }
 
     @Test
-    fun `脚本书源不参与导出`(): Unit = runTest(mainDispatcher) {
+    fun `脚本书源不参与导出`(): Unit = runTest {
         val fake = FakeBookSourceManager(initial = listOf(rule("https://a.example", name = "甲站")))
         val viewModel = viewModelWith(fake)
         val scriptItem = BookSourceItem(
@@ -650,7 +626,6 @@ class BookSourceViewModelTest {
             nativeRule = native,
             scriptRule = script,
             validation = ValidationResult.Valid,
-            willOverwrite = false,
         )
 
         val nativeItem = previewItem(SourceFormat.NATIVE, native = nativeRule)

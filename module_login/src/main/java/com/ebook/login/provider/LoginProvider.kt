@@ -1,11 +1,11 @@
 package com.ebook.login.provider
 
+import com.ebook.common.BookApplication
 import com.ebook.common.provider.ILoginProvider
 import com.ebook.login.repository.UserRepository
 import com.ebook.login.repository.UserRepositoryEntryPoint
 import com.therouter.inject.ServiceProvider
 import com.therouter.inject.Singleton
-import com.xrn1997.common.BaseApplication.Companion.context
 import dagger.hilt.android.EntryPointAccessors
 
 /**
@@ -21,13 +21,11 @@ import dagger.hilt.android.EntryPointAccessors
 @Singleton
 @ServiceProvider
 class LoginProvider : ILoginProvider {
-    private var userRepository: UserRepository
-
-    init {
-        val entryPoint = EntryPointAccessors.fromApplication(
-            context, UserRepositoryEntryPoint::class.java
-        )
-        userRepository = entryPoint.getUserRepository()
+    private val userRepository: UserRepository by lazy {
+        EntryPointAccessors.fromApplication(
+            BookApplication.requireApplication(),
+            UserRepositoryEntryPoint::class.java,
+        ).getUserRepository()
     }
 
     /** 作废服务端会话：服务端会作废该用户全部 refresh token（见 ADR-0008） */

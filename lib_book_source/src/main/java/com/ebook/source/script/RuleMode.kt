@@ -22,7 +22,7 @@ internal data class RuleHead(val mode: RuleMode, val body: String, val reverse: 
  *
  * 词法层只**识别**模式，求值在 `ScriptRuleEvaluator`，而三种特殊模式的下场并不相同：[JS] 已接
  * 沙箱执行器（本机没装配桥时才抛 `JsEvaluationPendingException`）；[XPATH] 与 [UNSUPPORTED]
- * （`@cache:`）都在求值时抛 `UnsupportedRuleFeatureException` 明确拒绝（XPath 判为延后，见 ADR-0029），
+ * （`@cache:`）都在求值时抛 `UnsupportedRuleFeatureException` 明确拒绝（XPath 判为延后，见 ADR-0072），
  * 区别只在装载期：两者连同 [JS] 一起被记进 `ScriptRuleSet.unsupported`，`@cache:` 额外把自己的
  * 路径登记为 irregular。**那份能力清单目前没有任何 UI 消费者**（只有内部记着，导入预览看不到它），
  * 将来要出逐项警示是从这份数据接，别假设用户已经看得见。识别出来却不实现，和静默当成默认模式解错，

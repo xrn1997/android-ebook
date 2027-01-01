@@ -17,7 +17,7 @@ Status: accepted
 
 2. **EPUB 解析流程**（`java.util.zip.ZipFile` + jsoup，均为既有运行时能力）：
    - `META-INF/container.xml` 的 `rootfile/@full-path` 定位 OPF；
-   - OPF 的 `metadata`（`dc:title`、`dc:creator`）产出 `LocalBookMeta`；`manifest` 中 `properties="cover-image"`（或 EPUB2 的 `<meta name="cover">`）定位封面，由 `extractCover` 写入暂存目录；
+   - OPF 的 `metadata`（`dc:title`、`dc:creator`）产出 `ParsedBookMeta`；`manifest` 中 `properties="cover-image"`（或 EPUB2 的 `<meta name="cover">`）定位封面，由 `extractCover` 写入暂存目录；
    - 按 `spine` 的 `itemref` 顺序读取 XHTML，jsoup 提取章节标题与正文段落，跳过 `properties="nav"` / `application/x-dtbncx+xml` 导航文档；没有正文的章跳过。
 
 3. **正文按段落落章文件，读取时规范化**：`buildChapters` 把每章段落写入 `BookStore` 的章文件，`ChapterEntry.contentRef` 指向该文件；`book_content` 表与 `BookContentEntity` 已不存在。存储保留原文，`BookRepository` 在读取时经 `TextNormalizer.cleanParagraphs` 统一换行、去 BOM、把行内连续空白折叠为一个空格；段首缩进由渲染层补，不进存储。正文内嵌图片第一阶段忽略，不转富文本。

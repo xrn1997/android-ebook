@@ -2,7 +2,6 @@ package com.ebook.me.mvvm.viewmodel
 
 import com.ebook.api.entity.BookSourceRule
 import com.ebook.api.entity.SourceDefinition
-import com.ebook.api.entity.SourceFormat
 import com.ebook.common.analyze.source.BookSourceItem
 import com.ebook.common.analyze.source.SourceCatalog
 import kotlinx.coroutines.flow.Flow
@@ -37,8 +36,8 @@ internal class FakeSourceCatalog(
 
     override suspend fun getAllSources(): List<BookSourceRule> = sortedRows()
 
-    override suspend fun getFormatByUrl(url: String): SourceFormat? =
-        rows[url]?.let { SourceFormat.NATIVE }
+    override suspend fun getDefinition(url: String): SourceDefinition? =
+        getAllSources().find { it.url == url }?.let { SourceDefinition.Native(it) }
 
     override fun observeSources(): Flow<List<BookSourceItem>> =
         tick.map { sortedRows().map { BookSourceItem(rule = it) } }

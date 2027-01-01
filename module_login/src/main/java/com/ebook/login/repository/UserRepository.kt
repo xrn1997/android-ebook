@@ -10,7 +10,6 @@ import com.ebook.api.service.user.AccountSignIn
 import com.ebook.api.service.user.missingPayloadAs
 import com.ebook.common.domain.UserSession
 import com.ebook.common.mapper.toUserSession
-import com.xrn1997.common.mvvm.model.BaseModel
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
@@ -36,7 +35,7 @@ import javax.inject.Singleton
 class UserRepository @Inject constructor(
     private val accountSignIn: AccountSignIn,
     private val accountPassword: AccountPassword,
-) : BaseModel() {
+) {
 
     /**
      * 注册发码（注册专用端点，与忘记密码发码分离）
@@ -53,8 +52,8 @@ class UserRepository @Inject constructor(
     /** 登录（邮箱 + 密码）：成功返回服务端下发的会话（身份 + 双 token）。 */
     suspend fun login(email: String, password: String): Result<UserSession> =
         accountSignIn.login(LoginRequest(email, password))
-            .map { it.toUserSession() }
-            .missingPayloadAs("登录失败：返回数据为空")
+            .mapCatching { it.toUserSession() }
+            .missingPayloadAs("登录失败：返回数据不完整")
 
     /** 登出：服务端作废该用户全部 refresh token，本地会话由调用方清理。 */
     suspend fun logout(): Result<Unit> = accountSignIn.logout()

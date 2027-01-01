@@ -135,6 +135,17 @@ class ElementBackendsTest {
     }
 
     @Test
+    fun `all 和 html 保留增补平面字符并正确转义文本和属性`() {
+        // U+1D800 的低 16 位落入代理区，但整个码点是合法字符。
+        val content = "𠮷📖\uD836\uDC00 &amp; &lt;章&gt;"
+        val outer = """<span title="𠮷📖 &amp; &quot;甲&quot;">$content</span>"""
+        val input = RuleValue.Page(outer)
+        assertEquals(RuleResult.Texts(listOf(outer)), eval("tag.span@all", input))
+        assertEquals(RuleResult.Texts(listOf(content)), eval("tag.span@html", input))
+        assertEquals(RuleResult.Texts(listOf("𠮷📖\uD836\uDC00 & <章>")), eval("tag.span@text", input))
+    }
+
+    @Test
     fun `反序前缀让列表倒过来`() {
         // 2a 的 RuleMode 只在 `-` 之后紧跟**已知标志**时才剥反序号（语料实证是 `-:`），
         // 所以这里写显式的 `@@`。「`-class.name@text` 这种无标志链式算不算反序」规格没有答案，

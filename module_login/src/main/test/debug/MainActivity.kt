@@ -16,7 +16,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import com.ebook.common.domain.UserSessionManager
 import com.ebook.common.event.KeyCode
-import com.ebook.common.util.SPUtil
 import com.ebook.login.R
 import com.therouter.TheRouter.build
 import com.therouter.router.Route
@@ -25,16 +24,7 @@ import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
-/**
- * module_login 独立运行入口：登录/注册/拦截测试/退出登录四个按钮。
- *
- * 共享基座负责主题、edge-to-edge、状态栏与双击退出；本页只在 [DebugHostContent] 里给出
- * 调试入口。`@Route` 到 [KeyCode.Main.MAIN_PATH] 的原因不变：独立模式不编译 module_main，
- * 登录成功后的「主动跳主页」要靠该路径清栈；找不到路由时只记日志，登录页会露在中间页上。
- *
- * 退出登录经 [UserSessionManager.endSession] 清会话（三处镜像一并失效）——
- * 此前只 `SPUtil.remove(SP_IS_LOGIN)`，`user_session` 与内存态里的旧凭证会一直残留。
- */
+/** 接收登录成功后回到主页的路由，供单模块验证拦截与退出。 */
 @AndroidEntryPoint
 @Route(path = KeyCode.Main.MAIN_PATH)
 class MainActivity : DebugHostActivity() {
@@ -46,7 +36,7 @@ class MainActivity : DebugHostActivity() {
     override fun DebugHostContent() {
         DebugEntryScreen(
             onLogin = {
-                if (SPUtil.get(KeyCode.Login.SP_IS_LOGIN, false)) {
+                if (userSessionManager.currentUser.value != null) {
                     showShort(this, "已经登录")
                 } else {
                     build(KeyCode.Login.LOGIN_PATH).navigation()
@@ -63,9 +53,9 @@ class MainActivity : DebugHostActivity() {
                     .navigation()
             },
             onExit = {
-                showShort(this, "退出登录成功")
-                // endSession 的失败日志与线程契约都在接口里（ADR-0056），调试页只管发起
-                lifecycleScope.launch { userSessionManager.endSession() }
+                lifecycleScope.launch {
+                    if (userSessionManager.endSession()) showShort(this@MainActivity, "退出登录成功")
+                }
             },
         )
     }

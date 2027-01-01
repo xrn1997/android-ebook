@@ -28,7 +28,7 @@ Status: accepted
 - **零新增即终止 vs 允许跨页重叠**：只拦「整页全是旧条目」；每页粘一条上页末章的部分重叠站点不受影响（新增按去重后的条目数计）。
 - **分页中途网络失败整次抛出 vs 返回部分列表**：静默接受半本目录会让用户以为书就这几章，比报错更难查——与单页时代「失败即失败」的契约一致，调用方按失败刷新。
 - **防御上限 2 万章的代价**：极端长篇真超 2 万章会被截断（可调常量，属可接受罕见度）；不设独立请求数上限——每页至少 1 条新增才继续，页数 ≤ 章节数，病态场景的请求上限同为 2 万，仅「规则配错且去重失效」时可达。
-- **存量章地址不迁移**：`content_ref` 既是 `chapter_list` 的主键，也是 `ChapterTocDiff` 判定追加的唯一身份依据；旧基准写回的地址与新解析结果对不上，本地末章在远端目录里找不到，追更因此判 `Diverged` 并停止更新（结论已写进 `final_refresh_data`，重试无意义）。替代方案是按新基准重写存量主键——那要猜每行原本来自哪一页，且撞 `content_ref` 的整行 REPLACE 会静默把既有行搬到表尾。这些地址本就指错（点开是 404 或不相干页），故取「让受影响条目停更、由用户手动重加目录或换源」，不等它自愈。
+- **存量章地址不迁移**：`content_ref` 既是 `chapter_list` 复合主键中的章定位符，也是 `ChapterTocDiff` 判定追加的唯一身份依据；旧基准写回的地址与新解析结果对不上，本地末章在远端目录里找不到，追更因此判 `Diverged` 并停止更新（结论已写进 `final_refresh_data`，重试无意义）。替代方案是按新基准重写存量主键——那要猜每行原本来自哪一页，且撞 `content_ref` 的整行 REPLACE 会静默把既有行搬到表尾。这些地址本就指错（点开是 404 或不相干页），故取「让受影响条目停更、由用户手动重加目录或换源」，不等它自愈。
 - **「浏览器语义」不含点段折叠**：浏览器会把 `/a/b/../x.html` 折成 `/a/x.html`，`TocPageUrl.join` 只做目录拼接，`../x.html`、`./x.html` 原样叠在基准目录后。请求侧 `HttpUrl` 会归一化，页面照常取得到；留在落库侧的代价是 `content_ref` 存未归一串，同一章的两种拼法不互认（去重与回环判定认不出重复）。补折叠要付的是**另一批**存量条目停更——那些当前追更正常的条目会按新键重解析、与本地末章对不上，而收益只是键的形态整齐，故按上一条同一取舍不做。口径由 `TocPagerTest` 锁形，规格 [§6.5](../specs/book-source-rule-grammar.md) 是事实源。
 
 ## 下游影响
@@ -38,7 +38,6 @@ Status: accepted
 - `lib_book_source`（解析器现居此模块，包结构在后续按业务域重排中移动过）：`getChapterList` 改走新增的 `TocPager`/`TocPageUrl`（`JsoupBookParser.kt` 的文件级 internal 对象，与 `ListPageUrl`/`ChapterPageMatcher` 同文件）。当时随包的内置清单也删掉了 `ruleRank` 段（该清单已随「应用不随包携带任何书源」整体删除）。无分页配置的书源行为不变。
 - `lib_book_common`：`LibraryCacheData` 删置空语句。
 - `module_find`：两处书库相关测试断言同步。
-- 调用方（`BookDetailViewModel`/`BookShelfManager`/`BookRepository`）零改动——接口签名未变。
 - 页内相对地址的落位统一经 `TocPageUrl.join`：搜索/分类页的基准由 `BookSourceNetwork.absoluteUrl` 给出，保证「解析用的那一页」与「真正请求的那一页」同源；`absoluteUrl` 自身的形态判据与 join 前三条对齐（`http(s)://` 大小写都认、`//` 取源根 scheme），否则「同源」只在拼接结果上成立、在形态识别上不成立。口径的事实源是规格 §6.5，本仓不变量摘要在 [`docs/architecture.md`](../architecture.md) §6.5。
 
 锚点：`TocRule.pageUrl`；`TocRule.nextPage`；`TocPager`；`TocPageUrl.join`；`BookSourceNetwork.absoluteUrl`；`JsoupBookParserTest`；`TocPagerTest`
