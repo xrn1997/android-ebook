@@ -1,28 +1,19 @@
 package com.ebook.db.entity
 
-import android.os.Parcelable
 import androidx.room3.ColumnInfo
 import androidx.room3.Entity
 import androidx.room3.Ignore
 import androidx.room3.PrimaryKey
 import com.ebook.db.event.DBCode
-import kotlinx.parcelize.Parcelize
 
 /**
  * 书架item
  */
-@Parcelize
 @Entity(tableName = "book_shelf")
 data class BookShelfEntity(
-    /**
-     * 对应BookInfo noteUrl;
-     */
     @PrimaryKey
     @ColumnInfo(name = "note_url")
-    var noteUrl: String = String(),
-    /**
-     * 当前章节 （包括番外）
-     */
+    var noteUrl: String = "",
     @ColumnInfo(name = "dur_chapter")
     var durChapter: Int = 0,
     @ColumnInfo(name = "dur_chapter_page")
@@ -40,7 +31,7 @@ data class BookShelfEntity(
      * 禁用某源不切断归属（禁用的源仍解析得到自己的书），删除该源才会让这本书解析不出来。
      */
     @ColumnInfo(name = "tag")
-    var tag: String = String(),
+    var tag: String = "",
     /**
      * 本地书的格式名（`BookFormat` 枚举名），网络书为 null。与 [textCharset] 一起构成
      * 重解析所需的全部信息；路由 reader 也读它。
@@ -72,6 +63,9 @@ data class BookShelfEntity(
     var progressOffset: Int? = null,
     @ColumnInfo(name = "progress_context")
     var progressContext: String? = null,
+    /** 每次首次入架时分配，进度和目录更新不变。用于识别删除后同地址重加的书。 */
+    @ColumnInfo(name = "entry_id", defaultValue = "''")
+    var entryId: String = "",
     /**
      * 书籍信息（不存入数据库，由 UI 层填充）
      */
@@ -82,7 +76,7 @@ data class BookShelfEntity(
      */
     @Ignore
     var chapterList: List<ChapterListEntity> = emptyList(),
-) : Parcelable {
+) {
     companion object {
         /**
          * 更新时间间隔 至少

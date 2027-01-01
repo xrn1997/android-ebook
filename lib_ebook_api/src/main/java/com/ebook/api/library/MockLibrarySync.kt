@@ -1,9 +1,8 @@
 package com.ebook.api.library
 
 import android.content.Context
-import com.ebook.api.service.user.loginFixture
 import com.ebook.api.utils.CoroutineAdapter.ApiException
-import com.ebook.api.utils.TestAssetManager
+import com.ebook.api.utils.MockAssets
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
 import java.time.Instant
@@ -17,9 +16,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.ExperimentalSerializationApi
-import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.encodeToJsonElement
@@ -28,17 +25,18 @@ import kotlinx.serialization.json.jsonObject
 
 /**
  * mock 与独立调试宿主共用的单账号书库。初始为空，所有清单均随写入变化，无法用静态资产回放。
- * 仅进程内持有索引。文件存放在自己的缓存目录，避免整本读进内存或引用随后会被清理的上传副本。
+ * 索引只在进程内存活。模拟服务的原件与客户端缓存隔离，不参与系统备份。
  */
 @Singleton
 class MockLibrarySync @Inject constructor(
     @ApplicationContext context: Context,
-    private val json: Json,
-    assets: TestAssetManager,
-) : LibrarySync {
-    private val me by lazy { requireNotNull(assets.loginFixture(json)) }
-    private val cache by lazy {
-        File(context.cacheDir, "mock-library").apply {
+    assets: MockAssets,
+) : LibraryRevisions, LibraryCatalog, LibraryDocuments, LibraryProgress,
+    LibrarySharing, LibraryKeys, LibraryExport {
+    private val me by lazy { assets.user }
+    private val json = assets.json
+    private val originals by lazy {
+        File(context.noBackupFilesDir, "mock-library").apply {
             mkdirs()
             // 上一进程的索引已丢弃，旧文件不再有可见条目。
             listFiles()?.forEach { if (it.isFile) it.delete() }
@@ -129,7 +127,7 @@ class MockLibrarySync @Inject constructor(
     override suspend fun upload(file: File, title: String, author: String, format: String): LibraryBook = access {
         fileMime(format)
         require(file.isFile && file.length() in 1..LIBRARY_MAX_FILE_BYTES)
-        val copy = File.createTempFile("book-", ".$format", cache)
+        val copy = File.createTempFile("book-", ".$format", originals)
         try {
             val hash = file.inputStream().use { it.copyAndHash(copy, LIBRARY_MAX_FILE_BYTES) }
             require(copy.length() in 1..LIBRARY_MAX_FILE_BYTES)
@@ -164,7 +162,7 @@ class MockLibrarySync @Inject constructor(
 
     override suspend fun savePosition(bookId: Long, baseRevision: Long, locator: JsonObject): LibraryPosition = access {
         if (bookId !in books) missing()
-        if (baseRevision < 0 || locator.isEmpty() || locator.toString().toByteArray().size > 16 * 1024) {
+        if (baseRevision < 0 || locator.isEmpty() || locator.toString().toByteArray().size > MAX_LOCATOR_BYTES) {
             throw ApiException("A0400", "阅读位置无效")
         }
         checkRevision(baseRevision, positions[bookId]?.revision)
@@ -229,7 +227,7 @@ class MockLibrarySync @Inject constructor(
                 }
             },
         )
-        destination.writeArchive(json) { temp ->
+        destination.writeArchive { temp ->
             ZipOutputStream(temp.outputStream().buffered()).use { zip ->
                 zip.putNextEntry(ZipEntry(ARCHIVE_MANIFEST))
                 json.encodeToStream(manifest, zip)
@@ -243,15 +241,6 @@ class MockLibrarySync @Inject constructor(
         }
     }
 }
-
-/** 导出的 v1 清单保存原始 JSON 字符串，在线读写则传 JSON 对象。 */
-@Serializable
-private data class ArchivedPosition(
-    @SerialName("book_id") val bookId: Long,
-    val revision: Long,
-    val locator: String,
-    @SerialName("updated_at") val updatedAt: String,
-)
 
 @Serializable
 private data class MockManifest(

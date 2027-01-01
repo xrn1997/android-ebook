@@ -1,7 +1,7 @@
 package com.ebook.book.view
 
 import androidx.test.core.app.ApplicationProvider
-import com.ebook.common.util.SPUtil
+import com.ebook.common.store.ReaderPreferences
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertSame
@@ -24,8 +24,7 @@ class ReadBookControlTest {
 
     @Before
     fun setUp() {
-        // ReadBookControl 是 object：初始化时要真 Context（SPUtil），与仓内其他 Robolectric 用例同一跑法
-        SPUtil.init(ApplicationProvider.getApplicationContext())
+        ReaderPreferences.init(ApplicationProvider.getApplicationContext())
     }
 
     @Test

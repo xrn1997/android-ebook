@@ -1,6 +1,5 @@
 package com.ebook.book.reader
 
-import com.ebook.db.entity.BookShelfEntity
 import java.security.MessageDigest
 
 /**
@@ -29,6 +28,3 @@ data class ReaderTextAnchor(val offset: Int, val contextSha256: String) {
         }
     }
 }
-
-/** 只作为进程内启动参数传递。用户确认恢复后，仍到实际显示并离开阅读器才落库。 */
-internal data class ReaderResume(val shelf: BookShelfEntity, val anchor: ReaderTextAnchor?)

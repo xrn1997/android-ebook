@@ -29,13 +29,13 @@ Status: accepted
    理由：一次性副作用的可靠重放与收集已由 `MviViewModel` + `BaseMviComposeActivity` 承担；分页游标、并发在途闸门与刷新结束顺序已由上游 `PaginationController` + `RefreshController` 单点收口，继续保留本地会话只会造出两套并行分页状态机。
 
 4. **`FailureReport.kt` 收口为纯 Kotlin 顶层函数**：
-   - 将原先挂在 `BaseViewModel<*>` 上的扩展方法改为顶层 `shouldSilenceFailure` 与 `reportFailure(tag, exception, message, onShow)`；
+   - 将原先挂在 `BaseViewModel<*>` 上的扩展方法改为顶层 `reportFailure`，见 [ADR-0025](0025-failure-reporting-single-seam.md)。
    - ViewModel 失败分支通过回调发出 `UiEffect`，页面或独立作用域场景通过回调弹出提示，A0230 会话过期静默判据仍在单一函数内。
    理由：不绑定任何 ViewModel 基类即可在 ViewModel、Activity 与控制器中复用，同时保持纯 JVM 可测性。
 
 5. **解除 `BaseApplication.context` 依赖，显式初始化进程级配置与密度换算**：
-   - 删除所有对 `BaseApplication.context` 的调用：`BookApplication` 暴露 `requireApplication()` 供 `LoginProvider` 从 TheRouter 侧取 Hilt 入口时按需取值；`SPUtil` 改为在 `BookApplication.onCreate()` 的 `:js` 隔离进程门**之后**调用 `SPUtil.init(applicationContext)`；
-   - `ReadBookControl` 移除初始化期对 `BaseApplication.context` 的读取：段距以 dp 保存，由阅读页按当前 Compose `density` 换算为像素，不在单例初始化时固化 px；纯 JVM 与 Robolectric 测试显式通过 `SPUtil.init(...)` 注入上下文。
+   - `BookApplication.requireApplication()` 供 TheRouter 的 `LoginProvider` 按需获取 Hilt 入口，`ReaderPreferences` 在跳过隔离进程后初始化。
+   - 段距按 dp 保存，`ReadBookControl` 不在单例初始化时固定显示密度。
    理由：遵循 `AGENTS.md` 对 `:js` 沙箱隔离进程的无侵入启动要求，并使单例初始化不再强绑全局静态 Application 上下文。
 
 6. **共享 ViewModel 的页面级首次加载收进 `onFirstLoad()`**：
@@ -44,7 +44,7 @@ Status: accepted
 
 ## 边界
 
-- **本地联调不提交**：根构建默认使用中央坐标。`lib_common 0.5.0` 发布前按[开发指南](../development.md#lib_common-的本地联调)显式启用本地源码验证迁移，提交前仍须等 0.5.0 发布到 Maven 并验证默认构建。
+- 两个仓库独立构建。联调由开发者显式启用，[正式验证](../development.md#1-常用命令)要求从发布坐标解析运行时依赖。
 - **不跨仓引用上游 ADR**：本篇只记录本仓的适配边界与本地退场决定；上游状态机实现细节以上游源码与 KDoc 为准。
 
 ## 下游影响
@@ -59,4 +59,4 @@ Status: accepted
 - **先适配 0.4.0 再逐步过渡到 0.5.0**：被否。0.4.0 从未发布，分两步改造只会引入毫无价值的中间态与重复测试重写。
 - **在 `lib_book_common` 内保留旧 MVVM 基类 / `SingleNoticeSlot` / `PageSession` 兼容层**：被否。等于把已淘汰的命令通道与分页胶水搬进本仓长期维护，违背单一事实源并阻碍各模块拥抱 `UiState` / `UiIntent` / `UiEffect` 的统一可测模型。
 
-锚点：`gradle/libs.versions.toml`；`lib_book_common` 的 `BookApplication`、`SPUtil`、`FailureReport.kt`、`ShelfFaces.kt`；`module_book` 的 `BookCommentsViewModel`、`DownloadManageViewModel`、`BookReadViewModel`、`ReadBookControl`；`module_find` 的 `ChoiceBookViewModel`、`SearchViewModel`、`LibraryViewModel`；`module_me` 的 `SettingViewModel`、`CacheManageViewModel`；`module_login` 的 `LoginViewModel`、`RegisterViewModel`、`ModifyPwdViewModel`；`docs/architecture.md` §2–§3、§6.5。
+锚点：`gradle/libs.versions.toml`；`lib_book_common` 的 `BookApplication`、`ReaderPreferences`、`FailureReport.kt`、`ShelfFaces.kt`；`module_book` 的 `BookCommentsViewModel`、`DownloadManageViewModel`、`BookReadViewModel`、`ReadBookControl`；`module_find` 的 `ChoiceBookViewModel`、`SearchViewModel`、`LibraryViewModel`；`module_me` 的 `SettingViewModel`、`CacheManageViewModel`；`module_login` 的 `LoginViewModel`、`RegisterViewModel`、`ModifyPwdViewModel`；`docs/architecture.md` §2–§3、§6.5。

@@ -1,73 +1,61 @@
 package com.ebook.common.repository
 
 import com.ebook.common.analyze.local.ChapterContent
-import com.ebook.db.entity.BookGroupEntity
 import com.ebook.db.entity.BookShelfEntity
-import com.ebook.db.entity.ChapterListEntity
+import com.ebook.db.entity.BookShelfSummary
+import com.ebook.db.entity.ImportMatch
 import com.ebook.db.entity.SearchBookEntity
+import com.ebook.db.entity.ShelfStats
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharedFlow
 
-/**
- * `BookRepository` 按调用方切出的四个窄面（ADR-0055；与书源四面 ADR-0047 同形，不推翻）。
- *
- * 生产消费者注入**最窄**的那一面（或几面），只暴露自己真正调用的方法；
- * 聚合 `BookRepository` 实现全部四面，但只留给测试与对账入口
- * （`MyApplication.ContentStoreEntryPoint` 的 `reconcileContentStore()`——对账不进任何面）。
- * 四面全部经 Hilt `@Binds @Singleton` 绑定到同一个 `@Singleton BookRepository`
- * （绑定形态见 `di/RepositoryModule.kt`，理由同 `di/AnalyzeModule.kt`：拆实例会静默复制状态）。
- *
- * 切分判据是**调用方**而不是层次：一个方法归哪一面，看生产上谁在调它；
- * `getBookWithDetails` 同时出现在 [ShelfRepository] 与 [ContentReader] 两个面——
- * 恢复路径（`RepositoryReaderSessionGateway`）与书架路径都要它，实现仍只有
- * `BookRepository` 里那一份。
- */
-
-/**
- * 书架条目读写面：`book_shelf` 四表条目的增删改查、阅读进度、换源与书架事件。
- *
- * 事件留在**写条目这一面**（[bookShelfEvents]）：「事件在提交后才发」是写事务的纪律
- * （`ShelfEntryStore`），发布者与写入者同面才不会出现两份事件流。
- *
- * 与其余三面同为纯接口（`lib_common 0.5.0` 的 `MviViewModel` 已移除 `BaseModel` 泛型约束）。
- */
+/** 书架条目与进度。写入和提交后的事件都由同一个 BookRepository 提供（ADR-0055）。 */
 interface ShelfRepository {
 
     /** 书架变化事件（Added/Removed/ProgressUpdated/ChaptersUpdated），提交后才发。 */
     val bookShelfEvents: SharedFlow<BookShelfEvent>
 
-    /** 获取所有书籍（简单列表，无关联数据）。 */
-    suspend fun getAllBooks(): List<BookShelfEntity>
+    /** 同一格式和原件摘要只在唯一命中时可用于恢复进度。 */
+    suspend fun findOriginalUrl(format: String, sha256: String): String?
 
-    /** 观察书架全部数据（含书籍信息，按最后阅读时间倒序），响应式供数。 */
+    /** 书库同步需要书架字段和元数据，省略目录。 */
     fun observeBookShelf(): Flow<List<BookShelfEntity>>
 
-    /** 获取所有书籍（含书籍信息和章节列表），孤立条目按「一个条目」清理。 */
-    suspend fun getAllBooksWithDetails(): List<BookShelfEntity>
+    fun observeShelfUrls(): Flow<Set<String>>
+
+    fun observeShelfStats(): Flow<ShelfStats>
+
+    /** 列表摘要，缺失元数据的孤立条目在事务内复核并清理。 */
+    suspend fun getShelfSummaries(): List<BookShelfSummary>
+
+    suspend fun findImportMatches(commentKey: String): List<ImportMatch>
 
     /** 根据 URL 获取书架条目（裸行，无 bookInfo/chapterList）。 */
     suspend fun getBookByUrl(noteUrl: String): BookShelfEntity?
 
-    /** 按 URL 取「可直接交给阅读器/UI 的完整条目」；同时是 [ContentReader] 的恢复入口。 */
+    /** 用路由携带的入架身份回查完整地址。 */
+    suspend fun findEntryUrl(entryId: String): String?
+
+    /** 按 URL 取「可直接交给阅读器/UI 的完整条目」。 */
     suspend fun getBookWithDetails(noteUrl: String): BookShelfEntity?
 
     /** 保存阅读进度（只更新已在书架的行，落点钳到库内行数以内）。 */
     suspend fun saveProgress(bookShelf: BookShelfEntity)
 
-    /** 添加到书架：一个条目的四张表收进一次写事务，事件等提交返回之后再发。 */
-    suspend fun addToShelf(bookShelf: BookShelfEntity)
+    /** 保证在架并返回完整条目。同源重入沿用库内快照，异源必须显式换源。 */
+    suspend fun addToShelf(bookShelf: BookShelfEntity): BookShelfEntity
 
-    /** 从书架移除（含关联数据清理：四表行 + 章文件 + 内存缓存）。 */
-    suspend fun removeFromShelf(bookShelf: BookShelfEntity)
+    /** 移除整条书架记录。覆盖导入传入替代书，在同一事务内校验两本书并转移评论关联。 */
+    suspend fun removeFromShelf(bookShelf: BookShelfEntity, replacement: ImportReplacement? = null)
 
-    /** 阅读中换源（ADR-0016）：把书架条目原地替换成另一书源的同作品条目。 */
+    /** 换源返回实际入架的新版本。已在架时替换原条目，试读时只加入新书。 */
     suspend fun switchSource(
         oldShelf: BookShelfEntity,
         newBook: SearchBookEntity,
     ): Result<BookShelfEntity>
 
     /** 导入判重命中「补章」处置：把新条目多出的尾部章节并入旧条目，新条目退场。 */
-    suspend fun mergeTailChapters(newNoteUrl: String, oldNoteUrl: String): ImportMergeResult
+    suspend fun mergeTailChapters(source: BookShelfEntity, target: BookShelfEntity): ImportMergeResult
 }
 
 /**
@@ -78,10 +66,7 @@ interface ShelfRepository {
  */
 interface ContentReader {
 
-    /**
-     * 章节正文统一读取入口：按 bookFormat 路由 reader → 规范化 → 内存缓存 → 章文件/网络。
-     * `chapterContentRef` 默认空串（网络书按 `chapterRef(noteUrl, index)` 兜底定位）。
-     */
+    /** 按持久章序号读正文。省略定位符时优先查该书目录。 */
     suspend fun loadChapter(
         bookShelf: BookShelfEntity,
         index: Int,
@@ -89,14 +74,8 @@ interface ContentReader {
         chapterContentRef: String = "",
     ): ChapterContent?
 
-    /** 刷新单章缓存（仅网络书）：删除章文件 + 失效内存缓存，下次读取时重新抓。 */
-    suspend fun refreshChapter(bookShelf: BookShelfEntity, index: Int)
-
-    /**
-     * 按 URL 取「可直接交给阅读器/UI 的完整条目」（书架行 + 元数据 + 章节列表）。
-     * 与 [ShelfRepository.getBookWithDetails] 同一份实现：恢复路径同时要书架面与正文面。
-     */
-    suspend fun getBookWithDetails(noteUrl: String): BookShelfEntity?
+    /** 按持久章序号与定位符强制抓取网络章。成功才替换文件和内存缓存。 */
+    suspend fun refreshChapter(bookShelf: BookShelfEntity, index: Int, chapterContentRef: String = "")
 }
 
 /**
@@ -114,43 +93,28 @@ interface ChapterTocSync {
         force: Boolean = false,
     ): ChapterSyncResult
 
-    /** 把已抓在手上的远端目录按纯追加规则落库（不发网络）。 */
-    suspend fun appendRemoteChapters(
-        bookShelf: BookShelfEntity,
-        remoteChapters: List<ChapterListEntity>,
-    ): ChapterSyncResult
-
-    /** 取「库里那份」章节目录，按章序号升序；要写进度或渲染目录一律回读这里。 */
-    suspend fun getStoredChapters(noteUrl: String): List<ChapterListEntity>
+    /** 尝试追更，库内目录比会话更长时返回完整条目。 */
+    suspend fun syncAndReadGrowth(bookShelf: BookShelfEntity): BookShelfEntity?
 }
 
-/**
- * 评论聚合键面：`book_group` 表的读并集、写主键、合并/拆分/修键。
- *
- * 消费者是修键面板（`EditBookMetaViewModel`）、阅读页评论入口（`ReadBookActivity`）
- * 与导入覆盖处置（`LocalImportCoordinator` 的 `absorbGroupKeys`）。
- */
+data class ImportReplacement(val book: BookShelfEntity, val commentKey: String)
+
+/** 校准页打开时的书架条目和评论键。写入时与当前快照比较，防止改到重加或已校准的书。 */
+data class BookMatch(
+    val noteUrl: String,
+    val entryId: String,
+    val name: String,
+    val author: String,
+    val primaryKey: String,
+    val associatedKeys: Set<String>,
+)
+
 interface CommentKeys {
+    /** 在同一事务内读取入架身份、主键和历史关联，避免校准过程中读到两版键。 */
+    suspend fun getBookMatch(noteUrl: String): BookMatch
 
-    /** 取某本书关联的全部评论聚合键（读并集）。 */
-    suspend fun getCommentKeysForBook(noteUrl: String): List<String>
+    suspend fun splitBook(expected: BookMatch, key: String): BookMatch
 
-    /** 取某本书的写入键（`is_primary` 那行），无行时 null。 */
-    suspend fun getPrimaryKeyForBook(noteUrl: String): String?
-
-    /** 取某本书的全部 book_group 行（含 isPrimary 标记），供修键面板展示。 */
-    suspend fun getBookGroupRows(noteUrl: String): List<BookGroupEntity>
-
-    /** 把 sourceNoteUrl 的全部关联键并入 targetNoteUrl 的并集（覆盖处置前吸收旧条目键）。 */
-    suspend fun absorbGroupKeys(targetNoteUrl: String, sourceNoteUrl: String)
-
-    /** 拆分：从并集里删一个 secondary 键行（不许删主键行）。 */
-    suspend fun splitBook(noteUrl: String, commentKeyToRemove: String)
-
-    /** 修键：改主匹配名/作者 → 重算键 → 旧主键降级、新键成为主键。 */
-    suspend fun updateMatchMeta(
-        noteUrl: String,
-        newMatchName: String,
-        newMatchAuthor: String,
-    ): Pair<String, String>
+    /** 保存匹配名和作者，返回新主键。旧主键保留在读并集中。 */
+    suspend fun updateMatchMeta(expected: BookMatch, name: String, author: String): String
 }

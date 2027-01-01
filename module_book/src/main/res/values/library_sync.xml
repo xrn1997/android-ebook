@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="chapter_comments_read_only">无法确定评论归属，暂时只能查看。</string>
     <string name="chapter_comments_visibility">章节评论公开可见。仅与获授权的读者讨论，请前往「书库同步」。</string>
     <string name="library_sync">书库同步</string>
     <string name="library_sign_in">登录后使用私有书库</string>
@@ -36,7 +37,7 @@
     <string name="library_visibility">仅本书所有者和获授权的用户可见。这里的讨论与公开章节评论分开保存。</string>
     <string name="library_no_comments">还没有讨论</string>
     <string name="library_comment_author">%1$s · UID %2$s</string>
-    <string name="library_draft">参与讨论，最多 1000 字</string>
+    <string name="library_draft">参与讨论，最多 %1$d 字</string>
     <string name="library_share">管理授权</string>
     <string name="library_close">关闭</string>
     <string name="library_readers">已授权读者 · %1$d</string>

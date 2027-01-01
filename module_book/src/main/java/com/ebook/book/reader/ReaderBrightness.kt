@@ -7,16 +7,7 @@ import android.view.WindowManager
 import androidx.core.content.edit
 import com.xrn1997.common.util.Logger
 
-/**
- * 阅读器亮度的唯一主人：SP 口径、系统亮度兜底、窗口亮度换算。
- *
- * 原先这三件事与亮度面板的 Composable 绑在同一个文件里（SP 键、`getSystemBrightness`、
- * `setWindowBrightness` 全是文件私有），于是「关闭再进入阅读器亮度还在不在」只能靠装机试。
- * 现在 [State] 是纯值、读写与窗口写入各有单一入口，面板只负责滑条与开关的长相。
- *
- * 单位：`light` 是 0..255（与 SP 里落盘的历史值同单位），窗口要的是 0f..1f，
- * 换算只在这里做一次。窗口亮度不跨 Activity 生命周期，故每次进入阅读器都要 [restore]。
- */
+/** 存储沿用 0..255。窗口亮度仅在当前 Activity 生效，进入阅读器时由 [restore] 恢复。 */
 internal object ReaderBrightness {
 
     private const val SP_NAME = "CONFIG"
@@ -34,7 +25,7 @@ internal object ReaderBrightness {
     fun load(context: Context): State {
         val preferences = context.getSharedPreferences(SP_NAME, Context.MODE_PRIVATE)
         return State(
-            light = preferences.getInt(KEY_LIGHT, systemBrightness(context)),
+            light = preferences.getInt(KEY_LIGHT, systemBrightness(context)).coerceIn(MIN_LIGHT, MAX_LIGHT),
             followSystem = preferences.getBoolean(KEY_FOLLOW_SYS, true),
         )
     }
@@ -47,7 +38,7 @@ internal object ReaderBrightness {
         }
     }
 
-    /** 读取系统亮度（0..255）；读取失败兜底 0（对齐原 WindowLightPop.screenBrightness）。 */
+    /** 系统未提供屏幕亮度时沿用 0。 */
     fun systemBrightness(context: Context): Int = try {
         Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS)
     } catch (e: Settings.SettingNotFoundException) {
@@ -55,15 +46,11 @@ internal object ReaderBrightness {
         0
     }
 
-    /**
-     * 把手动亮度写进当前窗口（不持久化）。
-     *
-     * 越界值钳到 0..255：滑条给的是合法区间，但恢复路径的值来自 SP，脏数据不该把窗口写成
-     * 负亮度或亮到发白。
-     */
+    fun fraction(light: Int): Float = light.coerceIn(MIN_LIGHT, MAX_LIGHT) / MAX_LIGHT.toFloat()
+
     fun applyToWindow(activity: Activity, light: Int) {
         val params = activity.window.attributes
-        params.screenBrightness = light.coerceIn(MIN_LIGHT, MAX_LIGHT) / MAX_LIGHT.toFloat()
+        params.screenBrightness = fraction(light)
         activity.window.attributes = params
     }
 
@@ -74,11 +61,6 @@ internal object ReaderBrightness {
         activity.window.attributes = params
     }
 
-    /**
-     * 进入阅读器时恢复已持久化的手动亮度；跟随系统时窗口默认即 OVERRIDE_NONE。
-     *
-     * 不恢复的症状是「调了亮度但不生效」：用户设过手动亮度后，下次进入阅读器仍是系统亮度。
-     */
     fun restore(activity: Activity) {
         val state = load(activity)
         if (state.followSystem) {

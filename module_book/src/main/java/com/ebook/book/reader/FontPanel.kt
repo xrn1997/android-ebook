@@ -39,23 +39,16 @@ import com.ebook.common.ui.SectionLabel
 fun FontPanel(
     onDismiss: () -> Unit
 ) {
-    // 档位直接取可观察快照：面板与正文共用同一份设置，不再各存一份本地镜像
     val settings by ReadBookControl.settings.collectAsStateWithLifecycle()
     val textKindIndex = settings.textKindIndex
     val textDrawableIndex = settings.textDrawableIndex
     val kindList = ReadBookControl.getTextKindList()
     val drawableList = ReadBookControl.getTextDrawableList()
 
-    // dragHandle = null：同亮度面板，标题已表明用途、关闭途径齐全，去掉手柄横杠
     ModalBottomSheet(onDismissRequest = onDismiss, dragHandle = null) {
-        Column(
-            modifier = Modifier
-                .padding(horizontal = CommonUiTokens.pagePadding)
-                .padding(top = ReaderChromeTokens.sheetTopPadding)
-        ) {
+        ReaderPanelColumn {
             SheetHeader(
                 title = stringResource(R.string.font),
-                // 恢复默认字号：已是默认档时禁用（避免"点了没反应"的错觉）
                 trailing = {
                     TextButton(
                         onClick = {
@@ -107,16 +100,10 @@ fun FontPanel(
                     }
                 }
             }
-            Spacer(modifier = Modifier.height(ReaderChromeTokens.sheetBottomPadding))
         }
     }
 }
 
-/**
- * 字号档位胶囊：等宽排布，选中走主色底 + onPrimary 字。
- *
- * 高度固定 34dp，让八个数字形成一条明确的"刻度尺"，比原 3 按钮 + 1 数值更易读全貌。
- */
 @Composable
 private fun FontSizeChip(
     label: String,
@@ -144,15 +131,7 @@ private fun FontSizeChip(
     }
 }
 
-/**
- * 阅读主题色卡：以主题的背景色画一块"纸片"，纸片中央用主题正文色写预览字。
- *
- * 预览字取主题自身配色（[ReadBookControl.TextDrawable]）——它画在纸上，属阅读背景主题层；
- * 描边则取当前调板的 outlineVariant：描边压在「纸片与面板的交界」上，可见性由面板决定，
- * 拿主题自身前景色去描会在深色面板上把夜间色卡整块融进背景（素白配浅色面板同理）。
- * 未选中 1dp 弱描边保证近白色主题仍有可辨边界，
- * 选中时 2dp 主色描边 + 主题名转主色，双重编码避免只靠颜色表达状态。
- */
+/** 主题色卡预览正文的纸张与字色，选中描边跟随界面主题。 */
 @Composable
 private fun ReaderThemeSwatch(
     item: ReadBookControl.TextDrawable,

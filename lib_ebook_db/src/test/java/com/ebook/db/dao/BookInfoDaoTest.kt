@@ -34,8 +34,6 @@ class BookInfoDaoTest {
     @Before
     fun setUp() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        // 不 setDriver(...)：与 PausedBookDaoTest / SearchHistoryDaoTest 同口径，
-        // 锁 DAO 的 SQL 语义而非某个引擎的行为
         db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
             .allowMainThreadQueries()
             .build()

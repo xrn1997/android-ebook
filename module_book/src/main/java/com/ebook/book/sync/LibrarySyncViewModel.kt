@@ -3,17 +3,20 @@ package com.ebook.book.sync
 import android.net.Uri
 import androidx.lifecycle.viewModelScope
 import com.ebook.api.library.LibraryBook
+import com.ebook.api.library.LibraryCatalog
 import com.ebook.api.library.LibraryComment
 import com.ebook.api.library.LibraryGrant
-import com.ebook.api.library.LibrarySync
+import com.ebook.api.library.LibrarySharing
 import com.ebook.api.utils.CoroutineAdapter
 import com.ebook.book.importer.DuplicateResolution
 import com.ebook.book.importer.ImportDuplicateState
 import com.ebook.book.importer.ImportNotice
 import com.ebook.book.importer.RestoreOutcome
+import com.ebook.book.validComment
 import com.ebook.common.analyze.source.SourceBinding
 import com.ebook.common.analyze.source.SourceResolver
-import com.ebook.common.domain.UserSessionManager
+import com.ebook.common.domain.SessionReader
+import com.ebook.common.domain.SignedInUser
 import com.ebook.common.repository.ShelfRepository
 import com.ebook.db.entity.BookShelfEntity
 import com.ebook.db.entity.SearchBookEntity
@@ -31,9 +34,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -111,8 +112,6 @@ sealed interface LibraryEffect : UiEffect {
     data class Failure(val cause: Throwable) : LibraryEffect
 }
 
-internal fun String.validComment(): Boolean = isNotBlank() && codePointCount(0, length) <= 1000
-
 internal fun LibraryBook.supportsProgress() = format == "txt" || format == "epub" || format == "network"
 
 internal fun canGrant(book: LibraryBook, ownerId: Long, receiverId: Long): Boolean =
@@ -133,18 +132,22 @@ internal fun LibraryBook.canOpenLink(): Boolean {
 
 @HiltViewModel
 class LibrarySyncViewModel @Inject constructor(
-    private val sessions: UserSessionManager,
-    private val api: LibrarySync,
+    private val sessions: SessionReader,
+    private val catalog: LibraryCatalog,
+    private val sharing: LibrarySharing,
     private val files: LibraryFiles,
     private val shelf: ShelfRepository,
     private val resolver: SourceResolver,
 ) : MviViewModel<LibrarySyncState, LibraryIntent, LibraryEffect>(LibrarySyncState()) {
+    private var owner: SignedInUser? = null
     private var work: Job? = null
     private var choice: CompletableDeferred<DuplicateResolution>? = null
 
     override fun onFirstLoad() {
         viewModelScope.launch {
-            sessions.currentUser.map { it?.userId ?: 0L }.distinctUntilChanged().collect { userId ->
+            sessions.currentUser.collect { user ->
+                owner = user
+                val userId = user?.userId ?: 0L
                 work?.cancel()
                 val fresh = LibrarySyncState(userId = userId)
                 setState { fresh }
@@ -171,86 +174,99 @@ class LibrarySyncViewModel @Inject constructor(
 
     override fun handleIntent(intent: LibraryIntent) {
         val state = currentState
-        val userId = state.userId
-        if (userId <= 0L || sessions.currentUser.value?.userId != userId) return
-        if (intent is LibraryIntent.Resolve) {
-            val duplicate = currentState.duplicate ?: return
-            if (duplicate !== intent.expected || intent.decision !in duplicate.available) return
-            choice?.complete(intent.decision)
-            return
-        }
-        if (state.busy) return
+        if (state.userId <= 0L || sessions.currentUser.value !== owner) return
+        // 恢复原件会挂起等待处置。仅匹配当前待处理项的答复可以穿过忙碌状态。
+        if (state.busy && intent !is LibraryIntent.Resolve) return
         val selected = state.discussion
         when (intent) {
-            LibraryIntent.CloseDiscussion -> setState { withoutDiscussion() }
-            is LibraryIntent.Edit -> setState { copy(draft = intent.draft) }
             LibraryIntent.Refresh -> runAction(loading = true) { refresh(selected) }
             is LibraryIntent.Upload -> if (intent.sessionId == state.sessionId) {
                 runAction { uploaded(files.upload(intent.uri)) }
             }
-            is LibraryIntent.Save -> if (intent.sessionId == state.sessionId && intent.book in state.books) runAction {
-                files.save(intent.book, intent.destination)
-                ensureSession()
-                sendEffect(LibraryEffect.Saved)
-            }
-            is LibraryIntent.Restore -> if (intent.book in state.books) runAction {
-                val outcome = files.restore(intent.book, ::chooseDuplicate)
-                ensureSession()
-                when (outcome) {
-                    RestoreOutcome.Busy -> sendEffect(LibraryEffect.ImportBusy)
-                    RestoreOutcome.Imported -> sendEffect(LibraryEffect.Imported)
-                    RestoreOutcome.AlreadyPresent -> sendEffect(LibraryEffect.AlreadyPresent)
-                    RestoreOutcome.OriginalConflict -> sendEffect(LibraryEffect.OriginalConflict)
-                    is RestoreOutcome.Merged -> sendEffect(LibraryEffect.Merge(outcome.notice))
-                    RestoreOutcome.Skipped -> Unit
+            is LibraryIntent.Save -> if (intent.sessionId == state.sessionId && intent.book in state.books) {
+                runAction {
+                    files.save(intent.book, intent.destination)
+                    ensureSession()
+                    sendEffect(LibraryEffect.Saved)
                 }
             }
-            is LibraryIntent.UploadLink -> if (intent.link in state.links) runAction {
-                val link = intent.link
-                val known = api.sources().any { it.tag == link.tag }
-                ensureSession()
-                if (!known) sendEffect(LibraryEffect.SourceNeeded)
-                else uploaded(api.saveLink(link.title, link.author, link.tag, link.url))
+            is LibraryIntent.Restore -> if (intent.book in state.books) runAction { restore(intent.book) }
+            is LibraryIntent.Resolve -> {
+                val pending = state.duplicate ?: return
+                if (pending === intent.expected && intent.decision in pending.available) choice?.complete(intent.decision)
             }
+            is LibraryIntent.UploadLink -> if (intent.link in state.links) runAction { uploadLink(intent.link) }
             is LibraryIntent.OpenLink -> if (intent.book in state.books) runAction { openLink(intent.book) }
             is LibraryIntent.Discuss -> if (intent.book in state.books) runAction(loading = true) {
                 setState { withoutDiscussion().copy(discussion = intent.book) }
                 refresh(intent.book)
             }
-            is LibraryIntent.ManageAccess -> if (intent.target == state.ownedBook) runAction {
-                refreshAccess(intent.target.bookId)
+            LibraryIntent.CloseDiscussion -> setState { withoutDiscussion() }
+            is LibraryIntent.ManageAccess -> if (intent.target == state.ownedBook) {
+                runAction { refreshAccess(intent.target.bookId) }
             }
             LibraryIntent.CloseAccess -> setState { copy(access = null) }
-            is LibraryIntent.Share -> if (state.allows(intent)) runAction {
-                api.share(intent.target.bookId, intent.userId, intent.enabled)
-                ensureSession()
-                sendEffect(LibraryEffect.AccessChanged(intent.enabled))
-                refreshAccess(intent.target.bookId)
-            }
+            is LibraryIntent.Share -> if (state.allows(intent)) runAction { share(intent) }
             is LibraryIntent.DeleteBook -> if (intent.target == state.ownedBook && state.access == null) {
-                runAction(loading = true) {
-                    api.deleteBook(intent.target.bookId)
-                    ensureSession()
-                    setState { withoutDiscussion().copy(books = books.filterNot { it.id == intent.target.bookId }) }
-                    sendEffect(LibraryEffect.BookDeleted)
-                    refresh(null)
-                }
+                runAction(loading = true) { deleteBook(intent.target.bookId) }
             }
+            is LibraryIntent.Edit -> setState { copy(draft = intent.draft) }
             LibraryIntent.Post -> {
-                val text = currentState.draft.trim()
-                if (selected != null && text.validComment()) runAction {
-                    val added = api.comment(selected.id, text)
-                    ensureSession()
-                    setState { copy(comments = listOf(added) + comments, draft = "") }
-                }
+                val text = state.draft.trim()
+                if (selected != null && text.validComment()) runAction { post(selected.id, text) }
             }
-            is LibraryIntent.Delete -> if (selected != null && state.canDeleteComment(intent.comment)) runAction {
-                api.deleteComment(selected.id, intent.comment.id)
-                ensureSession()
-                setState { copy(comments = comments.filterNot { it.id == intent.comment.id }) }
+            is LibraryIntent.Delete -> if (selected != null && state.canDeleteComment(intent.comment)) {
+                runAction { deleteComment(selected.id, intent.comment.id) }
             }
-            is LibraryIntent.Resolve -> Unit
         }
+    }
+
+    private suspend fun restore(book: LibraryBook) {
+        val result = files.restore(book, ::chooseDuplicate)
+        ensureSession()
+        val effect = when (result) {
+            RestoreOutcome.Busy -> LibraryEffect.ImportBusy
+            RestoreOutcome.Imported -> LibraryEffect.Imported
+            RestoreOutcome.AlreadyPresent -> LibraryEffect.AlreadyPresent
+            RestoreOutcome.OriginalConflict -> LibraryEffect.OriginalConflict
+            is RestoreOutcome.Merged -> LibraryEffect.Merge(result.notice)
+            RestoreOutcome.Skipped -> return
+        }
+        sendEffect(effect)
+    }
+
+    private suspend fun uploadLink(link: ShelfLink) {
+        val known = catalog.sources().any { it.tag == link.tag }
+        ensureSession()
+        if (!known) sendEffect(LibraryEffect.SourceNeeded)
+        else uploaded(catalog.saveLink(link.title, link.author, link.tag, link.url))
+    }
+
+    private suspend fun share(change: LibraryIntent.Share) {
+        sharing.share(change.target.bookId, change.userId, change.enabled)
+        ensureSession()
+        sendEffect(LibraryEffect.AccessChanged(change.enabled))
+        refreshAccess(change.target.bookId)
+    }
+
+    private suspend fun deleteBook(bookId: Long) {
+        catalog.deleteBook(bookId)
+        ensureSession()
+        setState { withoutDiscussion().copy(books = books.filterNot { it.id == bookId }) }
+        sendEffect(LibraryEffect.BookDeleted)
+        refresh(null)
+    }
+
+    private suspend fun post(bookId: Long, text: String) {
+        val added = sharing.comment(bookId, text)
+        ensureSession()
+        setState { copy(comments = listOf(added) + comments, draft = "") }
+    }
+
+    private suspend fun deleteComment(bookId: Long, commentId: Long) {
+        sharing.deleteComment(bookId, commentId)
+        ensureSession()
+        setState { copy(comments = comments.filterNot { it.id == commentId }) }
     }
 
     private fun LibrarySyncState.withoutDiscussion() = copy(
@@ -259,7 +275,7 @@ class LibrarySyncViewModel @Inject constructor(
 
     private suspend fun refreshAccess(bookId: Long) {
         setState { copy(access = BookAccess()) }
-        val readers = api.grants(bookId)
+        val readers = sharing.grants(bookId)
         ensureSession()
         setState { copy(access = BookAccess(readers)) }
     }
@@ -267,20 +283,20 @@ class LibrarySyncViewModel @Inject constructor(
     /** 防止已取消的调用迟到，或会话流尚未投递新 UID 时续发下一个请求。 */
     private suspend fun ensureSession() {
         currentCoroutineContext().ensureActive()
-        if (sessions.currentUser.value?.userId != currentState.userId) throw CancellationException()
+        if (sessions.currentUser.value !== owner) throw CancellationException()
     }
 
     private fun runAction(loading: Boolean = false, action: suspend () -> Unit) {
         val sessionId = currentState.sessionId
         setState { copy(busy = true) }
-        work = viewModelScope.launch {
+        work = viewModelScope.launch(checkNotNull(owner).session) {
             try {
                 ensureSession()
                 action()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (currentState.sessionId != sessionId) return@launch
+                if (currentState.sessionId != sessionId || sessions.currentUser.value !== owner) return@launch
                 when {
                     currentState.access != null -> setState { copy(access = BookAccess(failed = true)) }
                     currentState.discussion != null && e is CoroutineAdapter.ApiException && e.code == "A0404" ->
@@ -305,7 +321,7 @@ class LibrarySyncViewModel @Inject constructor(
 
     private suspend fun refresh(selected: LibraryBook?) {
         if (selected == null) {
-            val books = api.books()
+            val books = catalog.books()
             val links = shelf.observeBookShelf().first().mapNotNull { row ->
                 val info = row.bookInfo ?: return@mapNotNull null
                 if (row.tag == BookShelfEntity.LOCAL_TAG) null
@@ -314,7 +330,7 @@ class LibrarySyncViewModel @Inject constructor(
             ensureSession()
             setState { copy(books = books, links = links, failed = false) }
         } else {
-            val comments = api.comments(selected.id).sortedByDescending { it.id }
+            val comments = sharing.comments(selected.id).sortedByDescending { it.id }
             ensureSession()
             setState { copy(comments = comments, failed = false) }
         }

@@ -26,6 +26,10 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -37,34 +41,13 @@ import androidx.compose.ui.unit.dp
 import com.ebook.book.R
 import kotlin.math.roundToInt
 
-/**
- * 阅读器底栏（对齐原 ll_menu_bottom）：
- * 章节进度文本 / 上一章 / 章节滑条 / 下一章 + 目录/亮度/字体/设置四入口。
- *
- * 相对原快照的实现改进：
- * - 「上一章/下一章」由裸文字点击区改为圆形图标按钮——原文字热区仅 30dp 上下，
- *   低于 48dp 最小可点击尺寸；图标 + 禁用态淡出让"能不能点"一眼可辨
- * - 新增章节进度文本行：拖动滑条时数字实时跟手，补齐"拖到哪一章"的反馈
- * - 章节滑条改用自绘 [ReaderSlider]：Material3 新版滑条的竖条手柄在这条紧凑行里过重，
- *   与两端按钮、文字抢视线（详见该组件 KDoc）
- * - 四入口改胶囊底色高亮，并用 [activePanel] 标记当前已打开的面板，
- *   避免"面板被下拉把手遮住后看不出是哪个入口开的"
- *
- * 滑条语义对齐原 MHorProgressBar：拖动实时跟手，抬手取整跳章；
- * 首末章禁用对应上一章/下一章按钮。
- *
- * edge-to-edge 避让：底栏贴屏底，需自行避让手势条/导航栏（与顶栏同理，
- * padding 写在 background 内层：背景延伸到导航栏后面，内容上移避让）。
- */
+/** 拖动只预览章号，松手时把预览对应的章节索引交给宿主。 */
 @Composable
 internal fun ReaderBottomBar(
     chapterAll: Int,
     sliderValue: Float,
     activePanel: ReaderPanel,
-    onSliderChange: (Float) -> Unit,
-    onSliderFinished: () -> Unit,
-    prevEnabled: Boolean,
-    nextEnabled: Boolean,
+    onChapterSelected: (Int) -> Unit,
     onPrevChapter: () -> Unit,
     onNextChapter: () -> Unit,
     onCatalog: () -> Unit,
@@ -73,13 +56,14 @@ internal fun ReaderBottomBar(
     onSetting: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    // 滑条值即 1-based 章序号；无章节时给出明确文案，避免"第 1 章 · 共 0 章"的矛盾表述
+    var preview by remember(sliderValue, chapterAll) { mutableStateOf<Float?>(null) }
+    fun chapterNumber() = (preview ?: sliderValue).roundToInt().coerceIn(1, chapterAll.coerceAtLeast(1))
     val progressText = if (chapterAll <= 0) {
         stringResource(R.string.no_chapter)
     } else {
         stringResource(
             R.string.reader_chapter_progress_format,
-            sliderValue.roundToInt().coerceIn(1, chapterAll),
+            chapterNumber(),
             chapterAll
         )
     }
@@ -108,14 +92,19 @@ internal fun ReaderBottomBar(
             ChapterStepButton(
                 icon = Icons.Outlined.ChevronLeft,
                 description = stringResource(R.string.last_chapter),
-                enabled = prevEnabled,
+                enabled = sliderValue > 1f,
                 onClick = onPrevChapter
             )
             ReaderSlider(
-                value = sliderValue,
+                value = preview ?: sliderValue,
                 valueRange = 1f..chapterAll.coerceAtLeast(1).toFloat(),
-                onValueChange = onSliderChange,
-                onValueChangeFinished = onSliderFinished,
+                enabled = chapterAll > 1,
+                onValueChange = { preview = it },
+                onValueChangeFinished = {
+                    val index = chapterNumber() - 1
+                    preview = null
+                    onChapterSelected(index)
+                },
                 modifier = Modifier
                     .weight(1f)
                     .padding(horizontal = 6.dp),
@@ -124,7 +113,7 @@ internal fun ReaderBottomBar(
             ChapterStepButton(
                 icon = Icons.Outlined.ChevronRight,
                 description = stringResource(R.string.next_chapter),
-                enabled = nextEnabled,
+                enabled = sliderValue < chapterAll,
                 onClick = onNextChapter
             )
         }

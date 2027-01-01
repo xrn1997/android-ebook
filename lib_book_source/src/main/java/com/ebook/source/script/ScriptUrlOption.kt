@@ -1,5 +1,6 @@
 package com.ebook.source.script
 
+import java.util.Locale
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -22,6 +23,20 @@ import kotlinx.serialization.json.contentOrNull
  * 不识别尾段的原行为。
  */
 internal object ScriptUrlOption {
+
+    const val MAX_WAIT_MS = 60_000L
+
+    /** 重试次数先验范围再转 Int，避免大数截断或增加首次尝试时溢出。 */
+    fun checkBudget(timeoutMs: Long?, retry: Long) {
+        if (timeoutMs != null && timeoutMs !in 1..MAX_WAIT_MS) throw RuleSyntaxException("timeout=$timeoutMs")
+        if (retry !in 0L..3L) throw RuleSyntaxException("retry=$retry")
+    }
+
+    private fun JsonObject.numberOption(key: String): Long? {
+        val text = (get(key) as? JsonPrimitive)?.contentOrNull ?: return null
+        return text.toLongOrNull()
+            ?: if (text.toDoubleOrNull() != null) throw RuleSyntaxException("$key=$text") else null
+    }
 
     /** 返回尾段起点（`,` 的下标）；无尾段返回 null */
     internal fun optionTailCut(s: String, commaDepth: (Int) -> Int = { 0 }): Int? {
@@ -96,21 +111,16 @@ internal object ScriptUrlOption {
             // §6.3 本仓规定：对象/数组按 JSON 文本序列化后使用（§11-6 跟踪）
             else -> b.toString()
         }
+        val timeoutMs = obj.numberOption("timeout")
+        val retry = obj.numberOption("retry") ?: 0L
+        checkBudget(timeoutMs, retry)
         return ScriptUrlOptions(
-            method = (obj["method"] as? JsonPrimitive)?.contentOrNull?.trim()?.uppercase().takeUnless { it.isNullOrEmpty() } ?: "GET",
+            method = (obj["method"] as? JsonPrimitive)?.contentOrNull?.trim()?.uppercase(Locale.ROOT).takeUnless { it.isNullOrEmpty() } ?: "GET",
             charset = (obj["charset"] as? JsonPrimitive)?.contentOrNull?.trim().takeUnless { it.isNullOrEmpty() } ?: "UTF-8",
             body = body,
             headers = headers,
-            timeoutMs = (obj["timeout"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull()?.also {
-                if (it <= 0) throw RuleSyntaxException(rule)
-            },
-            retry = (obj["retry"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()?.also {
-                // 与 timeout 同一条口径：可解析但写成负数就是作者把规则值写错了，如实报（§12）。
-                // 不在这一层挡下，它会一路走到 OkHttpScriptTransport 的 coerceAtLeast(0) 被静默
-                // 纠正成 0，作者永远不知道自己的重试次数没生效。不可解析的写法仍与 timeout 一致
-                // （toIntOrNull 为 null 即「视为未给」，取缺省 0）。
-                if (it < 0) throw RuleSyntaxException(rule)
-            } ?: 0,
+            timeoutMs = timeoutMs,
+            retry = retry.toInt(),
             js = js,
             bodyJs = bodyJs,
         )

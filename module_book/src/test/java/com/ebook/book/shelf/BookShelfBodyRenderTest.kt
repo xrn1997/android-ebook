@@ -9,7 +9,7 @@ import androidx.compose.ui.test.onNodeWithText
 import com.ebook.book.R
 import com.ebook.book.importer.ParsingBook
 import com.ebook.common.ui.preview.AppPreview
-import com.ebook.common.ui.preview.sampleShelfBooks
+import com.ebook.db.entity.BookShelfSummary
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -125,7 +125,7 @@ class BookShelfBodyRenderTest {
      */
     @Test
     fun `有书目时即便首轮未落定也画列表`() {
-        val book = sampleShelfBooks(1).first()
+        val book = BookShelfSummary("book", "entry", "书架里的书", "作者", "", 0, 1, "第一章")
         composeRule.setContent {
             AppPreview {
                 BookShelfBody(
@@ -140,7 +140,7 @@ class BookShelfBodyRenderTest {
             }
         }
 
-        composeRule.onNodeWithText(book.bookInfo?.name.orEmpty()).assertIsDisplayed()
+        composeRule.onNodeWithText(book.name.orEmpty()).assertIsDisplayed()
         composeRule.onNodeWithText(emptyTitle).assertDoesNotExist()
     }
 }

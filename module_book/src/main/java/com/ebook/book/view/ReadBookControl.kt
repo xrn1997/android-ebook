@@ -1,9 +1,10 @@
 package com.ebook.book.view
 
 import androidx.compose.runtime.Immutable
+import androidx.core.content.edit
 import androidx.core.graphics.toColorInt
 import com.ebook.book.R
-import com.ebook.common.util.SPUtil
+import com.ebook.common.store.ReaderPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -35,7 +36,7 @@ data class ReaderSettings(
  */
 object ReadBookControl {
 
-    private const val SP_NAME = "CONFIG"
+    private val preferences get() = ReaderPreferences.config
     const val DEFAULT_TEXT = 2
     const val DEFAULT_BG = 1
     const val DEFAULT_TURN_MODE = 0
@@ -106,20 +107,20 @@ object ReadBookControl {
 
     init {
         // 从 SP 初始化（只读一次）
-        textKindIndex = SPUtil.get("textKindIndex", DEFAULT_TEXT, SP_NAME)
+        textKindIndex = preferences.getInt("textKindIndex", DEFAULT_TEXT)
         if (textKindIndex !in textKindList.indices) textKindIndex = DEFAULT_TEXT
         textSize = textKindList[textKindIndex].textSize
         textExtraDp = textKindList[textKindIndex].textExtraDp
 
-        textDrawableIndex = SPUtil.get("textDrawableIndex", DEFAULT_BG, SP_NAME)
+        textDrawableIndex = preferences.getInt("textDrawableIndex", DEFAULT_BG)
         if (textDrawableIndex !in textDrawableList.indices) textDrawableIndex = DEFAULT_BG
         textColor = textDrawableList[textDrawableIndex].textColor
         textBackground = textDrawableList[textDrawableIndex].textBackground
 
-        canClickTurn = SPUtil.get("canClickTurn", true, SP_NAME)
-        canKeyTurn = SPUtil.get("canKeyTurn", true, SP_NAME)
+        canClickTurn = preferences.getBoolean("canClickTurn", true)
+        canKeyTurn = preferences.getBoolean("canKeyTurn", true)
 
-        turnModeIndex = SPUtil.get("turnModeIndex", DEFAULT_TURN_MODE, SP_NAME)
+        turnModeIndex = preferences.getInt("turnModeIndex", DEFAULT_TURN_MODE)
         // 越界回落默认：默认是左右翻页，老用户升级后行为不变，不会一觉醒来变成滚屏
         if (turnModeIndex !in 0 until TURN_MODE_COUNT) turnModeIndex = DEFAULT_TURN_MODE
     }
@@ -156,7 +157,7 @@ object ReadBookControl {
         textKindIndex = index
         textSize = textKindList[index].textSize
         textExtraDp = textKindList[index].textExtraDp
-        SPUtil.put("textKindIndex", index, SP_NAME)
+        preferences.edit { putInt("textKindIndex", index) }
         publish()
     }
 
@@ -165,26 +166,26 @@ object ReadBookControl {
         textDrawableIndex = index
         textColor = textDrawableList[index].textColor
         textBackground = textDrawableList[index].textBackground
-        SPUtil.put("textDrawableIndex", index, SP_NAME)
+        preferences.edit { putInt("textDrawableIndex", index) }
         publish()
     }
 
     fun setCanClickTurn(enable: Boolean) {
         canClickTurn = enable
-        SPUtil.put("canClickTurn", enable, SP_NAME)
+        preferences.edit { putBoolean("canClickTurn", enable) }
         publish()
     }
 
     fun setCanKeyTurn(enable: Boolean) {
         canKeyTurn = enable
-        SPUtil.put("canKeyTurn", enable, SP_NAME)
+        preferences.edit { putBoolean("canKeyTurn", enable) }
         publish()
     }
 
     fun updateTurnModeIndex(index: Int) {
         if (index !in 0 until TURN_MODE_COUNT) return
         turnModeIndex = index
-        SPUtil.put("turnModeIndex", index, SP_NAME)
+        preferences.edit { putInt("turnModeIndex", index) }
         publish()
     }
 

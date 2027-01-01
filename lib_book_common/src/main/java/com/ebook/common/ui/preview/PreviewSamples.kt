@@ -114,17 +114,10 @@ fun sampleShelfBooks(count: Int = 3): List<BookShelfEntity> =
         )
     }
 
-/**
- * 搜索/书城结果条目。[add] 决定右上角是「加书架」还是已加入形态，[desc] 决定中间行是简介还是只有进度行。
- *
- * [origin] 是书源归属名：换源候选行把它单独画成一枚胶囊（换源换的就是源），
- * 因此预览需要「源名长到会挤掉作者」这一档时靠它传值，不要手搓整个实体。
- */
 fun sampleSearchBook(
     index: Int = 1,
     name: String = sampleTitle(index),
     author: String = sampleAuthor(index),
-    add: Boolean = false,
     desc: String = "山与海之间遗落的旧事。",
     lastChapter: String = "第 96 章 ${sampleChapterSuffix(index)}",
     origin: String = "样例原生源",
@@ -136,7 +129,6 @@ fun sampleSearchBook(
     words = 1_283_000L + index * 41_000L,
     state = if (index % 3 == 0) "完结" else "连载中",
     lastChapter = lastChapter,
-    add = add,
     tag = SAMPLE_SOURCE_URL,
     kind = "玄幻",
     origin = origin,
@@ -145,7 +137,7 @@ fun sampleSearchBook(
 
 /** 多条搜索结果，供搜索结果列表预览 */
 fun sampleSearchBooks(count: Int = 4): List<SearchBookEntity> =
-    List(count) { i -> sampleSearchBook(index = i + 1, add = i % 3 == 0) }
+    List(count) { i -> sampleSearchBook(index = i + 1) }
 
 /** 书城一个分类区块（标题 + 该分类下的书目） */
 fun sampleKindSection(
@@ -257,20 +249,7 @@ private fun sampleChapterSuffix(index: Int): String =
 
 // ── 章节评论区 / 下载队列 ─────────────────────────────────────────────────────
 
-/**
- * 一条章节评论。
- *
- * 两处取值是「按契约编」的，改动前先看理由：
- * - `addTime` 给服务端契约形态 `yyyy-MM-dd HH:mm:ss`：展示走
- *   [com.ebook.common.domain.CommentTime.displayText]，它的口径是「解析不出就给空串、让 UI 留白
- *   而不是显示脏值」。给一个看着像但解不出的串，预览里那片留白就会被当成布局 bug 去修。
- *   想拍「时间解不出」那一档，就显式传一个不合契约的串（见 [sampleComments] 的末条）。
- * - `userId` 默认 [SAMPLE_CURRENT_USER_ID]：评论条目只在「本人」时给长按删除入口，
- *   样例必须能被判成本人，否则预览里看不见那条删除确认框。
- *
- * @param index 轮转用户名/书名/章节名，让列表预览里每一行都不一样
- * @param avatar 默认 [SAMPLE_AVATAR_URL]（取不到图 → 走兜底），传空串即「没有头像」那一档
- */
+/** 默认允许当前用户删除。末条样本见 [sampleComments]，用于预览缺少时间的情况。 */
 fun sampleComment(
     index: Int = 1,
     userId: Long = SAMPLE_CURRENT_USER_ID,
@@ -288,7 +267,6 @@ fun sampleComment(
         username = username,
         avatar = avatar,
         commentKey = noteUrl,
-        chapterUrl = "$noteUrl/chapter/$chapterIndex",
         chapterName = "第 $chapterIndex 章 ${sampleChapterSuffix(chapterIndex)}",
         bookName = bookName,
         content = content,

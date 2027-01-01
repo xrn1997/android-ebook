@@ -1,6 +1,7 @@
 package com.ebook.me.mvvm.viewmodel
 
 import androidx.lifecycle.viewModelScope
+import com.ebook.api.auth.SessionVersion
 import com.ebook.api.config.ServerAddress
 import com.ebook.api.config.ServerAddressStore
 import com.ebook.common.analyze.source.SourceCatalog
@@ -22,45 +23,36 @@ import com.xrn1997.common.mvi.UiIntent
 import com.xrn1997.common.mvi.UiText
 import com.xrn1997.common.util.Logger
 import dagger.hilt.android.lifecycle.HiltViewModel
+import javax.inject.Inject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.concurrent.atomic.AtomicBoolean
-import javax.inject.Inject
 
 /** 设置页与服务器地址页共用 MVI 状态。 */
 data class SettingUiState(
-    val isLoggedIn: Boolean = false,
+    val session: SessionVersion? = null,
     val cacheSize: String = "",
     val updateState: UpdateState = UpdateState.Idle,
     val hasUpdateAvailable: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val sourcesCount: Int = 0,
-    val serverAddressState: ServerAddressUi = ServerAddressUi(
-        display = null,
-        isConfigured = false,
-        pendingRestart = false,
-    ),
-    val addressChangeInProgress: Boolean = false,
+    val serverAddressState: ServerAddressUi = ServerAddressUi(),
     override val overlay: Overlay = Overlay.None,
 ) : OverlayState
 
 /** 设置页与服务器地址页用户意图。 */
 sealed interface SettingIntent : UiIntent {
-    data object RefreshCacheSize : SettingIntent
-    data object RefreshUpdateBadge : SettingIntent
+    data object RefreshSettings : SettingIntent
     data object CheckUpdate : SettingIntent
     data object ConsumeUpdateDialog : SettingIntent
     data class SetThemeMode(val mode: ThemeMode) : SettingIntent
-    data object Logout : SettingIntent
-    data class SaveServerAddress(
-        val raw: String,
-        val onOutcome: (ServerAddressSaveOutcome) -> Unit,
-    ) : SettingIntent
-    data class ResetServerAddress(
-        val onOutcome: (ServerAddressSaveOutcome) -> Unit,
-    ) : SettingIntent
+    data class Logout(val session: SessionVersion) : SettingIntent
+    data class SaveServerAddress(val raw: String) : SettingIntent
+    data object ConfirmHttp : SettingIntent
+    data object DismissAddressNotice : SettingIntent
+    data object ResetServerAddress : SettingIntent
 }
 
 /** 设置页一次性副作用。 */
@@ -69,66 +61,35 @@ sealed interface SettingEffect : UiEffect {
     data object Finish : SettingEffect
 }
 
-/**
- * 设置页 ViewModel。
- *
- * 职责：
- * - 缓存：展示 cacheDir 总占用（点击入口跳缓存管理页做分类清理，本页不再直接清理）
- * - 版本更新检查：主动（用户点「检查更新」即时）与静默（进设置页且距上次 ≥7 天）两种触发
- * - 外观主题：经 [ThemeModeManager] 读写并在 [SettingUiState.themeMode] 投影
- * - 退出登录：整条收尾（作废服务端 → 清本地 → 提示 + 关页）都在 [viewModelScope] 内跑完
- * - 服务器地址：暴露当前地址、是否自定义与「待重启」（[SettingUiState.serverAddressState]）
- * - 书源入口计数：给「通用」组的「书源管理」行提供副标题（[SettingUiState.sourcesCount]）
- */
 @HiltViewModel
 class SettingViewModel @Inject constructor(
     private val cacheModel: CacheModel,
     private val userSessionManager: UserSessionManager,
-    private val releaseRepository: ReleaseRepository,
-    private val releaseStateStore: ReleaseStateStore,
+    releaseRepository: ReleaseRepository,
+    releaseStateStore: ReleaseStateStore,
     private val themeModeManager: ThemeModeManager,
     private val sourceCatalog: SourceCatalog,
     private val serverAddressStore: ServerAddressStore,
 ) : MviViewModel<SettingUiState, SettingIntent, SettingEffect>(
     SettingUiState(
-        isLoggedIn = userSessionManager.isLoggedIn.value,
+        session = userSessionManager.currentUser.value?.session,
         themeMode = themeModeManager.themeMode.value,
-        serverAddressState = ServerAddressUi(
-            display = serverAddressStore.current()?.display,
-            isConfigured = serverAddressStore.isConfigured,
-            pendingRestart = serverAddressStore.pendingRestart,
-        ),
+        serverAddressState = serverAddressStore.snapshot(),
     )
 ) {
 
-    /**
-     * 版本检查会话：单飞、静默→弹窗升级、关窗取消与结论落盘都归它（见 [ReleaseCheckController]）。
-     */
     private val checkController = ReleaseCheckController(
         state = releaseStateStore,
         checkLatestRelease = releaseRepository::checkLatestRelease,
         scope = viewModelScope,
     )
 
-    /**
-     * 版本行展示的本地版本号（读不到为空串，占位文案由 UI 层经字符串资源决定）。
-     */
     val appVersionName: String = releaseStateStore.currentVersionName.orEmpty()
-
-    /**
-     * 登出在途标志：连点「退出登录」只放行一次（服务端作废与本地清理都不该重跑）。
-     */
-    private val logoutInProgress = AtomicBoolean(false)
-
-    /**
-     * 地址写入在途标志：save 与 reset 共用一笔闸门。
-     */
-    private val addressChangeGate = AtomicBoolean(false)
 
     init {
         viewModelScope.launch {
-            userSessionManager.isLoggedIn.collect { loggedIn ->
-                setState { copy(isLoggedIn = loggedIn) }
+            userSessionManager.currentUser.collect { user ->
+                setState { copy(session = user?.session) }
             }
         }
         viewModelScope.launch {
@@ -151,27 +112,24 @@ class SettingViewModel @Inject constructor(
                 setState { copy(sourcesCount = items.size) }
             }
         }
-        refreshCacheSize()
-        // 进设置页时按 7 天限频静默刷新「是否有新版本」的角标状态（不弹窗）
-        checkController.startSilentRefresh()
     }
 
     override fun handleIntent(intent: SettingIntent) {
         when (intent) {
-            SettingIntent.RefreshCacheSize -> refreshCacheSize()
-            SettingIntent.RefreshUpdateBadge -> refreshUpdateBadge()
-            SettingIntent.CheckUpdate -> {
-                checkController.check(manual = true)
-                setState { copy(updateState = checkController.uiState.value) }
+            SettingIntent.RefreshSettings -> {
+                refreshCacheSize()
+                checkController.refresh()
+                val address = serverAddressStore.snapshot()
+                updateAddress { if (saving) this else address }
             }
-            SettingIntent.ConsumeUpdateDialog -> {
-                checkController.consumeDialog()
-                setState { copy(updateState = checkController.uiState.value) }
-            }
+            SettingIntent.CheckUpdate -> checkController.check()
+            SettingIntent.ConsumeUpdateDialog -> checkController.consumeDialog()
             is SettingIntent.SetThemeMode -> themeModeManager.setThemeMode(intent.mode)
-            SettingIntent.Logout -> runLogout(TheRouter.get(ILoginProvider::class.java))
-            is SettingIntent.SaveServerAddress -> saveServerAddress(intent.raw, intent.onOutcome)
-            is SettingIntent.ResetServerAddress -> resetServerAddress(intent.onOutcome)
+            is SettingIntent.Logout -> runLogout(intent.session, TheRouter.get(ILoginProvider::class.java))
+            is SettingIntent.SaveServerAddress -> saveAddress(intent.raw)
+            SettingIntent.ConfirmHttp -> currentState.serverAddressState.confirmHttp?.let(::changeAddress)
+            SettingIntent.DismissAddressNotice -> updateAddress { copy(error = null, confirmHttp = null) }
+            SettingIntent.ResetServerAddress -> changeAddress(null)
         }
     }
 
@@ -182,128 +140,82 @@ class SettingViewModel @Inject constructor(
         }
     }
 
-    private fun refreshUpdateBadge() {
-        checkController.refreshBadge()
+    private fun updateAddress(change: ServerAddressUi.() -> ServerAddressUi) {
+        setState { copy(serverAddressState = serverAddressState.change()) }
     }
 
-    /** 保存服务器地址。 */
-    private fun saveServerAddress(raw: String, onOutcome: (ServerAddressSaveOutcome) -> Unit) {
-        val parsed = ServerAddress.parse(raw)
+    private fun saveAddress(raw: String) {
+        val state = currentState.serverAddressState
+        if (state.saving) return
+        val address = ServerAddress.parse(raw)
         when {
-            parsed == null -> {
-                onOutcome(ServerAddressSaveOutcome.Invalid)
-                return
-            }
-            parsed == serverAddressStore.current() -> {
-                onOutcome(ServerAddressSaveOutcome.Unchanged)
-                return
-            }
-            !addressChangeGate.compareAndSet(false, true) -> {
-                onOutcome(ServerAddressSaveOutcome.InProgress)
-                return
-            }
+            address == null -> updateAddress { copy(error = AddressError.Invalid) }
+            state.isConfigured && address == serverAddressStore.current() -> Unit
+            address.isCleartextToRemoteHost -> updateAddress { copy(confirmHttp = address, error = null) }
+            else -> changeAddress(address)
         }
-        launchAddressChange(
-            write = { serverAddressStore.save(parsed) },
-            onOutcome = onOutcome,
-        )
     }
 
-    /** 清除配置（回到未配置）：未配置时是空操作；已配置时与换址同处置。 */
-    private fun resetServerAddress(onOutcome: (ServerAddressSaveOutcome) -> Unit) {
-        when {
-            !serverAddressStore.isConfigured -> {
-                onOutcome(ServerAddressSaveOutcome.Unchanged)
-                return
-            }
-            !addressChangeGate.compareAndSet(false, true) -> {
-                onOutcome(ServerAddressSaveOutcome.InProgress)
-                return
-            }
-        }
-        launchAddressChange(
-            write = { serverAddressStore.reset() },
-            onOutcome = onOutcome,
-        )
-    }
-
-    private fun launchAddressChange(
-        write: () -> Boolean,
-        onOutcome: (ServerAddressSaveOutcome) -> Unit,
-    ) {
-        setState { copy(addressChangeInProgress = true) }
+    private fun changeAddress(address: ServerAddress?) {
+        if (currentState.serverAddressState.saving || address == null && serverAddressStore.current() == null) return
+        updateAddress { copy(saving = true, error = null, confirmHttp = null) }
         viewModelScope.launch {
-            try {
-                val outcome = withContext(Dispatchers.IO + NonCancellable) {
-                    if (!write()) {
-                        return@withContext ServerAddressSaveOutcome.Failed
-                    }
-                    if (!userSessionManager.clearSession()) {
-                        Logger.w(TAG, "地址已保存，但会话未确认清干净；启动兜底将按标记重试")
-                    }
-                    val nextAddress = currentServerAddressUi()
-                    setState { copy(serverAddressState = nextAddress) }
-                    ServerAddressSaveOutcome.Saved
-                }
-                onOutcome(outcome)
-            } finally {
-                addressChangeGate.set(false)
-                setState { copy(addressChangeInProgress = false) }
+            val saved = withContext(Dispatchers.IO + NonCancellable) {
+                val written = if (address == null) serverAddressStore.reset() else serverAddressStore.save(address)
+                if (written) clearPreviousSession()
+                written
             }
+            val result = serverAddressStore.snapshot()
+            updateAddress { if (saved) result else result.copy(error = AddressError.WriteFailed) }
         }
     }
 
-    /** 从 store 现读三档，作为状态流的唯一来源（初始与每次写后都走这里）。 */
-    private fun currentServerAddressUi() = ServerAddressUi(
-        display = serverAddressStore.current()?.display,
-        isConfigured = serverAddressStore.isConfigured,
-        pendingRestart = serverAddressStore.pendingRestart,
-    )
+    private fun clearPreviousSession() {
+        val retry = "地址已保存，启动时将重试清理会话"
+        try {
+            if (!userSessionManager.clearSession()) Logger.w(TAG, retry)
+        } catch (e: Exception) {
+            Logger.w(TAG, "$retry（${e.javaClass.simpleName}）")
+        }
+    }
 
-    /**
-     * 登出编排：闸门 → 等待态 → 尽力作废服务端 → 无条件清本地 → 提示 + 关页。
-     *
-     * internal 是给测试留的最小接缝，验证顺序、闸门与覆盖层。
-     */
-    internal fun runLogout(provider: ILoginProvider?) {
-        if (!logoutInProgress.compareAndSet(false, true)) return
-        viewModelScope.launch {
-            setState { copy(overlay = Overlay.Loading) }
+    /** 退出请求可与重新登录交错。只允许结束发起请求时的会话。 */
+    internal fun runLogout(owner: SessionVersion, provider: ILoginProvider?) {
+        if (currentState.overlay == Overlay.Loading || !userSessionManager.version.sameSession(owner)) return
+        setState { copy(overlay = Overlay.Loading) }
+        viewModelScope.launch(owner) {
             try {
-                provider?.logout()?.onFailure {
-                    Logger.w(TAG, "服务端登出失败，仍继续清本地会话：${it.message}")
+                if (!userSessionManager.version.sameSession(owner)) return@launch
+                val ended: Boolean
+                try {
+                    provider?.logout()?.getOrThrow()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    Logger.w(TAG, "服务端登出失败，仍继续清本地会话")
+                } finally {
+                    ended = userSessionManager.endSession(owner)
                 }
-                // 清会话走挂起出口：IO 派发、NonCancellable 段与失败日志都收在接口里（ADR-0056）
-                userSessionManager.endSession()
-                sendEffect(SettingEffect.ShowToast(UiText.Res(R.string.setting_logout_success)))
-                sendEffect(SettingEffect.Finish)
+                if (ended) {
+                    sendEffect(SettingEffect.ShowToast(UiText.Res(R.string.setting_logout_success)))
+                    sendEffect(SettingEffect.Finish)
+                }
             } finally {
                 setState { copy(overlay = Overlay.None) }
-                logoutInProgress.set(false)
             }
         }
     }
 }
 
-/** 设置页「服务器地址」行与服务器地址页的展示态。 */
+enum class AddressError { Invalid, WriteFailed }
+
 data class ServerAddressUi(
-    /** 当前配置的完整地址；null = 未配置（应用不带默认地址，ADR-0053）。 */
-    val display: String?,
-    /** 是否已配置：false 即未配置，决定行徽标（未配置/自定义）与「清除配置」按钮显隐。 */
-    val isConfigured: Boolean,
-    /** 已改地址（含清除）但本进程尚未重启：[com.ebook.api.config.ServerAddressStore.pendingRestart] 的转发。 */
-    val pendingRestart: Boolean,
+    val display: String? = null,
+    val isConfigured: Boolean = false,
+    val pendingRestart: Boolean = false,
+    val saving: Boolean = false,
+    val error: AddressError? = null,
+    val confirmHttp: ServerAddress? = null,
 )
 
-/** 保存/清除配置的一次性结果，由 UI 决定关窗、行内报错或弹重启提示。 */
-sealed interface ServerAddressSaveOutcome {
-    data object Invalid : ServerAddressSaveOutcome
-    data object Unchanged : ServerAddressSaveOutcome
-
-    /** 写入在途期间的重复触发：保持对话框，不重复落盘/清会话。 */
-    data object InProgress : ServerAddressSaveOutcome
-
-    /** 落盘失败：不清会话、不催重启，UI 留在对话框并提示重试。 */
-    data object Failed : ServerAddressSaveOutcome
-    data object Saved : ServerAddressSaveOutcome
-}
+private fun ServerAddressStore.snapshot() = ServerAddressUi(current()?.display, isConfigured, pendingRestart)

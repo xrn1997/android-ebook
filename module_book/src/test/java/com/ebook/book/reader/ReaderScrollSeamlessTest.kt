@@ -28,14 +28,7 @@ import org.robolectric.annotation.GraphicsMode
 /**
  * 上下滚屏容器的**章界形态**回归：跨章是一条连续列表，不是一次「切章」。
  *
- * 控制器侧的模型（章段物化、扁平序号映射、锚点存语义值）由 ReaderScrollControllerTest 锁；
- * 这里锁的是容器把它画成什么——几件自动化够得到、且一旦回归就正好是用户报的那个症状的事：
- * 章末块的下一项就是下一章标题、下一章正文确实在同一条列表里、不再有「上一章/下一章」链接项、
- * 首次落点应用之前不把进度写到列表首项那一章、块高未知时占位不塌陷。
- *
- * 块高刻意给得矮（100dp），让两章 7 项全部落进视口：断言的是**列表结构**而不是滚动行为。
- * 滚动位置在「锚点上方插入 item」时是否保持，靠的是 LazyColumn 的按 key 锚定（平台行为，
- * 见 ReaderScrollController 类 KDoc），留给装机验证。
+ * 验证跨章布局、加载占位和滚动锚点。短块让两章同时落进视口。
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -107,12 +100,33 @@ class ReaderScrollSeamlessTest {
     }
 
     @Test
+    fun `上方章节刷新为长章后保持当前屏且能跳回指定页`() {
+        val sizes = mutableListOf(3, 30)
+        val controller = newController(FakeScrollBook(sizes))
+        composeRule.setContent { ScrollBody(controller) }
+        controller.setInitData(1, 2)
+        composeRule.waitForIdle()
+        val current = composeRule.onNodeWithText("正文 1-2")
+        val top = current.assertIsDisplayed().getUnclippedBoundsInRoot().top
+        sizes[0] = 180
+        controller.chapterRefreshed(0)
+        composeRule.waitForIdle()
+        assertEquals(180, controller.blockCountOf(0))
+        assertEquals(top, current.assertIsDisplayed().getUnclippedBoundsInRoot().top)
+        assertEquals(1, controller.anchorChapter)
+
+        controller.setInitData(0, 150)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("正文 0-150").assertIsDisplayed()
+    }
+
+    @Test
     fun `块高未知时画加载占位而不是空白`() {
         val book = FakeScrollBook(listOf(3))
         val controller = newController(book)
 
         composeRule.setContent {
-            // 排版还没落定时 rePaginate 给不出块高，容器不得因此把加载态压成 0 高
+            // 排版还没落定时 还没有实测块高，容器不得因此把加载态压成 0 高
             ScrollBody(controller, blockHeightPx = 0)
         }
         composeRule.waitForIdle()

@@ -2,6 +2,9 @@
     <string name="app_name">module_book</string>
     <string name="setting">设置</string>
     <string name="download">下载</string>
+    <string name="back">返回</string>
+    <string name="read_progress_format">读至：%1$s</string>
+    <string name="latest_chapter_format">最新章节：%1$s</string>
     <string name="add_local_book">添加本地图书</string>
     <string name="my_book_shelf">我的书架</string>
     <string name="read_to">读至：</string>
@@ -38,14 +41,15 @@
     <string name="delete_comment_title">删除评论</string>
     <string name="comment">评论</string>
     <string name="refresh">刷新</string>
-    <string name="retry">重试</string>
-    <string name="reader_load_failed">获取数据失败！</string>
+    <string name="reader_load_failed">无法打开这本书，请从书架或详情页重新进入</string>
+    <string name="reader_add_failed">加入书架失败，请重试</string>
+    <string name="reader_save_failed">阅读进度未保存</string>
+    <string name="reader_refresh_failed">刷新失败，已保留原有内容</string>
     <string name="no_prev_page">没有上一页</string>
     <string name="no_next_page">没有下一页</string>
     <string name="no_chapter">无章节</string>
     <string name="unknown_book">未知书籍</string>
-    <string name="unknown_chapter">未知章节</string>
-    <string name="importing_text">文本导入中...</string>
+    <string name="importing_text">文本导入中…</string>
     <string name="text_open_failed">文本打开失败！</string>
     <string name="follow_system_brightness">跟随系统亮度</string>
     <string name="font_size">字号</string>
@@ -62,32 +66,37 @@
     <string name="download_skip_queued_format">将跳过 %1$d 章（已在下载队列）</string>
     <string name="download_center_loading">正在加载…</string>
     <string name="download_center_not_on_shelf">该书不在书架</string>
-    <!-- 只给日志用（DownloadManageViewModel.reportFailure 的 message），**不作为界面主文案**：
-         界面上的失败态一律走 load_failed + 动作槽，这句里的「请重试」与按钮说的是同一件事 -->
+    <!-- 加载失败的兜底文案（供页面提示与失败态使用） -->
     <string name="download_center_load_failed">加载失败，请重试</string>
+    <string name="download_center_update_failed">未能修改下载任务，请重试</string>
+    <string name="download_center_enqueue_failed">未能添加下载任务，请刷新后重试</string>
     <string name="download_bulk_confirm_title">批量下载</string>
     <string name="download_bulk_confirm_message">本次将一次性下发 %1$d 个下载任务。任务较多，下载耗时较长，期间会持续占用离线下载服务。</string>
     <string name="download_bulk_confirm_continue">继续下载</string>
-    <string name="cached_count_format">共 %1$d 章 · 已缓存 %2$d 章</string>
     <string name="add_to_shelf">加入书架</string>
     <string name="exit">退出</string>
     <string name="import_no_local_book">未发现本地书籍</string>
     <string name="import_add_success">添加书籍成功</string>
-    <string name="import_permission_reason">即将重新申请的权限是程序必须依赖的权限(请选择始终)</string>
-    <string name="import_permission_forward">您需要去应用程序设置当中手动开启权限</string>
-    <string name="permission_understood">我已明白</string>
-    <string name="import_adding">放入书架中...</string>
+    <string name="import_permission_forward">扫描本地书需要读取存储空间，可在应用设置中授权。</string>
+    <string name="import_settings_unavailable">无法打开系统设置，请手动开启文件访问权限</string>
+    <string name="import_adding">放入书架中…</string>
+    <string name="local_file">本地文件</string>
+    <string name="add_book">添加书籍</string>
+    <string name="scan">智能扫描</string>
+    <string name="scan_cancel">停止扫描</string>
+    <string name="import_file_count">共 %1$d 个文件</string>
     <string name="importing_progress">正在导入 %1$d/%2$d…</string>
     <string name="import_add_failed_title">无法导入</string>
+    <string name="import_scan_failed">扫描本地文件失败，请重试</string>
     <string name="import_add_failed">放入书架失败!</string>
     <string name="import_android11_files_permission_title">文件访问权限</string>
-    <string name="import_android11_files_permission">在Android11及以上的版本中，本程序还需要您同意允许访问所有文件权限，不然无法扫描本地文件</string>
+    <string name="import_android11_files_permission">扫描本机的 TXT 和 EPUB 需要开启“所有文件访问权限”。应用只读取原文件，不修改或删除它们。</string>
     <string name="confirm">确定</string>
     <string name="storage_space">存储空间</string>
     <string name="remove_shelf_failed">移出书架失败!</string>
     <string name="download_all_complete">全部离线章节下载完成</string>
-    <!-- 有章节重试耗尽被跳过时的收尾文案（见 DownloadService.finishDownload） -->
-    <string name="download_finished_with_skipped_format">下载结束，%1$d 章抓取失败已跳过，重新发起下载可再试</string>
+    <!-- 有章节重试耗尽被跳过时的收尾文案（见 DownloadService.finishBatch） -->
+    <string name="download_finished_with_skipped_format">%1$d 章抓取失败已跳过，重新发起下载可再试</string>
     <string name="download_start_restricted">系统已限制后台下载时长，任务已保留，稍后回到下载管理页可继续</string>
 
     <!-- 阅读器控制界面（chrome 层美化改造新增，见 reader/ 包顶底栏与各面板文件） -->
@@ -155,12 +164,12 @@
     <string name="notification_action_resume">继续</string>
     <string name="notification_action_cancel">取消</string>
     <string name="notification_done_title">离线下载完成</string>
-    <string name="notification_done_text">全部待下载章节已入库，可离线阅读</string>
-    <string name="notification_done_with_skipped_format">已入库，%1$d 章抓取失败已跳过，重新发起下载可再试</string>
+    <string name="download_kept_only_format">%1$d 章刷新失败，已保留原文</string>
+    <string name="download_kept_format">%1$d 章刷新失败，已保留原文。另有 %2$d 章未下载</string>
     <string name="notification_fgs_timeout_text">下载时长已达系统上限（24 小时内共 6 小时），任务已保留，回到应用可继续</string>
     <!-- 导入结果与评论交互文案（原硬编码在 ViewModel 的文案收敛到资源） -->
     <string name="import_result_format">成功导入 %1$d 本，失败 %2$d 本</string>
-    <string name="comment_empty">不能为空哦！</string>
+    <string name="comment_invalid">请输入 1 到 %1$d 个字符的评论</string>
     <string name="comment_delete_success">删除成功！</string>
 
     <!-- 修键面板（书籍详情页「编辑匹配信息」进入，见 EditBookMetaActivity） -->
@@ -169,14 +178,12 @@
     <string name="edit_book_meta_match_name">匹配书名</string>
     <string name="edit_book_meta_match_author">匹配作者（可空）</string>
     <string name="edit_book_meta_primary_key">当前主键</string>
-    <string name="edit_book_meta_associated_keys">已关联的其他键（合并历史）</string>
+    <string name="edit_book_meta_associated_keys">已关联的其他键（移除后不再显示对应章评）</string>
     <string name="edit_book_meta_remove">移除</string>
-    <string name="edit_book_meta_save">保存并迁移评论</string>
-    <string name="edit_book_meta_migrated_toast">你的 %1$d 条评论已随之迁移；该桶内他人评论不会移动</string>
+    <string name="edit_book_meta_save">保存匹配信息</string>
+    <string name="edit_book_meta_migrated_toast">已迁移你的 %1$d 条作品评论。历史章评仍通过原关联键显示。</string>
     <string name="edit_book_meta_saved">匹配信息已更新</string>
-    <!-- 键已切换但评论没搬走，这个不一致只有用户能补救，必须说出来 -->
-    <string name="edit_book_meta_migrate_failed">评论键已更新，但你的旧评论迁移失败，可在网络恢复后再试一次</string>
-    <!-- 三条失败文案：保存/加载/移除原先只记日志，用户看不到任何反馈（见 EditBookMetaViewModel） -->
+    <string name="edit_book_meta_migrate_failed">匹配信息已更新，未确认评论迁移结果，原关联键已保留</string>
     <string name="edit_book_meta_save_failed">保存失败，匹配信息未更新</string>
     <string name="edit_book_meta_load_failed">加载匹配信息失败</string>
     <string name="edit_book_meta_remove_failed">移除关联键失败</string>
@@ -195,7 +202,8 @@
     <string name="import_duplicate_overwrite_desc">覆盖：被命中的旧条目将从书架移除，其阅读进度不保留</string>
     <!-- 智能合并结局：四种结局都要说得出人话，禁止把「没做成」报成「已合并」 -->
     <string name="import_merge_appended">已补进 %1$d 章，原书阅读进度保留</string>
-    <string name="import_merge_equivalent">两份内容等价，多余条目已移除</string>
+    <string name="import_merge_equivalent">两份目录一致，已保留原书</string>
+    <string name="import_merge_protected">条目已变更或已有阅读记录，未合并，已保留两本书</string>
     <string name="import_merge_diverged">两本章节命名不一致，未补章，条目继续共存</string>
     <string name="import_merge_target_network">网络书的章节由书源提供，未补章，条目继续共存</string>
     <string name="import_merge_entry_gone">条目已不在书架，操作未执行</string>
@@ -233,11 +241,8 @@
          source_switch_failed「换个源再试」。仓库侧挡下这种目标是必要的：放行会 REPLACE 掉
          架上那本书的阅读进度（见 BookAlreadyOnShelfException） -->
     <string name="source_switch_target_on_shelf">这本书已在书架上，直接去读那一本即可</string>
-    <!-- 换源成功的三种反馈（选取规则是纯函数 switchFeedbackOf，见 SourceSwitchFeedbackTest）。
-         章号在此 +1：ViewModel 交回的 targetChapter 是 0 基（与 chapter_list.dur_chapter_index 同口径） -->
     <string name="source_switch_moved_format">已换源，跳到第 %1$d 章</string>
     <string name="source_switch_clamped">新书源章节较少，已落到最后一章</string>
-    <string name="source_switch_empty_catalog">新书源没有解出任何章节，暂时翻不出正文，可回换源面板另选一本</string>
     <!-- 目录重抓（阶段 1）：追加成功的章数，与分叉后把处置权交回用户的那句指引 -->
     <string name="chapters_appended">已更新 %1$d 章</string>
     <string name="toc_diverged_hint">目录结构已变化，请换源或重新导入</string>

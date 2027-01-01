@@ -6,7 +6,6 @@ import com.ebook.book.reader.ReaderTextAnchor
 import com.ebook.common.analyze.local.ChapterContent
 import com.ebook.db.entity.BookShelfEntity
 import com.ebook.db.entity.ChapterListEntity
-import com.ebook.db.event.DBCode
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
@@ -64,7 +63,7 @@ class LibraryProgressPlanTest {
     }
 
     @Test
-    fun `稀疏持久化章号与目录位置分开传递，恢复只构造新快照`() {
+    fun `稀疏持久化章号与目录位置分开传递，重排后仍定位原章`() {
         val from = shelf()
         val json = position(from).locator()
         assertEquals(JsonPrimitive(4), json["chapter_ordinal"])
@@ -76,13 +75,8 @@ class LibraryProgressPlanTest {
         assertEquals(position(from), ChapterPosition.parse(book, json))
         val other = shelf().copy(chapterList = from.chapterList.drop(1))
         val target = requireNotNull(position(from).resolve(other))
-        val resume = target.resume(other)
-        assertEquals(0, resume.shelf.durChapter)
-        assertEquals(DBCode.BookContentView.DUR_PAGE_INDEX_BEGIN, resume.shelf.durChapterPage)
-        assertNull(resume.shelf.progressRef)
-        assertEquals(anchor, resume.anchor)
-        assertEquals(38, other.durChapterPage)
-        assertEquals(1, other.durChapter)
+        assertEquals(0, target.chapter)
+        assertEquals(anchor, target.anchor)
     }
 
     @Test

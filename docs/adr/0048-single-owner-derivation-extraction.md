@@ -15,8 +15,8 @@ Status: accepted
 
 1. **阅读位置只由 `ReaderSession` 持有**：书架快照、实时 `(章, 页)`、派生的标题/章数/滑条值以及在架标记都在会话一处，宿主经 `state` 只读、经显式方法写。位置是会话级事实而不是落库事实（持久化仍只在 `onPause` 走仓库），放会话而不放仓库层，是因为它随打开/换书/换源整段生灭，仓库层只该见到提交后的快照。
 2. **聚合搜索轮次协议收进 `AggregationSession`**：关键词、每源游标、已结束源集、按 `noteUrl` 的全局去重、软 404 判据与轮次进度只在会话内算，轮次计划一经返回不再随本轮事件变化（晚到的结束信号只推进自己的游标）。`searchAcross` 保持无状态（ADR-0016 决策 6），会话由宿主持有——它活着是为一次搜索服务的 UI 生命周期，不是仓库级事实。
-3. **扫描资格与处置可用性各立单一主人**：`ImportScanner` 收目录遍历与资格判断（纯 JVM，不碰权限/挂载/调度），`DispositionPolicy` 收四种处置的可用集（唯一判据「命中项含本地书才可合并」）。两者是判据不是流程，随导入特性同住（现为 `module_book/importer`）让宿主与测试共享同一份；导入循环、权限与 UI 语义不动。
-4. **选章计划一处算**：预勾选窗口、确认任务、跳过数与书头三态动作收进 `ChapterSelectionPlan`，页面与 ViewModel 消费同一份计划对象；队列策略仍归 `DownloadBatch`，计划只描述「这次确认产生什么」，不管入队后怎么跑。
+3. `ImportScanner` 判断扫描资格，`ImportDuplicateState.Detected` 根据已有条目的类型给出可用操作。让导入页和恢复流程共用判据，避免仅有网络书时仍能选择补章。
+4. **选章计划一处算**：预勾选窗口、确认任务、跳过数与书头三态动作收进 `ChapterDownloadPlan`，页面与 ViewModel 消费同一份计划对象；队列策略仍归 `DownloadBatch`，计划只描述「这次确认产生什么」，不管入队后怎么跑。
 5. **三处捎带行为修正随抽取落地**（都只出现在旧宿主代码做不到、单主之后顺理成章的位置）：
    - 加书架写入 `finalDate = 加入时刻`：旧路径照抄打开时快照，搜索进来的书带着旧值入库、按过期时间排书架序；
    - 会话挂起窗口的回读守卫（`isSameBook`）：查在架、加书架、追更在挂起期间换书时，结果不再记到新书上；
@@ -32,11 +32,11 @@ Status: accepted
 
 - 下载队列策略（重试、出队、暂停语义）仍归 `DownloadBatch`/`DownloadRunner`；本篇只收「确认前算什么」。
 - 取源四档与书源接口拆分另见 [ADR-0045](0045-source-binding-typed-result.md) 与 [ADR-0047](0047-book-source-surface-split.md)；导入的判重口径与处置顺序另见 [ADR-0023](0023-import-time-duplicate-disposition.md)。
-- 三处行为修正不改任何数据库契约与接口签名；`isSameBook` 守卫保护的是会话归属，不保护数据库一致性（追更与换源之间的孤儿行风险另行登记，不在本轮修）。
+- 会话归属只能约束页面状态，异步写入另由事务核对条目身份，见 [ADR-0066](0066-shelf-entry-identity.md)。
 
 ## 下游影响
 
 - `BookReadViewModel`、`ReadBookActivity`、`SearchViewModel`、`BookImportViewModel`、`ImportBookActivity`、`DownloadManageViewModel`、`ChapterDownloadSheet` 全部改为消费对应单主模块；各口径的现状描述以 `docs/architecture.md` 为准，本篇只记为什么抽。
 - 四个模块均为纯 JVM（零 Compose / Android 运行时依赖），测试锁判据本身；宿主接线另由各 ViewModel 测试锁住。
 
-锚点：`ReaderSession`；`ReaderSessionTest`；`AggregationSession`；`AggregationSessionTest`；`ImportScanner`；`ImportScannerTest`；`DispositionPolicy`；`DispositionPolicyTest`；`ChapterSelectionPlan`；`ChapterSelectionPlanTest`
+锚点：`ReaderSession`、`AggregationSession`、`ImportScanner`、`ImportDuplicateState.Detected`、`LocalImportCoordinatorTest`、`ChapterDownloadPlan`、`ChapterSelectionPlanTest`。

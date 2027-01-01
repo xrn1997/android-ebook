@@ -6,71 +6,111 @@ import com.ebook.db.dao.BookInfoDao
 import com.ebook.db.dao.BookShelfDao
 import com.ebook.db.dao.ChapterListDao
 import com.ebook.db.dao.DownloadChapterDao
+import com.ebook.db.dao.DownloadSlot
+import com.ebook.db.dao.DownloadSummary
 import com.ebook.db.entity.BookGroupEntity
 import com.ebook.db.entity.BookInfoEntity
 import com.ebook.db.entity.BookShelfEntity
 import com.ebook.db.entity.BookShelfFullInfo
+import com.ebook.db.entity.BookShelfMetadata
+import com.ebook.db.entity.BookShelfSummary
+import com.ebook.db.entity.ChapterAddress
 import com.ebook.db.entity.ChapterListEntity
 import com.ebook.db.entity.DownloadChapterEntity
+import com.ebook.db.entity.ImportMatch
+import com.ebook.db.entity.PausedBookEntity
+import com.ebook.db.entity.ShelfStats
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
 
-/**
- * 手写 Fake DAO 工厂：把 5 个 Fake DAO 实例绑在一起，测试 setUp 里一行 `val daos = FakeDaos()` 即可。
- *
- * 从 `BookRepositoryTest` 抽出是因为 `LocalContentReadTest` 也需要同一套 Fake——
- * 多个测试文件共享时，`private class` 不可见，改成 `internal class` 放在独立文件里最干净。
- */
+/** 五个 DAO 共享同一组数据。 */
 class FakeDaos {
-    val shelf = FakeBookShelfDao()
     val info = FakeBookInfoDao()
     val chapter = FakeChapterListDao()
-    val group = FakeBookGroupDao()
+    val shelf = FakeBookShelfDao(chapter, info)
+    val group = FakeBookGroupDao(shelf)
     val download = FakeDownloadChapterDao()
 }
 
-class FakeBookShelfDao : BookShelfDao {
+class FakeBookShelfDao(
+    private val chapters: ChapterListDao = FakeChapterListDao(),
+    private val info: BookInfoDao = FakeBookInfoDao(),
+) : BookShelfDao {
     private val shelfByNoteUrl = linkedMapOf<String, BookShelfEntity>()
 
-    /** 测试直接播种 getAllBooksFullInfo 的返回，用于构造关联/孤立场景 */
+    /** 构造关联读取后元数据变动的场景。 */
     val fullInfoSeed = mutableListOf<BookShelfFullInfo>()
-
-    /** getAllBooksFullInfoFlow 的可控数据源 */
-    val fullInfoFlow = MutableStateFlow<List<BookShelfFullInfo>>(emptyList())
-
-    /** 记录被 deleteByUrl 删除的 noteUrl，供断言孤立清理 */
     val deletedUrls = mutableListOf<String>()
 
-    override suspend fun getAllBooksFullInfo(): List<BookShelfFullInfo> = fullInfoSeed.toList()
-    override fun getAllBooksFullInfoFlow(): Flow<List<BookShelfFullInfo>> = fullInfoFlow
+    private suspend fun metadata(): List<BookShelfMetadata> =
+        if (fullInfoSeed.isNotEmpty()) fullInfoSeed.map { BookShelfMetadata(it.bookShelf, it.info) }
+        else getAllBooks().map { BookShelfMetadata(it, info.getBookInfoByUrl(it.noteUrl)) }
+
+    override fun observeUrls() = observeMetadata().map { rows ->
+        rows.mapNotNull { row -> row.info?.let { row.bookShelf.noteUrl } }
+    }
+
+    override fun observeMetadata() = flow { emit(metadata()) }
+
+    override fun observeStats() = observeMetadata().map { list ->
+        val names = list.mapNotNull { it.info?.name }
+        ShelfStats(names.size, names.firstOrNull())
+    }
+
+    override suspend fun shelfRows() = metadata().map { (shelf, info) ->
+        val url = shelf.noteUrl
+        BookShelfSummary(
+            url, shelf.entryId, info?.name, info?.author, info?.coverUrl, shelf.durChapter,
+            chapters.countForBook(url), titleAt(url, shelf.durChapter),
+        )
+    }
+
+    override suspend fun titleAt(noteUrl: String, position: Int): String? =
+        chapters.getChaptersForBook(noteUrl).getOrNull(position)?.durChapterName
+
     override suspend fun getBookFullInfoByUrl(noteUrl: String): BookShelfFullInfo? =
         fullInfoSeed.firstOrNull { it.bookShelf.noteUrl == noteUrl }
+            ?: getBookByUrl(noteUrl)?.let { row ->
+                BookShelfFullInfo(row, info.getBookInfoByUrl(noteUrl), chapters.getChaptersForBook(noteUrl))
+            }
 
-    override suspend fun getAllBooks(): List<BookShelfEntity> =
-        shelfByNoteUrl.values.sortedByDescending { it.finalDate }
+    override suspend fun allUrls() = shelfByNoteUrl.keys.toList()
 
-    override suspend fun getBookByUrl(noteUrl: String): BookShelfEntity? = shelfByNoteUrl[noteUrl]
+    override suspend fun findEntryUrl(entryId: String) =
+        shelfByNoteUrl.values.firstOrNull { it.entryId.isNotEmpty() && it.entryId == entryId }?.noteUrl
+
+    override suspend fun originalUrls(format: String, sha256: String) = shelfByNoteUrl.values.filter {
+        it.tag == BookShelfEntity.LOCAL_TAG && it.bookFormat == format && it.originalSha256 == sha256
+    }.map { it.noteUrl }
+
+    internal fun getAllBooks() = shelfByNoteUrl.values.sortedByDescending { it.finalDate }
+
+    override suspend fun getBookByUrl(noteUrl: String): BookShelfEntity? = shelfByNoteUrl[noteUrl]?.copy()
 
     override suspend fun insert(bookShelf: BookShelfEntity) {
-        shelfByNoteUrl[bookShelf.noteUrl] = bookShelf
+        shelfByNoteUrl[bookShelf.noteUrl] = bookShelf.copy(bookInfo = null, chapterList = emptyList())
     }
 
     override suspend fun insertAll(books: List<BookShelfEntity>) = books.forEach { insert(it) }
 
     override suspend fun bindOriginal(
-        noteUrl: String, format: String, chapterCount: Int, sha256: String,
+        noteUrl: String, entryId: String, format: String, chapterCount: Int, sha256: String,
     ): Int {
         val row = shelfByNoteUrl[noteUrl] ?: return 0
+        if (row.entryId != entryId || chapters.countForBook(noteUrl) != chapterCount) return 0
         if (row.tag != BookShelfEntity.LOCAL_TAG || row.bookFormat != format || row.originalSha256 != null) return 0
         shelfByNoteUrl[noteUrl] = row.copy(originalSha256 = sha256)
         return 1
     }
 
     override suspend fun updateProgress(
-        noteUrl: String, chapter: Int, page: Int, finalDate: Long,
+        noteUrl: String, entryId: String, chapter: Int, page: Int, finalDate: Long,
         progressRef: String?, offset: Int?, context: String?,
     ): Int {
         val row = shelfByNoteUrl[noteUrl] ?: return 0
+        if (row.entryId != entryId) return 0
         shelfByNoteUrl[noteUrl] = row.copy(
             durChapter = chapter, durChapterPage = page, finalDate = finalDate,
             progressRef = progressRef, progressOffset = offset, progressContext = context,
@@ -122,19 +162,19 @@ class FakeBookInfoDao : BookInfoDao {
 }
 
 class FakeChapterListDao : ChapterListDao {
-    private val chapterByUrl = linkedMapOf<String, ChapterListEntity>() // key = content_ref（主键）
+    private val chapterByUrl = linkedMapOf<Pair<String, String>, ChapterListEntity>()
 
     override suspend fun getChaptersForBook(bookNoteUrl: String): List<ChapterListEntity> =
         chapterByUrl.values.filter { it.noteUrl == bookNoteUrl }.sortedBy { it.durChapterIndex }
 
-    // 与真 DAO 的 COUNT(*) WHERE note_url 同口径：数的是主键去重后的行数
+    override suspend fun addresses(noteUrl: String) =
+        getChaptersForBook(noteUrl).map { ChapterAddress(it.durChapterIndex, it.contentRef) }
+
     override suspend fun countForBook(bookNoteUrl: String): Int =
         chapterByUrl.values.count { it.noteUrl == bookNoteUrl }
 
-    override suspend fun getChapterByUrl(chapterUrl: String): ChapterListEntity? = chapterByUrl[chapterUrl]
-
     override suspend fun insertAll(chapters: List<ChapterListEntity>) {
-        chapters.forEach { chapterByUrl[it.contentRef] = it }
+        chapters.forEach { chapterByUrl[it.noteUrl to it.contentRef] = it }
     }
 
     override suspend fun deleteChaptersForBook(bookNoteUrl: String) {
@@ -144,10 +184,7 @@ class FakeChapterListDao : ChapterListDao {
     fun storedValues(): List<ChapterListEntity> = chapterByUrl.values.toList()
 }
 
-/**
- * [BookGroupDao] 的内存实现。M2 扩展了合并/拆分/切主键方法。
- */
-class FakeBookGroupDao : BookGroupDao {
+class FakeBookGroupDao(private val shelf: FakeBookShelfDao) : BookGroupDao {
     private val rows = linkedMapOf<String, BookGroupEntity>() // key = "commentKey|noteUrl"
 
     override suspend fun insert(row: BookGroupEntity) {
@@ -158,20 +195,24 @@ class FakeBookGroupDao : BookGroupDao {
         rows.entries.removeAll { it.value.noteUrl == noteUrl }
     }
 
-    override suspend fun getKeysForNoteUrl(noteUrl: String): List<String> =
-        rows.values.filter { it.noteUrl == noteUrl }.map { it.commentKey }
+    override suspend fun findImportMatches(commentKey: String) = shelf.getAllBooks().mapNotNull { book ->
+        if (rows["$commentKey|${book.noteUrl}"]?.isPrimary != true) return@mapNotNull null
+        val info = shelf.getBookFullInfoByUrl(book.noteUrl)?.info ?: return@mapNotNull null
+        ImportMatch(book.noteUrl, info.name, info.author, book.tag == BookShelfEntity.LOCAL_TAG, book.entryId)
+    }
 
-    override suspend fun getPrimaryForNoteUrl(noteUrl: String): String? =
-        rows.values.firstOrNull { it.noteUrl == noteUrl && it.isPrimary }?.commentKey
-
-    override suspend fun getPrimaryRows(): List<BookGroupEntity> =
-        rows.values.filter { it.isPrimary }
+    override suspend fun booksNeedingKeyRepair(): List<String> =
+        shelf.allUrls().filter { url ->
+            val keys = getAllForNoteUrl(url)
+            keys.isEmpty() || keys.count { it.isPrimary } > 1
+        }
 
     override suspend fun getAllForNoteUrl(noteUrl: String): List<BookGroupEntity> =
         rows.values.filter { it.noteUrl == noteUrl }
 
     override suspend fun deleteSpecific(noteUrl: String, commentKey: String) {
-        rows.remove("$commentKey|$noteUrl")
+        val key = "$commentKey|$noteUrl"
+        if (rows[key]?.isPrimary == false) rows.remove(key)
     }
 
     override suspend fun clearPrimary(noteUrl: String) {
@@ -190,18 +231,7 @@ class FakeBookGroupDao : BookGroupDao {
     fun storedValues(): List<BookGroupEntity> = rows.values.toList()
 }
 
-/**
- * [DownloadChapterDao] 的内存实现（`download_chapter` 队列表）。
- *
- * 存在的直接理由：换源要顺带删掉旧条目名下的在队任务（见
- * [com.ebook.common.repository.BookRepository.switchSource]），而那条断言问的是
- * 「旧 noteUrl 下还剩几行」——没有这张表就断不了。
- *
- * 语义逐条对齐真 DAO（真 SQL 行为由 `lib_ebook_db` 的 DAO 测试锁，这里换的是「假件代替内存库」
- * 的代价，与 `BookSourceManagerImplTest` 里那份书源假件同一口径）：自增 `id`、
- * `dur_chapter_url` 上的唯一索引（同 URL 冲突即 REPLACE 删旧插新）、按 `note_url` + 章序号取队头/队尾
- * 与取某书全部任务（章序升序）。
- */
+/** 只模拟按书移除和任务写入。选取任务、批量入队等跨表行为由 Room 用例验证。 */
 class FakeDownloadChapterDao : DownloadChapterDao {
     private val rows = linkedMapOf<Long, DownloadChapterEntity>()
     private var nextId = 1L
@@ -209,21 +239,26 @@ class FakeDownloadChapterDao : DownloadChapterDao {
     /** 剩余任务数的响应式镜像：每次写表都推一次，与 Room 的失效追踪同构 */
     private val remaining = MutableStateFlow(0)
 
-    override suspend fun getChapterByUrl(chapterUrl: String): DownloadChapterEntity? =
-        rows.values.firstOrNull { it.durChapterUrl == chapterUrl }
-
-    override suspend fun getFirstByNoteUrl(noteUrl: String): DownloadChapterEntity? =
-        sortedFor(noteUrl).firstOrNull()
-
-    override suspend fun getLastByNoteUrl(noteUrl: String): DownloadChapterEntity? =
-        sortedFor(noteUrl).lastOrNull()
+    // 依赖跨表查询的下载策略由 DownloadBatchTest 用真实 Room 覆盖。
+    override suspend fun slots(noteUrl: String, entryId: String, urls: List<String>): List<DownloadSlot> = unsupported()
+    override suspend fun nextTask(): DownloadChapterEntity? = unsupported()
+    override suspend fun hasQueue(noteUrl: String, tag: String, entryId: String): Boolean = unsupported()
+    override suspend fun isCurrent(id: Long, forceRefresh: Boolean) = rows[id]?.forceRefresh == forceRefresh
+    override suspend fun deleteOrphans(): Unit = unsupported()
+    private fun unsupported(): Nothing = error("跨表下载查询请使用 Room")
 
     override suspend fun getByNoteUrl(noteUrl: String): List<DownloadChapterEntity> = sortedFor(noteUrl)
 
-    override suspend fun getAllTasks(): List<DownloadChapterEntity> =
-        rows.values.sortedWith(compareBy({ it.noteUrl }, { it.durChapterIndex }))
+    override suspend fun summaries(activeId: Long?): List<DownloadSummary> = unsupported()
 
-    override suspend fun deleteByNoteUrl(noteUrl: String) {
+    private val paused = linkedSetOf<String>()
+    override suspend fun pause(book: PausedBookEntity) { paused += book.noteUrl }
+    override suspend fun resume(noteUrl: String) { paused -= noteUrl }
+    override suspend fun pausedBooks() = paused.toList()
+    override suspend fun clearPauses() = paused.clear()
+    override suspend fun deleteOrphanPauses(): Unit = unsupported()
+
+    override suspend fun deleteTasks(noteUrl: String) {
         rows.entries.removeAll { it.value.noteUrl == noteUrl }
         publish()
     }
@@ -234,7 +269,7 @@ class FakeDownloadChapterDao : DownloadChapterDao {
 
     override suspend fun insert(chapter: DownloadChapterEntity) {
         // 唯一索引 REPLACE：同 dur_chapter_url 的旧行先删掉再插新行
-        rows.entries.removeAll { it.value.durChapterUrl == chapter.durChapterUrl }
+        rows.entries.removeAll { it.value.noteUrl == chapter.noteUrl && it.value.durChapterUrl == chapter.durChapterUrl }
         val id = if (chapter.id == 0L) nextId++ else chapter.id.also { nextId = maxOf(nextId, it + 1) }
         rows[id] = chapter.copy(id = id)
         publish()
@@ -242,9 +277,11 @@ class FakeDownloadChapterDao : DownloadChapterDao {
 
     override suspend fun insertAll(chapters: List<DownloadChapterEntity>) = chapters.forEach { insert(it) }
 
-    override suspend fun delete(chapter: DownloadChapterEntity) {
-        rows.remove(chapter.id)
+    override suspend fun deleteIfCurrent(id: Long, forceRefresh: Boolean): Int {
+        if (!isCurrent(id, forceRefresh)) return 0
+        rows.remove(id)
         publish()
+        return 1
     }
 
     override suspend fun clearAll() {

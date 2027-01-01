@@ -12,13 +12,13 @@ Status: accepted
 - 空白 `tag` 或库里没有这一行（源被删 / 脏数据）；
 - 行在，但原生 `rule_json` 解不出来（降级或手工改库留下的坏行）。
 
-`BookShelfManager`、`BookRepository`（加书架/换源/目录重抓）、`JsoupSourceReader`、`BookSourceRepository`、`BookDetailViewModel` 等多处调用各自写 `?: throw` / `?: return Failed`，每新增一个调用点就要把这份成因表再抄一遍。ADR-0016 决策 5 与 ADR-0029 已明确：null 只说「源不存在/坏行」；「源在、这条规则解不动」必须是另一种可区分的结局。本条把这条分界从注释搬进类型，不改它的语义。
+加书架、换源、目录重抓和正文读取都要区分取源失败与规则执行失败。把成因交给调用方从空值猜测，容易将仍可用的书源误报为失效，违背 ADR-0016、ADR-0029 的区分。
 
 ## 决策
 
 1. **`resolveSource` 返回密封的 `SourceBinding` 四档**：`Local`（本地书，不是故障）、`Found(parser)`、`Missing(sourceUrl)`（空白/库中无行）、`Broken(sourceUrl)`（原生 `rule_json` 解不出来）。四档互斥；`Missing` 与 `Broken` 在日志/排查上必须分开——前者是数据没了，后者是数据坏了，分开的位置是 `toItem` 那条 ERROR，因此 `Broken` 本身不复制一个 `cause`（它给不出真解码失败，造一个只说第二遍）。
 2. **生产调用点统一经 `parserOrThrow`**：`Found` 给 parser；`Missing`/`Broken` 给 `BookSourceNotFoundException`（用户可处置的源失效）；`Local` 给 `IllegalStateException`（本地书走网络取源是编程错误，不伪装成源失效）。需要把失败折成返回值的调用方（详情页、目录重抓）自行 catch 或折叠；不得各自重推四档。
-3. **生产路径不再使用 `getParserFor`**：只保留一个 `@Deprecated` 的扩展适配，把四档压回 parser-or-null，服务尚未迁移的测试布置与旧调用点；新增生产代码用 `resolveSource` 取四档，只需要 parser 时走 `parserOrThrow`，不得在调用点自己重推四档。理由：一次性改几十处测试布置会把这次改动的风险面放大到与收益不相称；适配器只在测试/旧调用侧，生产语义已经类型化。
+3. **只保留类型化取源**：生产与测试都使用 `resolveSource`；只需解析器时走 `parserOrThrow`。最后一批旧调用已迁移，删除了过渡用的 `getParserFor`。
 
 ## 边界
 
@@ -34,8 +34,6 @@ Status: accepted
 
 ## 下游影响
 
-- `lib_book_common`：`SourceResolver.resolveSource` 取代 `getParserFor` 成为生产读面；`BookSourceManagerImpl` 把 `toDefinition` 的 null 归为 `Broken`；`BookShelfManager`、`BookRepository`、`JsoupSourceReader` 改经 `parserOrThrow`；`BookSourceRepository`/`BookDetailViewModel` 同步。
-- 测试：`BookSourceManagerImplTest` 新增 Local/Missing/Broken/Found 四例；既有 fakes 的 `getParserFor` 改为 `resolveSource`，测试调用仍可经 deprecated 适配。
-- `getParserFor` 仅作为测试/旧调用适配存在，不属于生产接口。
+- `lib_book_common` 的 `BookSourceManagerImpl` 将无法解析的原生行归为 `Broken`。`ShelfEntryFetcher`、`BookRepository` 和 `JsoupSourceReader` 通过 `parserOrThrow` 取源。
 
 锚点：`SourceBinding`；`SourceResolver.resolveSource`；`parserOrThrow`；`BookSourceManagerImplTest`

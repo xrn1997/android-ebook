@@ -1,8 +1,8 @@
-# 清单权限最小化：全仓声明从 20 条降到 8 条，每模块只留自己用的
+# 清单按能力声明最小权限
 
 Status: accepted
 
-应用只声明代码真正需要的权限。合并后的 APK 清单里由本仓声明的权限从 20 条降到 8 条（另有 1 条 AndroidX 自带的签名级 `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`，非本仓声明），同时修掉两处"默认要求相机硬件"的 `uses-feature`，并消除 `module_me` 独立清单携带集成清单没有的四项存储权限的不一致。
+应用按功能声明权限。集成包与独立调试包共用网络配置，只有用户主动选择局域网访问时才申请对应权限。
 
 ## 背景
 
@@ -26,32 +26,27 @@ Status: accepted
 | `GET_ACCOUNTS` / `READ_PROFILE` / `READ_CONTACTS` | 全仓零 `AccountManager`/`ContactsContract`/`CommonDataKinds`；且这三项从不参与任何运行时申请 |
 | `CAMERA` | 零 `Camera`/CameraX/`ImageCapture`；拍照用 `ActivityResultContracts.TakePicture` 由系统相机应用持权限，本应用只需 FileProvider 授予落盘 Uri；裁剪是自己实现的 `ClipImageActivity`，不用第三方相机库 |
 | `READ_MEDIA_IMAGES` / `READ_MEDIA_VIDEO` / `READ_MEDIA_VISUAL_USER_SELECTED` | 相册选取用 `ActivityResultContracts.PickVisualMedia`，Android 13+ 免权限、低版本回落 SAF 同样免权限 |
-| `READ_EXTERNAL_STORAGE` / `WRITE_EXTERNAL_STORAGE`（仅 `module_app`、`module_find` 两处） | 这两处本就不做文件导入；存储需求全部落在 `module_book` 的导入本地书链路上 |
+| `WRITE_EXTERNAL_STORAGE` | 扫描仅读取文件，正文和封面都写入应用私有目录 |
 
 **保留项**：
 
 | 保留项 | 为什么必须留 |
 |---|---|
-| `INTERNET`、`ACCESS_NETWORK_STATE` | 全部网络请求与网络状态判断。`lib_common` 的 AAR 清单本就声明这两项，本仓保留声明是为了"读得懂自己的清单"，删它只是把声明藏到别人家里 |
+| `INTERNET`、`ACCESS_NETWORK_STATE` | 网络请求与网络状态判断，分别由 `lib_ebook_api` 和 `lib_book_common` 声明 |
+| `ACCESS_LOCAL_NETWORK` | Android 17 起，面向 API 37 的应用访问局域网需要[运行时授权](https://developer.android.com/privacy-and-security/local-network-permission)。自建服务器和用户导入的书源可能位于局域网。仅在地址页点击授权按钮才请求，拒绝不影响保存或公网访问 |
 | `FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_DATA_SYNC` | 离线下载前台服务（`DownloadService` 声明 `foregroundServiceType="dataSync"`，缺任一项服务无法合法前台化），**不得删除** |
-| `POST_NOTIFICATIONS` | 下载常驻通知与导入完成通知，API 33+ 运行时申请 |
-| `MANAGE_EXTERNAL_STORAGE`、`WRITE_EXTERNAL_STORAGE`、`READ_EXTERNAL_STORAGE(maxSdk 32)` | **导入本地书**链路在用：`ImportBookActivity` 判 `Environment.isExternalStorageManager()` 后直读文件树扫 epub/txt/pdf——本地书多格式导入需要整目录直读，没有免权限的系统选取路径可替代。这三项**只留在 `module_book` 两份清单**，不再散落到其他模块 |
+| `POST_NOTIFICATIONS` | 下载中心在 Android 13 及以上申请，拒绝不阻断下载或本地导入 |
+| `MANAGE_EXTERNAL_STORAGE`、`READ_EXTERNAL_STORAGE(maxSdk 29)` | 用户点击扫描后才申请。Android 11 起遍历共享存储的 TXT 和 EPUB 需要[所有文件访问权限](https://developer.android.com/training/data-storage/manage-all-files)，旧系统只需读取权限。从文件管理器打开单本书使用调用方授予的 URI 读取权限 |
 
 **结构规则**：
 
-1. **每个模块只声明自己那一份**：`module_book` 持有存储三项，`module_me` 一条都不声明，`module_app` 只留 `INTERNET`/`ACCESS_NETWORK_STATE`/`FOREGROUND_SERVICE` 三项。每项需求只写在真正使用它的那个模块清单里，合并结果因此可读、可审，也不会因为某份清单长期没人回头看而偷偷留在权限面上。
+1. 网络权限随共享网络层合并，存储、通知和下载服务权限随 `module_book` 合并。`module_app` 不重复声明。
 2. **两份清单逐条一致**：`src/main/AndroidManifest.xml`（集成）与 `src/main/module/AndroidManifest.xml`（`isModule=true` 独立态）是替换关系，权限条目必须同步增删——本轮把 `module_me`/`module_find`/`module_book` 三对清单都对齐了。
 3. **相机特性显式 `required="false"`**：只在 `module_app` 声明一次（`camera` 与 `camera.autofocus` 两条），其余模块不再重复声明；这样既保留"有相机时体验更好"的信息，又不做安装过滤。
 4. **不引入 `tools:node="remove"` 覆盖**：先删自己的声明，再用合并清单核对是否有库把条目加回来——实测**没有库重新贡献**被删的条目（见落地状态），因此不需要覆盖规则。将来若接入声明权限的第三方库（相机/图片裁剪类），必须重跑同一核对，必要时才加 `tools:node="remove"`。
 
-## 落地状态
+## 合并结果
 
-合并清单核对（Agent 实测）：`:module_app:assembleRealDebug`/`:assembleMockDebug` 后读 `module_app/build/intermediates/merged_manifests/*/AndroidManifest.xml`，两 flavor 一致，只剩 `INTERNET`、`ACCESS_NETWORK_STATE`、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_DATA_SYNC`、`MANAGE_EXTERNAL_STORAGE`、`WRITE_EXTERNAL_STORAGE`、`READ_EXTERNAL_STORAGE(maxSdk 32)`、`POST_NOTIFICATIONS` 八项 + AndroidX 自带的 `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`（库声明、签名级、无害；mock flavor 另带一条 `DUMP`，来自调试期依赖，非本仓声明）。两条 `uses-feature` 均为 `required="false"`。
-
-源码清单核对：`grep -rn "uses-permission|uses-feature" --include=AndroidManifest.xml`（排除 `build/`）已无 Wi-Fi/定位/电话/WakeLock/账号/联系人/相机/媒体条目。
-
-## 遗留
-
-`lib_common` 的 `FileUtil` 里仍留有 `imageFileUri`/`videoFileUri`/`audioFileUri`/`sdCardPath` 这几个会查询 MediaStore 或拼外部存储路径的辅助函数，**本仓当前一个都没调用**（只用了 `generateFileName`/`privateFile`/`contentUri`）。将来若有代码改走那几个函数，需连同 `READ_MEDIA_*`/`ACCESS_WIFI_STATE` 一起重新评估——这是一处已知的"库内潜伏调用点"。
+验收时检查集成和独立构建的最终清单。AndroidX 的签名级 `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` 以及调试依赖的权限须与业务申请区分。两项相机特性均可选。
 
 锚点：`DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`；`GET_ACCOUNTS`；`READ_PROFILE`

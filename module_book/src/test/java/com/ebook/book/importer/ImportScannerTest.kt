@@ -8,9 +8,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 class ImportScannerTest {
-
-    @get:Rule
-    val temp = TemporaryFolder()
+    @get:Rule val temp = TemporaryFolder()
 
     private fun write(path: String, size: Int = 0): File =
         File(temp.root, path).apply {
@@ -19,81 +17,41 @@ class ImportScannerTest {
         }
 
     @Test
-    fun `按扩展名与一百KB阈值筛选`() {
-        val small = write("small.txt", 100 * 1024)
-        val big = write("big.txt", 100 * 1024 + 1)
-        val epub = write("book.epub")
+    fun `扫描子目录，接受 EPUB 和超过一百 KiB 的 TXT，排除受限目录`() {
+        val txt = write("sub/deep/book.TXT", 100 * 1024 + 1)
+        val epub = write("book.EPUB")
+        write("small.txt", 100 * 1024)
         write("other.pdf", 200 * 1024)
-
-        val result = ImportScanner().scan(temp.root).toSet()
-
-        assertEquals(setOf(big, epub), result)
-        assertTrue(small !in result)
-    }
-
-    @Test
-    fun `嵌套目录里的合格文件也入选`() {
-        val nested = write("sub/deep/book.txt", 100 * 1024 + 1)
-        assertEquals(setOf(nested), ImportScanner().scan(temp.root).toSet())
-    }
-
-    @Test
-    fun `跳过 Android data 与 obb 目录`() {
+        write("book.network", 200 * 1024)
         write("Android/data/hidden.epub")
-        write("Android/obb/hidden.txt", 200 * 1024)
-        val visible = write("visible.epub")
+        write("Android/obb/nested/hidden.txt", 200 * 1024)
 
-        assertEquals(setOf(visible), ImportScanner().scan(temp.root).toSet())
+        assertEquals(setOf(txt, epub), ImportScanner.scan(temp.root).toSet())
     }
 
     @Test
-    fun `取消后不再扫`() {
-        write("book.epub")
-        assertTrue(ImportScanner().scan(temp.root) { true }.isEmpty())
-    }
-
-    @Test
-    fun `不存在的根返回空`() {
-        assertTrue(ImportScanner().scan(File(temp.root, "missing")).isEmpty())
-    }
-
-    @Test
-    fun `中途取消返回已收集的前缀`() {
-        val a = write("a.epub")
-        val b = write("b.epub")
-        var calls = 0
-
-        // 第 1 次查在进入目录前，第 2 次在第一个子项前（已收下它），第 3 次在第二个子项前取消；
-        // 目录项顺序由文件系统决定，所以只断言前缀里恰好有一个文件。
-        val result = ImportScanner().scan(temp.root) {
-            calls++
-            calls >= 3
+    fun `进入子目录后取消 保留已找到的书`() {
+        val found = write("a.epub")
+        val late = write("sub/b.epub")
+        var cancelled = false
+        val sub = object : File(late.parent!!) {
+            override fun listFiles(): Array<File> {
+                cancelled = true
+                return arrayOf(late)
+            }
+        }
+        val root = object : File(temp.root.path) {
+            override fun listFiles() = arrayOf(found, sub)
         }
 
-        assertEquals(1, result.size)
-        assertTrue(result.single() in setOf(a, b))
+        assertEquals(listOf(found), ImportScanner.scan(root) { cancelled })
     }
 
     @Test
-    fun `大写扩展名同样入选`() {
-        val epub = write("BOOK.EPUB")
-        val txt = write("BIG.TXT", 100 * 1024 + 1)
-
-        assertEquals(setOf(epub, txt), ImportScanner().scan(temp.root).toSet())
-    }
-
-    @Test
-    fun `已存在的空目录返回空`() {
-        assertTrue(ImportScanner().scan(temp.newFolder("empty")).isEmpty())
-    }
-
-    @Test
-    fun `不可读的根目录返回空`() {
-        val unreadable = object : File(temp.root, "unreadable") {
-            override fun isDirectory(): Boolean = true
+    fun `根目录无法列出时返回空结果`() {
+        val unreadable = object : File(temp.root.path) {
             override fun listFiles(): Array<File>? = null
         }
-
-        assertTrue(ImportScanner().scan(unreadable).isEmpty())
+        assertTrue(ImportScanner.scan(unreadable).isEmpty())
     }
 }

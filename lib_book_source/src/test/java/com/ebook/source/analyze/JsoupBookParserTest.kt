@@ -9,6 +9,7 @@ import com.ebook.api.entity.ReplaceRule
 import com.ebook.api.entity.SearchRule
 import com.ebook.api.entity.TocRule
 import com.ebook.db.entity.BookShelfEntity
+import java.io.IOException
 import kotlinx.coroutines.test.runTest
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -70,6 +71,25 @@ class JsoupBookParserTest {
         ),
         client(),
     )
+
+    @Test
+    fun `书城分类全部断网时报告加载失败`() = runTest {
+        val find = FindRule(url = "/kind/{{kind}}/{{page}}", kinds = listOf(KindItem("玄幻", "x")))
+        val offline = OkHttpClient.Builder().addInterceptor { throw IOException(it.request().url.encodedPath) }.build()
+        val parser = JsoupBookParser(BookSourceRule(url = BASE, ruleFind = find), offline)
+
+        val failure = runCatching { parser.fetchLibraryData() }.exceptionOrNull()
+        assertEquals("/kind/x", (failure as IOException).message)
+    }
+
+    @Test
+    fun `分类翻页网络失败向上抛出以便重试`() = runTest {
+        val rule = BookSourceRule(url = BASE, ruleFind = FindRule(url = "/kind/{{kind}}/{{page}}"))
+        val client = OkHttpClient.Builder().addInterceptor { throw IOException(it.request().url.encodedPath) }.build()
+        val failure = runCatching { JsoupBookParser(rule, client).getKindBook("x", 2) }.exceptionOrNull()
+        assertTrue(failure is IOException)
+        assertEquals("/kind/x/2", failure?.message)
+    }
 
     @Test
     fun `单页正文按段落取出且不补缩进`() = runTest {

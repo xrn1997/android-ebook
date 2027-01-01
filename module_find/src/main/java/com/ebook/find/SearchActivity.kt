@@ -67,11 +67,11 @@ import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
-import com.ebook.common.R as CommonR
-import com.ebook.common.event.FROM_SEARCH
 import com.ebook.common.event.KeyCode
+import com.ebook.common.event.openBookDetail
 import com.ebook.common.ui.CommonUiTokens
 import com.ebook.common.ui.InfoChip
+import com.ebook.common.ui.pageFooter
 import com.ebook.common.ui.preview.AppPreview
 import com.ebook.common.ui.preview.sampleSearchHistories
 import com.ebook.common.util.reportFailure
@@ -83,13 +83,11 @@ import com.ebook.find.mvvm.viewmodel.SearchViewModel
 import com.ebook.find.search.SearchProgress
 import com.ebook.find.view.SearchBookItem
 import com.ebook.find.view.findNoticeText
-import com.therouter.TheRouter
 import com.therouter.router.Route
 import com.xrn1997.common.mvi.compose.BaseMviComposeActivity
 import com.xrn1997.common.ui.ExplodeOverlay
 import com.xrn1997.common.ui.ExplodeState
 import com.xrn1997.common.ui.RefreshableList
-import com.xrn1997.common.ui.loadMoreFooterItem
 import com.xrn1997.common.ui.rememberExplodeState
 import dagger.hilt.android.AndroidEntryPoint
 import kotlin.math.hypot
@@ -163,6 +161,7 @@ class SearchActivity : BaseMviComposeActivity<SearchState, SearchIntent, SearchE
 
     override suspend fun handleEffect(effect: SearchEffect) {
         when (effect) {
+            SearchEffect.AllSourcesFailed -> showToast(getString(R.string.search_all_sources_failed))
             is SearchEffect.ShowNotice -> {
                 val text = findNoticeText(this, effect.notice)
                 reportFailure(TAG, effect.notice.cause, text) { showToast(it) }
@@ -179,9 +178,6 @@ class SearchActivity : BaseMviComposeActivity<SearchState, SearchIntent, SearchE
      * 面板与列表的层级对齐旧布局：历史面板盖住结果区（含加载浮层）、不盖搜索栏；
      * 顶部阴影条在最上层，对齐旧布局最后一个 View。
      *
-     * 阴影条注意：bg_shadow 是固定尺寸位图（xxhdpi 下固有约 65×20dp），
-     * 必须用 [ContentScale.FillBounds] 拉伸到全屏宽，对齐旧布局 View 背景（match_parent 自动拉伸）；
-     * 若用默认 Fit 会保持宽高比、只以固有宽度居中显示，出现"阴影宽度不对"的视觉问题。
      */
     @OptIn(ExperimentalLayoutApi::class)
     @Composable
@@ -241,10 +237,9 @@ class SearchActivity : BaseMviComposeActivity<SearchState, SearchIntent, SearchE
                     histories = state.historyList,
                 )
                 Image(
-                    painter = painterResource(CommonR.drawable.bg_shadow),
+                    painter = painterResource(R.drawable.bg_shadow),
                     contentDescription = null,
-                    // FillBounds：旧布局中该位图作为 View 背景被 match_parent 拉伸，
-                    // 保持宽高比的 Fit 会退化为固有宽度（约 65dp）居中（见 HomePage KDoc）
+                    // 阴影铺满整行，不保留素材的原始宽高比。
                     contentScale = ContentScale.FillBounds,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -292,24 +287,18 @@ class SearchActivity : BaseMviComposeActivity<SearchState, SearchIntent, SearchE
                     // 条目改为独立圆角卡片（见 SearchBookItem），用间距分隔替代条目内分割线
                     verticalArrangement = Arrangement.spacedBy(CommonUiTokens.listSpacing)
                 ) {
-                    // key 必须是 noteUrl：聚合结果跨源追加，同一条目重复出现时内容相等而 key 重复会让 LazyColumn 直接抛异常
                     items(state.list, key = { it.noteUrl }) { searchBook ->
                         SearchBookItem(
                             searchBook = searchBook,
-                            onItemClick = {
-                                TheRouter.build(KeyCode.Book.DETAIL_PATH)
-                                    .withInt("from", FROM_SEARCH)
-                                    .withObject("data", searchBook)
-                                    .navigation(this@SearchActivity)
-                            },
+                            onShelf = searchBook.noteUrl in state.shelfUrls,
+                            onItemClick = { searchBook.openBookDetail(this@SearchActivity) },
                             onAddShelf = { viewModel.dispatch(SearchIntent.AddBookToShelf(searchBook)) }
                         )
                     }
-                    // 触底加载反馈：加载中 / 失败重试 / 没有更多
-                    loadMoreFooterItem(
-                        isLoadingMore = state.refresh.isLoadingMore,
-                        loadMoreFailed = state.refresh.loadMoreFailed,
-                        hasMoreData = state.refresh.hasMoreData,
+                    if (state.list.isNotEmpty()) pageFooter(
+                        listState = listState,
+                        refresh = state.refresh,
+                        onLoadMore = { viewModel.dispatch(SearchIntent.LoadMore) },
                         onRetry = { viewModel.dispatch(SearchIntent.RetryLoadMore) },
                     )
                 }

@@ -3,8 +3,7 @@ package com.ebook.api.library
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.ebook.api.RetrofitBuilder
-import com.ebook.api.auth.SessionEventBus
-import com.ebook.api.auth.TokenRefresher
+import com.ebook.api.testfixture.apiAdapter
 import com.ebook.api.config.ServerAddress
 import com.ebook.api.config.ServerAddressNotConfiguredException
 import com.ebook.api.config.ServerAddressStore
@@ -15,6 +14,8 @@ import com.xrn1997.common.di.AuthInterceptor
 import com.xrn1997.common.di.TokenHolder
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.test.runTest
@@ -76,12 +77,13 @@ class LibraryNetworkTest {
 
     private fun Request.content() = Buffer().also { body!!.writeTo(it) }.readUtf8()
 
-    private fun library(configured: Boolean = true): LibrarySync {
+    private fun library(configured: Boolean = true): LibraryNetwork {
         val context = ApplicationProvider.getApplicationContext<Context>()
         if (configured) ServerAddressStore(context).save(ServerAddress.parse("https://sync.example")!!)
-        val adapter = CoroutineAdapter(object : TokenRefresher {
-            override suspend fun refresh(expiredAccessToken: String?) = "new".also { holder.setToken(it) }
-        }, SessionEventBus(), holder)
+        val adapter = apiAdapter {
+            holder.setToken("new")
+            true
+        }
         return LibraryNetwork(RetrofitBuilder({ client }, json), ServerAddressStore(context), adapter, json)
     }
 
@@ -178,6 +180,21 @@ class LibraryNetworkTest {
         val failed = runCatching { sync.deleteBook(99) }.exceptionOrNull()
         assertTrue(failed is LibraryIntegrityException)
         assertEquals("/api/v1/library/books/99", sent.last().url.encodedPath)
+    }
+
+    @Test
+    fun `书目分页拒绝跨页重复与页内倒序的书籍编号`() = runTest {
+        val sync = library()
+        fun page(ids: List<Long>, after: Long = 0) {
+            val items = json.encodeToString(ids.map { book.copy(id = it) })
+            reply("""{"items":$items,"next_after":$after}""")
+        }
+        page(listOf(2, 7), after = 7)
+        page(listOf(7, 9))
+        assertTrue(runCatching { sync.books() }.exceptionOrNull() is LibraryIntegrityException)
+        assertEquals(listOf("0", "7"), sent.map { it.url.queryParameter("after") })
+        page(listOf(3, 1))
+        assertTrue(runCatching { sync.books() }.exceptionOrNull() is LibraryIntegrityException)
     }
 
     @Test
@@ -399,11 +416,15 @@ class LibraryNetworkTest {
             sent.map { it.method + " " + it.url.encodedPath.removePrefix("/api/v1/library/") })
     }
 
-    private fun zip(path: String, content: String): ByteArray {
+    private fun zip(path: String, content: String, original: String? = null, formats: List<String> = listOf("txt")): ByteArray {
         val archive = ByteArrayOutputStream()
         ZipOutputStream(archive).use {
             it.putNextEntry(ZipEntry(path))
             it.write(content.toByteArray())
+            if (original != null) for (format in formats) {
+                it.putNextEntry(ZipEntry("books/$abc.$format"))
+                it.write(original.toByteArray())
+            }
         }
         return archive.toByteArray()
     }
@@ -421,14 +442,21 @@ class LibraryNetworkTest {
 
     @Test
     fun `备份校验中央目录和清单版本，出错不替换原件，过期刷新重放后才提交`() = runTest {
-        val valid = zip("manifest.json", """{"version":1,"sources":[],"books":[]}""")
+        val manifest = """{"version":1,"sources":[],"books":[],"positions":[],"comments":[]}"""
+        val valid = zip("manifest.json", manifest)
+        // 只改中央目录记录的 CRC，清单字节、版本和 ZIP 封口均保持有效。
+        val badCrc = valid.clone().apply {
+            val directory = ByteBuffer.wrap(this, size - 6, 4).order(ByteOrder.LITTLE_ENDIAN).int
+            this[directory + 16] = (this[directory + 16].toInt() xor 1).toByte()
+        }
         val destination = folder.newFile("export.zip").apply { writeText("old") }
         val sync = library()
         val mime = "application/zip".toMediaType()
         for (invalid in listOf(
             valid.copyOf(valid.size - 22),
             zip("elsewhere/manifest.json", """{"version":1}"""),
-            zip("manifest.json", """{"version":2}"""),
+            zip("manifest.json", manifest.replace("version\":1", "version\":2")),
+            badCrc,
             zip("manifest.json", """{"version":1,"books":"""),
         )) {
             responses += invalid.toResponseBody(mime)
@@ -441,7 +469,53 @@ class LibraryNetworkTest {
         responses += valid.toResponseBody(mime)
         sync.archive(destination)
         assertTrue(valid.contentEquals(destination.readBytes()))
-        assertEquals(6, sent.size)
+        assertEquals(listOf("Bearer old", "Bearer new"), sent.takeLast(2).map { it.header("Authorization") })
         assertTrue(sent.all { it.method == "GET" && it.url.encodedPath == "/api/v1/library/export" })
+    }
+    @Test
+    fun `缺清单字段、缺原件和等长错原件都不能替换备份，网络书无需文件`() = runTest {
+        val destination = folder.newFile("export.zip").apply { writeText("previous") }
+        val mime = "application/zip".toMediaType()
+        val sync = library()
+        val rule = """{"url":"s"}"""
+        val source = LibrarySource(11, "源", "s", "android", 1, rule.ruleDigest(), rule)
+        fun manifest(books: List<LibraryBook>, sources: List<LibrarySource> = listOf(source)) =
+            """{"version":1,"sources":${json.encodeToString(sources)},"books":${json.encodeToString(books)},"positions":[],"comments":[]}"""
+        val file = manifest(listOf(book))
+        val link = book.copy(id = 6, format = "network", sha256 = "", size = 0, sourceTag = "s", url = "https://s/b")
+        for (bad in listOf(
+            zip("manifest.json", """{"version":1}"""),
+            zip("manifest.json", manifest(listOf(link.copy(url = "")))),
+            zip("manifest.json", manifest(listOf(link.copy(sourceTag = "")))),
+            zip("manifest.json", manifest(listOf(link.copy(sourceTag = "other")))),
+            zip("manifest.json", manifest(listOf(link, link.copy(id = 7)))),
+            zip("manifest.json", manifest(listOf(link, link.copy(url = "https://s/other")))),
+            zip("manifest.json", manifest(listOf(book, book.copy(id = 8, format = "epub"))), "abc", listOf("epub", "txt")),
+            zip("manifest.json", manifest(emptyList(), listOf(source, source.copy(revision = 3)))),
+            zip("manifest.json", manifest(emptyList(), listOf(source, source.copy(id = 12)))),
+            zip("manifest.json", manifest(emptyList()).replace(source.sha256, abc)),
+            zip("manifest.json", manifest(emptyList()).replace("\"positions\":[]", "\"positions\":[{}]")),
+            zip("manifest.json", manifest(emptyList()).replace("\"comments\":[]", "\"comments\":[{}]")),
+            zip("manifest.json", file),
+            zip("manifest.json", file, "xyz"),
+            zip("manifest.json", manifest(listOf(book.copy(size = 4))), "abc"),
+        )) {
+            responses += bad.toResponseBody(mime)
+            val failure = runCatching { sync.archive(destination) }.exceptionOrNull()
+            assertTrue("无效备份应在校验时失败，实际为 $failure", failure is LibraryIntegrityException)
+            assertEquals("previous", destination.readText())
+        }
+
+        // 本人对共享书的进度和评论随备份保留，书主的原件不随之导出。
+        val time = "2026-12-27T02:00:00Z"
+        val position = """{"book_id":9,"revision":1,"locator":"{\"chapter\":0}","updated_at":"$time"}"""
+        val comment = """{"book_id":9,"id":1,"user_id":12,"username":"甲","content":"好","created_at":"$time"}"""
+        val complete = manifest(listOf(link, book), listOf(source.copy(revision = 2), source))
+            .replace("\"positions\":[]", "\"positions\":[$position]")
+            .replace("\"comments\":[]", "\"comments\":[$comment]")
+        val good = zip("manifest.json", complete, "abc")
+        responses += good.toResponseBody(mime)
+        sync.archive(destination)
+        assertTrue(good.contentEquals(destination.readBytes()))
     }
 }

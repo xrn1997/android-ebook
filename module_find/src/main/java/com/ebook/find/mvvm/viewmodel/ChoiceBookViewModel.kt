@@ -2,11 +2,9 @@ package com.ebook.find.mvvm.viewmodel
 
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
-import com.ebook.common.manager.BookShelfManager
-import com.ebook.common.manager.applying
-import com.ebook.common.repository.ShelfRepository
 import com.ebook.db.entity.SearchBookEntity
 import com.ebook.find.repository.BookSourceRepository
+import com.ebook.find.repository.SearchShelf
 import com.ebook.source.analyze.BookSourceNotFoundException
 import com.xrn1997.common.mvi.MviViewModel
 import com.xrn1997.common.mvi.Overlay
@@ -25,9 +23,13 @@ import javax.inject.Inject
 /** 分类选书页 MVI 状态。 */
 data class ChoiceBookState(
     val list: List<SearchBookEntity> = emptyList(),
+    val shelfUrls: Set<String> = emptySet(),
     val refresh: RefreshSnapshot = RefreshSnapshot(),
-    override val overlay: Overlay = Overlay.None,
-) : OverlayState
+    private val listOverlay: Overlay = Overlay.None,
+    private val adding: Boolean = false,
+) : OverlayState {
+    override val overlay: Overlay get() = if (adding) Overlay.Loading else listOverlay
+}
 
 /** 分类选书页用户意图。 */
 sealed interface ChoiceBookIntent : UiIntent {
@@ -40,40 +42,20 @@ sealed interface ChoiceBookIntent : UiIntent {
 /** 分类选书页一次性副作用。 */
 sealed interface ChoiceBookEffect : UiEffect {
     data class ShowNotice(val notice: FindNotice) : ChoiceBookEffect
+    data class ReportError(val error: Throwable) : ChoiceBookEffect
 }
 
-/**
- * 分类选书页 VM。
- *
- * 首屏加载在 [onFirstLoad] 中自动驱动（`onPageAttached()` 触发一次，旋转重建不重复）：
- * 分类 URL 经 [SavedStateHandle] 同步读取（activity-scoped VM 的 SavedStateHandle
- * 自动以 Activity intent extras 填充），无「先赋 url 后刷新」的线程调度竞态。
- */
 @HiltViewModel
 class ChoiceBookViewModel @Inject constructor(
     private val bookSourceRepository: BookSourceRepository,
-    private val bookShelfManager: BookShelfManager,
+    private val shelf: SearchShelf,
     savedStateHandle: SavedStateHandle,
-    bookShelfRepository: ShelfRepository,
 ) : MviViewModel<ChoiceBookState, ChoiceBookIntent, ChoiceBookEffect>(ChoiceBookState()) {
 
     /** 分类列表页地址（activity-scoped VM 的 SavedStateHandle 自动含 intent extras） */
     private val url: String = savedStateHandle.get<String>("url").orEmpty()
 
-    /**
-     * 本页归属的书源 URL：**由书城页经导航参数传入**（进入分类页那一刻的默认源）。
-     *
-     * 分类 url 是书城页用**当时的默认源**规则渲染出来的（`ruleFind.kinds` 的 url 只对那个源有意义），
-     * 所以请求必须继续由同一个源的 parser 发出——这样结果的 `tag` 天然是该源，
-     * [BookShelfManager.markShelfStatus] 与后续「加入书架」按 `tag` 取源才对得上（ADR-0016 P3-a）。
-     *
-     * 为什么不在这里现读默认源：翻页是一整段会话，中途换源会让第 2 页用另一套规则解析
-     * 同一个分类 url，`mergeBookPage` 拿到的就是两个源的混合书目，去重与「到底」判定全失效。
-     * 本页整段会话锁定导航参数带进来的那一个源。
-     *
-     * 空串（书城页那一刻没有源、或该路由被别处调用）与既有的空 `url` 同一处置：请求发不出去，
-     * 列表空着，不会退化成「拿随便一个源去解别人的分类 url」。
-     */
+    // 翻页始终沿用进入分类时的书源。
     private val sourceUrl: String = savedStateHandle.get<String>("source_url").orEmpty()
 
     /**
@@ -88,32 +70,13 @@ class ChoiceBookViewModel @Inject constructor(
     )
 
     init {
-        // 书架事件同步：快照由 BookShelfManager 单点应用，本页只把结果列表的标记对齐
         viewModelScope.launch {
-            bookShelfRepository.bookShelfEvents.collect { event ->
-                bookShelfManager.applyEvent(event)
-                val next = currentState.list.applying(event)
-                if (next !== currentState.list) setState { copy(list = next) }
-            }
+            shelf.urls.collect { urls -> setState { copy(shelfUrls = urls) } }
         }
     }
 
     override fun onFirstLoad() {
-        // 首屏加载：书架快照加载完成后再触发自动刷新，保证 markShelfStatus 拿到完整书架数据。
-        // 空 url（无分类参数）不触发，避免空列表空转
-        if (url.isNotEmpty()) {
-            viewModelScope.launch {
-                try {
-                    bookShelfManager.refresh()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    // 书架加载失败不阻断列表加载，只是"已加书架"标记可能不准
-                    Logger.e(TAG, "refresh shelves onError: ", e)
-                }
-                refreshController.requestRefresh()
-            }
-        }
+        if (url.isNotEmpty()) refreshController.requestRefresh()
     }
 
     override fun handleIntent(intent: ChoiceBookIntent) {
@@ -146,16 +109,17 @@ class ChoiceBookViewModel @Inject constructor(
             stopAfterFailure(fromRefresh)
             return
         }
+        if (fromRefresh && currentState.overlay == Overlay.NetworkError) {
+            setState { copy(listOverlay = Overlay.Loading) }
+        }
         viewModelScope.launch {
             try {
                 val value = bookSourceRepository.getKindBook(sourceUrl, url, page)
-                bookShelfManager.markShelfStatus(value)
                 if (fromRefresh) {
-                    // 首屏按 noteUrl 去重：列表以 noteUrl 作 item key，重复 key 直接抛异常。
-                    // 刷新页不判「到底」：整表替换后复位 hasMore，等加载更多用无新条目去判。
-                    setState { copy(list = value.distinctBy { it.noteUrl }) }
-                    pagination.onRefreshSuccess(hasMore = true, fetchedPage = page)
-                    refreshController.finishRefreshSuccess(hasMoreData = true)
+                    setState { copy(list = value.distinctBy { it.noteUrl }, listOverlay = Overlay.None) }
+                    val hasMore = value.isNotEmpty()
+                    pagination.onRefreshSuccess(hasMore = hasMore, fetchedPage = page)
+                    refreshController.finishRefreshSuccess(hasMoreData = hasMore)
                 } else {
                     // 无新条目 = 已经到底：越界页会以 200 重复返回首页书目，只靠「空页」判不到底
                     val merged = mergeBookPage(currentState.list, value)
@@ -169,11 +133,15 @@ class ChoiceBookViewModel @Inject constructor(
             } catch (e: BookSourceNotFoundException) {
                 // 本源在页面打开后被删掉/规则读不出：与网络故障分开说，前者要用户去重新导入。
                 // 这里只发结论，文案与上报出口在页面（见 ChoiceBookActivity 与 [FindNotice]）
-                Logger.e(TAG, "getKindBook onError: ", e)
+                Logger.e(TAG, "加载分类书目失败（${e.javaClass.simpleName}）")
                 sendEffect(ChoiceBookEffect.ShowNotice(FindNotice.SourceInvalid(e)))
+                if (fromRefresh) setState { copy(listOverlay = Overlay.None) }
                 stopAfterFailure(fromRefresh)
             } catch (e: Exception) {
-                Logger.e(TAG, "onError: ", e)
+                if (fromRefresh && currentState.list.isEmpty()) {
+                    setState { copy(listOverlay = Overlay.NetworkError) }
+                }
+                if (fromRefresh) sendEffect(ChoiceBookEffect.ReportError(e))
                 stopAfterFailure(fromRefresh)
             }
         }
@@ -192,18 +160,12 @@ class ChoiceBookViewModel @Inject constructor(
         }
     }
 
-    /**
-     * 将选中书籍加入书架，失败时发结论、不选文案。
-     *
-     * 与 `SearchViewModel` 同一口径：都经共享的 [findNoticeOf] 分类成 [FindNotice]，
-     * 文案与上报出口都在页面。
-     */
-    private fun addBookToShelf(searchBook: SearchBookEntity) {
-        setState { copy(overlay = Overlay.Loading) }
-        viewModelScope.launch {
-            bookShelfManager.addFromSearch(searchBook)
-                .onFailure { e -> sendEffect(ChoiceBookEffect.ShowNotice(findNoticeOf(e))) }
-            setState { copy(overlay = Overlay.None) }
-        }
+    private fun addBookToShelf(book: SearchBookEntity) {
+        if (book.noteUrl in currentState.shelfUrls || currentState.overlay == Overlay.Loading) return
+        setState { copy(adding = true) }
+        launchSafe(
+            onError = { sendEffect(ChoiceBookEffect.ShowNotice(findNoticeOf(it))) },
+            onFinally = { setState { copy(adding = false) } },
+        ) { shelf.add(book) }
     }
 }

@@ -12,7 +12,11 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -20,6 +24,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -36,28 +41,22 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.lifecycleScope
 import com.ebook.book.R
+import com.ebook.common.R as CommonR
 import com.ebook.book.download.DownloadManageActivity
-import com.ebook.book.importer.BookImportRepository
-import com.ebook.book.manager.BitIntentDataManager
-import com.ebook.book.reader.BookReadViewModel.Companion.OPEN_FROM_APP
-import com.ebook.book.reader.BookReadViewModel.Companion.OPEN_FROM_OTHER
 import com.ebook.book.reader.BookReadViewModel.Companion.TAG
 import com.ebook.book.view.ReadBookControl
-import com.ebook.common.domain.CommentKey
 import com.ebook.common.event.KeyCode
 import com.ebook.common.event.RouteArgs
 import com.ebook.common.repository.CommentKeys
-import com.ebook.common.store.ReaderResumeStore
 import com.ebook.common.util.reportFailure
 import com.ebook.db.entity.BookShelfEntity
 import com.ebook.db.event.DBCode
-import com.therouter.TheRouter
 import com.therouter.router.Route
 import com.xrn1997.common.mvi.compose.BaseMviComposeActivity
 import com.xrn1997.common.ui.LoadingView
@@ -67,37 +66,14 @@ import com.xrn1997.common.util.detectColor
 import com.xrn1997.common.util.setStatusBarColor
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import javax.inject.Inject
-import kotlin.math.ceil
 
-/**
- * 阅读页（Compose 版，替代原 ViewBinding + ContentSwitchView 体系，见 ADR-0001）。
- *
- * 结构：
- * - 翻页核心：[ReaderPager] + [ReaderPagerController]（三页窗口状态机 1:1 移植）
- * - 页面渲染：ReaderPageCard（原 BookContentView）
- * - 菜单/面板：[ReaderTopBar]/[ReaderBottomBar]/章节目录/亮度/字体/设置（原五个 PopupWindow）
- * - 数据加载：[loadPage]（原 loadContent：DB 缓存 → 网络 → 存库 → StaticLayout 重分行）
- *
- * 配色分两层：正文用「阅读背景主题」（ReadBookControl 的四档纸张色），不随深浅色切换；
- * 菜单/面板（chrome 层）继承全局主题，随外观主题模式走浅色或深色。
- *
- * 三种入口（判定顺序见 ReadBookScreen 的 LaunchedEffect）：
- * - 应用内点书：[Intent] 带 `from=OPEN_FROM_APP` + `data_key`（[BitIntentDataManager] 进程内暂存区）
- * - 应用外打开文本：[Intent] 带 `data`（Uri），导入后加入书架
- * - **启动页恢复**：TheRouter 带 [RouteArgs.RESUME_NOTE_URL]（上次异常关闭时的书），
- *   本条路径跨进程，暂存区为空，按 noteUrl 回 Room 现取实体（见 [openBookForResume]）
- */
+/** 阅读器宿主负责入口、生命周期和当前窗口的导航。 */
 @AndroidEntryPoint
 @Route(path = KeyCode.Book.READ_PATH)
 class ReadBookActivity : BaseMviComposeActivity<BookReadState, BookReadIntent, BookReadEffect, BookReadViewModel>() {
     override val viewModel: BookReadViewModel by viewModels()
-
-    @Inject
-    lateinit var bookImportRepository: BookImportRepository
 
     @Inject
     lateinit var commentKeys: CommentKeys
@@ -107,15 +83,8 @@ class ReadBookActivity : BaseMviComposeActivity<BookReadState, BookReadIntent, B
      * 由组合期挂入、离开时置空。
      */
     internal var navigation: ReaderNavigation? = null
-    private var requestedAnchor: ReaderTextAnchor? = null
 
-    /**
-     * 分页唯一状态机：视口测量、整章排版缓存、页码换算与切片。
-     *
-     * 控制器在首次组合就被 `remember` 记住，lambda 捕获的引用不会随字号更新；
-     * 样式变化必然伴随一次 [rePaginate]，由 pagination 作为唯一换装点，取值时机
-     * 与行数测算严格同步。
-     */
+    /** 测量和切页共用同一份排版快照，控制器无需捕获首次组合的字体。 */
     internal val pagination = ReaderPagination()
 
     /**
@@ -142,142 +111,48 @@ class ReadBookActivity : BaseMviComposeActivity<BookReadState, BookReadIntent, B
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // 恢复已持久化的手动亮度（窗口亮度不跨生命周期，见 ReaderBrightness.restore）
+        if (viewModel.uiState.value.requestId == 0L) {
+            open(intent, savedInstanceState?.getBundle(ENTRY))
+        }
         ReaderBrightness.restore(this)
     }
 
-    /** 正文区尺寸测量回调：只更新分页状态机持有的视口 */
-    fun onBodyMeasured(widthPx: Int, heightPx: Int) {
-        pagination.updateViewport(widthPx, heightPx)
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        clearReadingMarker()
+        setIntent(intent)
+        open(intent)
     }
 
-    /**
-     * 应用内打开书籍（对齐原 openBookFromApp）：
-     * 经 BitIntentDataManager 取书架实体；随后发起书架归属检查。
-     *
-     * 快速失败：数据键缺失或数据为空/类型不符时直接提示并退出——否则 bookShelf 恒为 null，
-     * checkInShelf 不会触发，阅读器将停在永久空白页无任何反馈（上游详情页已做前置守卫，
-     * 此处为兜底）。
-     */
-    fun openBookFromApp() {
-        val key = intent.getStringExtra("data_key")
-        if (key == null) {
-            Logger.e(TAG, "openBookFromApp: key is null")
+    private fun open(intent: Intent, saved: Bundle? = null) {
+        val entry = intent.readerEntry(saved)
+        if (entry == null) {
+            showToast(getString(R.string.reader_load_failed))
             finish()
             return
         }
-        val data = BitIntentDataManager.getData(key)
-        BitIntentDataManager.cleanData(key)
-        val resume = data as? ReaderResume
-        val bookShelf = resume?.shelf ?: data as? BookShelfEntity
-        requestedAnchor = resume?.anchor
-        if (bookShelf == null) {
-            Logger.e(TAG, "openBookFromApp: data missing or type mismatch")
-            ToastUtil.showShort(this, getString(R.string.reader_load_failed))
-            finish()
-            return
-        }
-        viewModel.dispatch(BookReadIntent.AdoptBook(bookShelf))
-        viewModel.dispatch(BookReadIntent.CheckInShelf)
+        viewModel.dispatch(entry)
     }
 
-    /**
-     * 应用外打开文本（对齐原 openBookFromOther）：
-     * 导入本地文件 → 加入书架 → 归属检查；失败提示并置错误页。
-     */
-    fun openBookFromOther(onImporting: (Boolean) -> Unit) {
-        val uri = intent.data ?: return
-        onImporting(true)
-        lifecycleScope.launch {
-            try {
-                val result = withContext(Dispatchers.IO) {
-                    bookImportRepository.import(uri)
-                }
-                viewModel.dispatch(BookReadIntent.AdoptBook(result.bookShelf))
-                onImporting(false)
-                viewModel.dispatch(BookReadIntent.CheckInShelf)
-            } catch (e: Exception) {
-                Logger.e(TAG, "openBookFromOther error: ", e)
-                onImporting(false)
-                ToastUtil.showShort(this@ReadBookActivity, getString(R.string.text_open_failed))
-            }
-        }
+    override fun onSaveInstanceState(outState: Bundle) {
+        viewModel.savedEntry()?.let { outState.putBundle(ENTRY, it) }
+        super.onSaveInstanceState(outState)
     }
 
-    /**
-     * 恢复阅读（启动页入口）：按 noteUrl 从库里取回书架条目，走与书架点击同一条打开链路。
-     *
-     * 与 [openBookFromApp] 的差别只在「实体从哪来」：本条路径跨进程冷启动，
-     * [BitIntentDataManager] 的进程内暂存区是空的，且 module_main 也拿不到它（暂存区在 module_book 内），
-     * 故只能由阅读器自己回 Room 现取——实体只在一处构造，不会出现两份可能不一致的快照。
-     *
-     * 取不到（书已被删）即提示并退出：阅读器没有可渲染的内容，停在空白页等于让用户对着死页发呆。
-     * 启动栈里已垫了主页（见 SplashActivity.tryResumeReading），finish 后自然落回书架。
-     */
-    fun openBookForResume(noteUrl: String?) {
-        if (noteUrl.isNullOrBlank()) {
-            Logger.e(TAG, "openBookForResume: noteUrl 缺失")
-            finish()
-            return
-        }
-        // 会话的 openFromStore 走 getBookWithDetails 而不是 getBookByUrl：后者只给一行
-        // book_shelf，bookInfo/chapterList 是 @Ignore 字段不会被带出来，章节列表为空会让
-        // 阅读器停在空白页（loadChapter 在无目录时直接返回 null）
-        viewModel.dispatch(BookReadIntent.OpenFromStore(noteUrl))
-    }
-
-    /**
-     * 跳转章节评论区（M2：跨源评论合并——同一作品多个书源各有 book_group 行，
-     * [bookKeys] 为所有关联的书级聚合键，逐一拼章索引后逗号分隔传给评论区做并集查询）。
-     *
-     * [writeKey] 是这本书的**主键**（`is_primary` 行），单独传：新评论只能写进主键桶，
-     * 不能让接收方拿并集列表首元素猜（`getKeysForNoteUrl` 无 ORDER BY，修键后主键是
-     * 后插入的那行，猜首元素会把评论写进旧桶，见 spec §9.2）。
-     */
-    fun navToComment(bookShelf: BookShelfEntity, bookKeys: List<String>, writeKey: String?) {
-        // 章级定位取会话的实时位置：`bookShelf` 只是打开时的快照，`durChapter` 不随阅读前进
-        val chapterIndex = viewModel.uiState.value.chapterIndex
-        val chapter = viewModel.chapterAt(chapterIndex)
-        // 章级聚合键：每个 bookKey 都拼 "#" + chapterIndex，逗号分隔传给接收方
-        val chapterKeys = bookKeys.joinToString(",") { "$it#$chapterIndex" }
-        val bundle = Bundle().apply {
-            putString(RouteArgs.COMMENT_KEY, chapterKeys)
-            putString(RouteArgs.PRIMARY_COMMENT_KEY, writeKey?.let { "$it#$chapterIndex" })
-            putString(RouteArgs.CHAPTER_URL, chapter?.contentRef ?: "")
-            putString(RouteArgs.CHAPTER_NAME, chapter?.durChapterName ?: getString(R.string.unknown_chapter))
-            putString(RouteArgs.BOOK_NAME, bookShelf.bookInfo?.name ?: getString(R.string.unknown_book))
-        }
-        TheRouter.build(KeyCode.Book.COMMENT_PATH)
-            .with(bundle)
-            .navigation(this)
-    }
-
-    /**
-     * 测算每页行数并启动/重分页（原 startLoading → initData(lineCount) → setInitData 链）。
-     *
-     * 行数由 [ReaderTypesetter.measureBlock] 向渲染引擎本身实测得出：正文区高度
-     * 放得下几行，一页就切几行。同时把这份排版上下文存下来给 [loadPage] 用——
-     * 「测算行数的样式」与「切行、渲染用的样式」必须是同一份，否则又会回到两套判定。
-     *
-     * 禁止回到「用字体度量估行数」的老路（(高度-段距)/(字高+段距)）：那是拿平台度量
-     * 猜 Compose 的几何，每行差零点几像素、25 行就累计出近 20px 的误差。
-     *
-     * 正文区高度只在首屏与字号变化时重算，因此**正文区高度必须与页面状态无关**：
-     * 页码行等内容若在 Loading/Loaded 两态占位不同，这里就会按虚高的高度多算行，
-     * 正文渲染时溢出到页码行并被其盖住（占位契约见 ReaderPageCard）。
-     */
-    internal fun rePaginate(typesetter: ReaderTypesetter, startFromCurrent: Boolean = true) {
-        // 一次实测同时给出「放得下几行」与「这几行的实测总高」：翻页模式要前者、
-        // 滚屏模式还要后者当块高（块与块要精确无缝拼接，不能用心算的行高）。
-        // 两种翻页方式共用同一条判据（fitLines），对「一屏几行」只可能同解。
-        pagination.measure(typesetter) ?: return
+    suspend fun navToComment() {
         val state = viewModel.uiState.value
-        if (state.shelf == null) return
-        if (startFromCurrent) {
-            // 两侧一起收敛（另一侧只预热）：换模式后的落点换算见 ReadBookScreen 的
-            // pendingTurnModeSwitch，而那一帧之前另一侧必须已有正确落点
-            navigation?.converge(state.chapterIndex, state.pageIndex)
+        val shelf = state.shelf ?: return
+        val chapter = viewModel.chapterAt(state.chapterIndex) ?: return
+        val route = try {
+            commentKeys.chapterCommentRoute(shelf, chapter)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            reportFailure(TAG, e, getString(R.string.edit_book_meta_load_failed)) { showToast(it) }
+            return
         }
+        if (viewModel.uiState.value.requestId != state.requestId) return
+        route.navigation(this)
     }
 
     /**
@@ -291,8 +166,8 @@ class ReadBookActivity : BaseMviComposeActivity<BookReadState, BookReadIntent, B
     suspend fun loadPage(chapterIndex: Int, pageIndex: Int): ReaderPageUi.Loaded? =
         pageLoader.load(chapterIndex, pageIndex)
 
-    internal suspend fun initialPage(state: BookReadState): AnchorLocateResult {
-        val anchor = requestedAnchor ?: return AnchorLocateResult.Found(state.pageIndex)
+    internal suspend fun locatePage(state: BookReadState): AnchorLocateResult {
+        val anchor = viewModel.position()?.anchor ?: return AnchorLocateResult.Found(state.pageIndex)
         return pageLoader.locate(state.chapterIndex, anchor)
     }
 
@@ -329,39 +204,64 @@ class ReadBookActivity : BaseMviComposeActivity<BookReadState, BookReadIntent, B
     override fun onPause() {
         super.onPause()
         // 当前页还没加载好时由会话取最近显示过的位置，首屏未就绪则不写库。
-        navigation?.let { viewModel.dispatch(BookReadIntent.SaveProgress(it.displayedPage())) }
+        viewModel.dispatch(BookReadIntent.SaveProgress(navigation?.displayedPage()))
     }
 
-    /**
-     * 正常退出即清掉「阅读会话进行中」标记（见 [ReaderResumeStore]）。
-     *
-     * 不清的后果是下次启动把这次正常退出误判成异常关闭，每次都强行把用户拉回阅读界面。
-     *
-     * 判据必须是 `isFinishing`：旋转重建、系统回收（内存压力）同样会走 onDestroy，
-     * 但那不属于「用户离开了阅读界面」——重建后用户还在读同一本书，标记必须留下。
-     * 反之，进程被划掉/强杀时本方法根本不会执行，标记自然残留，这正是恢复的判据来源。
-     */
+    private fun clearReadingMarker() {
+        viewModel.clearReadingMarker()
+    }
+
     override fun onDestroy() {
-        if (isFinishing) ReaderResumeStore.clear()
+        // 旋转和系统回收都要保留恢复标记。
+        if (isFinishing) clearReadingMarker()
         super.onDestroy()
     }
 
     @Composable
     override fun PageContent(state: BookReadState) {
-        ReadBookScreen(this, viewModel, state)
+        key(state.requestId, state.shelf?.entryId) { ReadBookScreen(this, viewModel, state) }
     }
 
     override suspend fun handleEffect(effect: BookReadEffect) {
+        val state = viewModel.uiState.value
+        if (effect.requestId != state.requestId) return
         when (effect) {
-            is BookReadEffect.OpenFromStoreFailed -> {
-                Logger.e(TAG, "openBookForResume: 条目已不存在 ${effect.noteUrl}")
-                ToastUtil.showShort(this, getString(R.string.reader_load_failed))
-                finish()
+            is BookReadEffect.Failed -> {
+                val message = getString(when (effect.operation) {
+                    ReaderOperation.OPEN -> R.string.reader_load_failed
+                    ReaderOperation.IMPORT -> R.string.text_open_failed
+                    ReaderOperation.ADD -> R.string.reader_add_failed
+                    ReaderOperation.SAVE -> R.string.reader_save_failed
+                    ReaderOperation.REFRESH -> R.string.reader_refresh_failed
+                })
+                if (effect.cause != null) reportFailure(TAG, effect.cause, message) { showToast(it) }
+                else showToast(message)
+                when (effect.operation) {
+                    ReaderOperation.OPEN, ReaderOperation.IMPORT -> finish()
+                    else -> Unit
+                }
             }
-            is BookReadEffect.PageRefreshed -> {
-                navigation?.setPosition(effect.chapterIndex, effect.pageIndex)
+            is BookReadEffect.PageRefreshed -> navigation?.chapterRefreshed(effect.chapterIndex)
+            is BookReadEffect.SourceSwitched -> {
+                val message = if (effect.previousChapter >= state.chapterCount) {
+                    getString(R.string.source_switch_clamped)
+                } else {
+                    getString(R.string.source_switch_moved_format, state.chapterIndex + 1)
+                }
+                showToast(message)
+            }
+            is BookReadEffect.OpenDownloads -> {
+                val book = state.shelf ?: return
+                startActivity(Intent(this, DownloadManageActivity::class.java).apply {
+                    putExtra(RouteArgs.ENTRY_ID, book.entryId)
+                    putExtra(DownloadManageActivity.EXTRA_FOCUS_CHAPTER, state.chapterIndex)
+                })
             }
         }
+    }
+
+    private companion object {
+        const val ENTRY = "reader.entry"
     }
 }
 
@@ -398,15 +298,68 @@ private fun spToPx(resources: Resources, sp: Float): Float =
 private fun turnModeOf(index: Int): ReaderTurnMode =
     if (index == 0) ReaderTurnMode.PAGED else ReaderTurnMode.SCROLL
 
-/**
- * 阅读页屏幕：翻页容器 + 菜单覆盖层 + 各类面板/弹窗的编排。
- */
+@Composable
+internal fun ReaderResumeDialog(
+    unavailable: Boolean,
+    isLocalBook: Boolean,
+    onPanel: (ReaderPanel) -> Unit,
+    onConfirm: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val title = if (unavailable) R.string.library_progress_unavailable_title else R.string.library_progress_mismatch_title
+    val body = if (unavailable) R.string.library_progress_unavailable_body else R.string.library_progress_mismatch
+    AlertDialog(
+        onDismissRequest = onCancel,
+        title = { Text(stringResource(title)) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text(stringResource(body))
+                if (unavailable) Row {
+                    TextButton(onClick = { onPanel(ReaderPanel.CHAPTER) }) {
+                        Text(stringResource(R.string.catalogue))
+                    }
+                    if (!isLocalBook) {
+                        TextButton(onClick = { onPanel(ReaderPanel.SOURCE_SWITCH) }) {
+                            Text(stringResource(R.string.switch_source))
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm) {
+                Text(stringResource(if (unavailable) CommonR.string.retry else R.string.library_progress_start))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onCancel) { Text(stringResource(CommonR.string.cancel)) }
+        },
+    )
+}
+
+@Composable
+private fun SwitchBookSource(viewModel: BookReadViewModel, state: BookReadState, onDismiss: () -> Unit) {
+    val shelf = state.shelf ?: return
+    SourceSwitchSheet(
+        viewModel = hiltViewModel(),
+        oldShelf = shelf,
+        pendingUrl = state.switchingTo,
+        failure = state.switchFailure,
+        onDismiss = onDismiss,
+        onSwitch = { viewModel.dispatch(BookReadIntent.SwitchSource(state.requestId, it)) },
+    )
+}
+
 @Composable
 private fun ReadBookScreen(
     activity: ReadBookActivity,
     viewModel: BookReadViewModel,
     readerState: BookReadState,
 ) {
+    if (readerState.needsSource) {
+        SwitchBookSource(viewModel, readerState, activity::finish)
+        return
+    }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
@@ -429,6 +382,12 @@ private fun ReadBookScreen(
     // ---------------- 页面级状态 ----------------
     var menuVisible by remember { mutableStateOf(false) }
     var panel by remember { mutableStateOf(ReaderPanel.NONE) }
+
+    fun openPanel(next: ReaderPanel) {
+        if (next == ReaderPanel.SOURCE_SWITCH) viewModel.dispatch(BookReadIntent.OpenSourceSwitch)
+        panel = next
+    }
+
     // 点击翻页开关直接读 settings.canClickTurn：面板写入即推进快照，页面不再需要即时同步的镜像。
     // canKeyTurn 同样不镜像——onKeyDown/onKeyUp 是 Activity 回调，运行时直读单例即最新值。
     // 章节标题与滑条都由会话状态派生，页面不再各自镜像：位置一变它们随 readerState 重组。
@@ -436,51 +395,28 @@ private fun ReadBookScreen(
     // （lint LocalContextGetResourceValueCall 判 Error）；本页未声明 android:configChanges，
     // 语言切换走 Activity 重建，重建后的新组合自然取到新语言文案。
     val noChapter = stringResource(R.string.no_chapter)
-    // 仅拖动期间存滑条预览值；抬手即清空，非拖动时位置一律取会话派生的 sliderValue
-    var sliderPreview by remember { mutableStateOf<Float?>(null) }
-    // 菜单收起时清掉预览：拖动中被手势取消时结束回调不会来，半途值会一直压着会话派生的位置，
-    // 下次打开底栏就显示一个并不存在的位置。
-    LaunchedEffect(menuVisible) {
-        if (!menuVisible) sliderPreview = null
-    }
     var pagerStarted by remember { mutableStateOf(false) }
-    var pendingTurnModeSwitch by remember { mutableStateOf(false) }
+    var previousLineCount by remember { mutableStateOf<Int?>(null) }
     var resumeFailure by remember { mutableStateOf<AnchorLocateResult?>(null) }
     var resumeRetryTick by remember { mutableIntStateOf(0) }
-    var importingBook by remember { mutableStateOf(false) } // 外部打开文本的导入遮罩
     var addShelfDialogVisible by remember { mutableStateOf(false) }
-    // 正文区测量尺寸（Compose 状态，驱动首屏分页启动）；
-    // activity.onBodyMeasured 同步存进分页状态机，供 loadPage 分行使用。
-    var bodyWidth by remember { mutableIntStateOf(0) }
-    var bodyHeight by remember { mutableIntStateOf(0) }
+    val turnModeIndex = settings.turnModeIndex
+    var viewport by remember(turnModeIndex) { mutableStateOf(IntSize.Zero) }
+    var block by remember { mutableStateOf<ReaderBlockMetrics?>(null) }
+    val onMeasured: (Int, Int) -> Unit = { width, height ->
+        if (width > 0 && height > 0) viewport = IntSize(width, height)
+    }
 
     val bookShelf = readerState.shelf
     val chapterAll = readerState.chapterCount
     val chapterTitle = readerState.chapterTitle ?: noChapter
-    val sliderValue = sliderPreview ?: readerState.sliderValue
     // 追更提示在组合期取模板与资源 locale、回调里再 format：syncAtTailChapter 的回调不是
     // Composable，在那儿调 context.getString 会踩 lint LocalContextGetResourceValueCall（同
     // noChapter 的理由）；显式带 locale 是为了保持 context.getString(id, args) 的资源格式化口径
     val chaptersAppendedFormat = stringResource(R.string.chapters_appended)
     val chaptersAppendedLocale = LocalConfiguration.current.locales[0]
 
-    /**
-     * 静默查一次目录更新。
-     *
-     * 挂在 `onProgress` 而不是别处：它是两种翻页方式（左右翻页 / 上下滚屏）**唯一共用**的
-     * 进度回调，翻页方式与容器无关，挂在这里就不必各接一遍。是否在末章、是否该发网络，
-     * 都由会话的 [ReaderSession.appendIfAtTail] 一手判定（不在末章时直接返回、不发请求），
-     * 页面不再持有自己的「第几章 / 共几章」副本。
-     *
-     * 只有 [ReaderAppendResult.Appended] 需要宿主开口：重分页并提示新增章数。
-     * 其余结局（不在末章、归属不符等静默跳过）都不改动页面，`NotAtTail` 是翻页的常态。
-     * 追加成功后复用换源那条已验证的重载路径，差别有两点：`startFromCurrent = true`
-     * （换源是 false，因为页级进度不跨源）、不调 `gotoPage`（纯追加不改既有章的序号，位置没动）。
-     * 标题、滑条与章数都从会话状态派生，目录变了自然重组到新值，不再手工跟进。
-     *
-     * 声明必须早于下面两个控制器：它们的 lambda 要引用本函数，而 Kotlin 不允许
-     * lambda 前向引用后面才声明的局部 `val`。
-     */
+    // 两种翻页模式共用进度回调，只有末章追更成功才需要重排。
     val syncAtTailChapter: () -> Unit = {
         scope.launch {
             // 宿主合同：仓库已把网络/解析失败折成非 Appended 结果；逃出来的只有 DB/IO 失败与取消。
@@ -489,12 +425,13 @@ private fun ReadBookScreen(
                 viewModel.appendIfAtTail()
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Throwable) {
-                Logger.e(TAG, "追更异常", e)
+            } catch (e: Exception) {
+                Logger.e(TAG, "追更异常（${e.javaClass.simpleName}）")
                 null
             }
             if (result is ReaderAppendResult.Appended) {
-                activity.rePaginate(typesetter, startFromCurrent = true)
+                val state = viewModel.uiState.value
+                activity.navigation?.converge(state.chapterIndex, state.pageIndex)
                 ToastUtil.showShort(
                     context,
                     chaptersAppendedFormat.format(chaptersAppendedLocale, result.count),
@@ -503,17 +440,12 @@ private fun ReadBookScreen(
         }
     }
 
-    // ---------------- 翻页导航 ----------------
-    // 翻页方式直接读 settings：面板写入即推进快照，页面不再维护索引镜像。
-    val turnModeIndex = settings.turnModeIndex
-
-    // navigation 与两个控制器都只 remember 一次；直接捕获 syncAtTailChapter 会把首次组合的
-    // typesetter 钉死，改字号后末章追更仍按旧样式重分页（切行与渲染两套样式）。
+    // 控制器跨重组复用，取最新的追更回调。
     val currentSyncAtTailChapter by rememberUpdatedState(syncAtTailChapter)
     val navigation = remember {
         ReaderNavigation(
             initialMode = turnModeOf(turnModeIndex),
-            ready = { pagerStarted && !pendingTurnModeSwitch },
+            ready = { pagerStarted && previousLineCount == null },
             onProgress = { c, p ->
                 // 两种方式唯一的进度出口：位置落会话（标题、滑条、章数都从它派生）+ 末章追更。
                 // p 为目标页码（可能是哨兵）。实际显示的正文由下方观察，暂停时才落库。
@@ -561,7 +493,7 @@ private fun ReadBookScreen(
     DisposableEffect(navigation, controller, scrollController) {
         navigation.attach(controller, scrollController)
         activity.navigation = navigation
-        onDispose { activity.navigation = null }
+        onDispose { if (activity.navigation === navigation) activity.navigation = null }
     }
     LaunchedEffect(navigation, bookShelf?.noteUrl, bookShelf?.tag, turnModeIndex) {
         snapshotFlow { navigation.displayedPage() }.collect { visible ->
@@ -569,14 +501,15 @@ private fun ReadBookScreen(
         }
     }
 
-    /**
-     * 跳转统一入口：目录、进度条、上下章、换页刷新、换源都用它。
-     *
-     * 导航按当前模式路由到对应控制器；直接调某一个会在另一种模式下**静默失效**：滚屏模式下
-     * 翻页控制器没挂到视图上，跳章只改了它的状态、页面上什么都不会发生。
-     */
+    // 首次定位失败时两个控制器都还没启动。选章后按首次打开处理。
     val gotoPage: (chapterIndex: Int, pageIndex: Int) -> Unit = { c, p ->
-        navigation.setPosition(c, p)
+        if (resumeFailure == null) {
+            navigation.setPosition(c, p)
+        } else {
+            resumeFailure = null
+            pagerStarted = true
+            navigation.converge(c, p)
+        }
     }
 
     // ---------------- 生命周期与事件 ----------------
@@ -603,116 +536,53 @@ private fun ReadBookScreen(
         activity.setStatusBarColor(colorUnderStatusBar.detectColor())
     }
 
-    // 打开书籍（对齐原 csvBook.bookReadInit 回调）
-    LaunchedEffect(Unit) {
-        when {
-            // 恢复分支必须**先判**：启动页的恢复跳转不带 `from`，走 getIntExtra 的默认值
-            // 会落进「应用外打开文本」分支（那条路要 intent.data，为 null 直接 return，
-            // 页面就此停在空白）——判据只能是「有没有恢复参数」，不能靠 from 的缺省值
-            activity.intent.hasExtra(RouteArgs.RESUME_NOTE_URL) ->
-                activity.openBookForResume(activity.intent.getStringExtra(RouteArgs.RESUME_NOTE_URL))
-
-            activity.intent.getIntExtra("from", OPEN_FROM_OTHER) == OPEN_FROM_APP ->
-                activity.openBookFromApp()
-
-            else -> activity.openBookFromOther { importingBook = it }
+    // 模式切换先等新容器实测。窗口或字号变化会重新断行，用正文锚点保留阅读位置。
+    LaunchedEffect(bookShelf?.noteUrl, viewport, typesetter, resumeRetryTick) {
+        if (bookShelf == null || viewport == IntSize.Zero) return@LaunchedEffect
+        val pagination = activity.pagination
+        val metrics = pagination.measure(typesetter, viewport.width, viewport.height) ?: return@LaunchedEffect
+        block = metrics
+        val state = viewModel.uiState.value
+        val oldLines = previousLineCount
+        previousLineCount = null
+        if (pagerStarted && oldLines != null) {
+            navigation.setPosition(state.chapterIndex, pagination.convertPageIndex(state.pageIndex, oldLines, metrics.lineCount))
+            return@LaunchedEffect
         }
-    }
 
-    // 书籍就绪 + 正文区完成测量 → 测算行数并启动翻页（两者先后顺序不定，均在此汇合）。
-    // 就绪判据是会话的 shelfChecked：打开路径落定归属的那一步，不再另设事件。
-    LaunchedEffect(readerState.shelfChecked, bookShelf?.noteUrl, bodyWidth, bodyHeight, typesetter, resumeRetryTick) {
-        if (readerState.shelfChecked && !pagerStarted && bodyHeight > 0 && bodyWidth > 0) {
-            activity.rePaginate(typesetter, startFromCurrent = false)
-            val state = viewModel.uiState.value
-            val page = when (val located = activity.initialPage(state)) {
-                is AnchorLocateResult.Found -> located.page
-                AnchorLocateResult.Mismatch, AnchorLocateResult.Unavailable -> {
-                    resumeFailure = located
-                    return@LaunchedEffect
-                }
+        val located = activity.locatePage(state)
+        val current = viewModel.uiState.value
+        if (current.chapterIndex != state.chapterIndex || current.pageIndex != state.pageIndex) return@LaunchedEffect
+        val page = when {
+            located is AnchorLocateResult.Found -> located.page
+            pagerStarted -> state.pageIndex
+            else -> {
+                resumeFailure = located
+                return@LaunchedEffect
             }
-            resumeFailure = null
-            pagerStarted = true
-            // 两侧一起收敛：另一侧此刻没有渲染，不预热落点就带着「章号 0、块数 0」的初值躺着，
-            // 用户一换模式、新容器成形的那一帧落点就是错的（pendingTurnModeSwitch 的换算在那一帧之后）
-            navigation.converge(state.chapterIndex, page)
         }
+        resumeFailure = null
+        pagerStarted = true
+        navigation.converge(state.chapterIndex, page)
     }
 
-    resumeFailure?.let { failure ->
-        val isUnavailable = failure == AnchorLocateResult.Unavailable
-        AlertDialog(
-            onDismissRequest = { activity.finish() },
-            title = {
-                Text(
-                    stringResource(
-                        if (isUnavailable) R.string.library_progress_unavailable_title
-                        else R.string.library_progress_mismatch_title,
-                    ),
-                )
-            },
-            text = {
-                Text(
-                    stringResource(
-                        if (isUnavailable) R.string.library_progress_unavailable_body
-                        else R.string.library_progress_mismatch,
-                    ),
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
+    resumeFailure?.takeIf { panel == ReaderPanel.NONE }?.let { failure ->
+        val unavailable = failure == AnchorLocateResult.Unavailable
+        ReaderResumeDialog(
+            unavailable = unavailable,
+            isLocalBook = bookShelf?.tag == BookShelfEntity.LOCAL_TAG,
+            onPanel = ::openPanel,
+            onConfirm = {
+                if (unavailable) {
                     resumeFailure = null
-                    if (isUnavailable) {
-                        resumeRetryTick++
-                    } else {
-                        pagerStarted = true
-                        navigation.converge(readerState.chapterIndex, DBCode.BookContentView.DUR_PAGE_INDEX_BEGIN)
-                    }
-                }) {
-                    Text(
-                        stringResource(
-                            if (isUnavailable) R.string.retry else R.string.library_progress_start,
-                        ),
-                    )
+                    resumeRetryTick++
+                } else {
+                    gotoPage(readerState.chapterIndex, DBCode.BookContentView.DUR_PAGE_INDEX_BEGIN)
                 }
             },
-            dismissButton = {
-                TextButton(onClick = { activity.finish() }) { Text(stringResource(android.R.string.cancel)) }
-            },
+            onCancel = activity::finish,
         )
     }
-
-    // 排版上下文换实例（字号/段距变化，或密度变化）→ 按新行高重分页并停在当前页。
-    // 由 typesetter 驱动而不是面板回调：面板写入后 settings 快照推进、本次重组才带上新样式，
-    // 直接在回调里重分页就会拿旧样式去量新字号的行数。
-    LaunchedEffect(typesetter) {
-        if (pagerStarted) activity.rePaginate(typesetter, startFromCurrent = true)
-    }
-
-    // 翻页方式切换：新容器要等重组后才成形、新视口尺寸才回报得上来，因此换算不能在面板回调里
-    // 立刻做（那会拿旧视口量新布局），而是等 bodyHeight 落到新模式的那一份之后再算。
-    // 与「字号变化由 LaunchedEffect(typesetter) 接力」是同一条时序纪律。
-    // 切换前的行数必须在点击时快照：效应要等新容器的 bodyHeight 回报后才跑，中间可能已经
-    // 发生过一次 rePaginate（末章追加/字号变化），那时 pagination.pageLineCount 已是新模式的。
-    var modeSwitchOldLineCount by remember { mutableIntStateOf(0) }
-    LaunchedEffect(bodyHeight, pendingTurnModeSwitch) {
-        if (!pendingTurnModeSwitch) return@LaunchedEffect
-        // 先清标记、再判前置条件：首屏尚未启动时这次切换不需要换算（启动流程会把当前模式
-        // 收敛到持久化落点），但标记必须清掉——留着它会让此后任意一次 bodyHeight 变化
-        // （例如改字号引起的重排）误触发一次换算，把用户当前的位置按行号又搬一次。
-        pendingTurnModeSwitch = false
-        if (!pagerStarted) return@LaunchedEffect
-        val state = viewModel.uiState.value
-        if (state.shelf == null) return@LaunchedEffect
-        val oldLineCount = modeSwitchOldLineCount
-        activity.rePaginate(typesetter, startFromCurrent = false)
-        val newLineCount = activity.pagination.pageLineCount
-        val target = activity.pagination.convertPageIndex(state.pageIndex, oldLineCount, newLineCount)
-        // 定位本身会经控制器的 onProgress 同步写一次进度，不在这里重复 updateProgress
-        navigation.setPosition(state.chapterIndex, target)
-    }
-
     // 返回键处置链（对齐原 onBackPressedDispatcher 回调）：
     // 章节目录抽屉（自绘覆盖层）→ 关菜单 → 未加入书架弹确认 → 退出。
     // 其余面板（ModalBottomSheet）与弹窗自带返回处理，优先于本回调消费。
@@ -721,7 +591,7 @@ private fun ReadBookScreen(
             panel == ReaderPanel.CHAPTER -> panel = ReaderPanel.NONE
             menuVisible -> menuVisible = false
             addShelfDialogVisible -> addShelfDialogVisible = false
-            !readerState.inShelf -> addShelfDialogVisible = true
+            readerState.shelf != null && !readerState.inShelf -> addShelfDialogVisible = true
             else -> activity.finish()
         }
     }
@@ -732,25 +602,10 @@ private fun ReadBookScreen(
     // 回调只在会话确认这次写入属于当前书时到来（写库期间换书则不回调），不会为另一本书开二级页。
     val openDownloadCenter = {
         menuVisible = false
-        viewModel.dispatch(BookReadIntent.AddToShelf {
-            // 焦点章取实时位置：书架快照的 durChapter 停在打开那一刻，不随阅读前进
-            val state = viewModel.uiState.value
-            state.shelf?.let { shelf ->
-                context.startActivity(
-                    Intent(context, DownloadManageActivity::class.java).apply {
-                        putExtra(DownloadManageActivity.EXTRA_NOTE_URL, shelf.noteUrl)
-                        putExtra(DownloadManageActivity.EXTRA_TAG, shelf.tag)
-                        putExtra(DownloadManageActivity.EXTRA_FOCUS_CHAPTER, state.chapterIndex)
-                        putExtra(DownloadManageActivity.EXTRA_OPEN_PICK, true)
-                    }
-                )
-            }
-        })
+        viewModel.dispatch(BookReadIntent.OpenDownloads)
     }
 
     // ---------------- 布局 ----------------
-    // 章节列表取会话书架快照的 chapterList（书架页经 getAllBooksWithDetails() 填充；
-    // 本地导入书由 LocalBookImporter 回填）；不用 bookInfo.chapterList（仅网络书解析时填充）
     val chapters = bookShelf?.chapterList ?: emptyList()
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -763,11 +618,7 @@ private fun ReadBookScreen(
                 lineHeight = lineHeight,
                 canClickTurn = settings.canClickTurn,
                 onCenterTap = { menuVisible = !menuVisible },
-                onBodySizeChanged = { w, h ->
-                    activity.onBodyMeasured(w, h)
-                    if (w != bodyWidth) bodyWidth = w
-                    if (h != bodyHeight) bodyHeight = h
-                },
+                onBodySizeChanged = onMeasured,
                 modifier = Modifier.fillMaxSize()
             )
         } else {
@@ -777,17 +628,10 @@ private fun ReadBookScreen(
                 bgColor = bgColor,
                 textSizeSp = textSizeSp,
                 lineHeight = lineHeight,
-                blockHeightPx = activity.pagination.blockHeightPx,
+                blockHeightPx = block?.heightPx ?: 0,
                 canClickTurn = settings.canClickTurn,
                 onCenterTap = { menuVisible = !menuVisible },
-                // 滚屏的视口尺寸不比翻页模式：块内没有标题行、也没有块内页码行，
-                // 所以视口更高、每屏行数更多——这正是两模式 pageLineCount 不同、
-                // 切模式要按行号换算落点的原因（见 ReaderPagination.convertPageIndex）
-                onViewportSizeChanged = { w, h ->
-                    activity.onBodyMeasured(w, h)
-                    if (w != bodyWidth) bodyWidth = w
-                    if (h != bodyHeight) bodyHeight = h
-                },
+                onViewportSizeChanged = onMeasured,
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -816,7 +660,7 @@ private fun ReadBookScreen(
                     // 返回箭头 = 退出阅读器（未加入书架先弹确认），不能走 onBackPressedDispatcher：
                     // 处置链首位是"菜单可见→关菜单"，会把退出语义降级为隐藏控制界面；
                     // 硬件返回键仍走 BackHandler（菜单可见时先收菜单，符合阅读器习惯）
-                    if (!readerState.inShelf) {
+                    if (readerState.shelf != null && !readerState.inShelf) {
                         addShelfDialogVisible = true
                     } else {
                         activity.finish()
@@ -830,31 +674,11 @@ private fun ReadBookScreen(
                 // 换源：收菜单 + 开候选面板，与其他面板共用同一个 panel 状态源
                 onSwitchSource = {
                     menuVisible = false
-                    panel = ReaderPanel.SOURCE_SWITCH
+                    openPanel(ReaderPanel.SOURCE_SWITCH)
                 },
                 onComment = {
                     menuVisible = false
-                    readerState.shelf?.let { shelf ->
-                        scope.launch {
-                            val keys = activity.commentKeys.getCommentKeysForBook(shelf.noteUrl)
-                            // 兜底：book_group 无行时（旧数据未迁移）退回当前书信息算一个键
-                            val effectiveKeys = keys.ifEmpty {
-                                val name = shelf.matchName ?: shelf.bookInfo?.name
-                                if (!name.isNullOrEmpty()) {
-                                    listOf(CommentKey.compute(name, shelf.matchAuthor ?: shelf.bookInfo?.author))
-                                } else {
-                                    emptyList()
-                                }
-                            }
-                            activity.navToComment(
-                                shelf,
-                                effectiveKeys,
-                                // 写入键取主键行；无 book_group 行的旧数据回落到并集首元素
-                                activity.commentKeys.getPrimaryKeyForBook(shelf.noteUrl)
-                                    ?: effectiveKeys.firstOrNull()
-                            )
-                        }
-                    }
+                    scope.launch { activity.navToComment() }
                 }
             )
         }
@@ -868,22 +692,14 @@ private fun ReadBookScreen(
         ) {
             ReaderBottomBar(
                 chapterAll = chapterAll,
-                sliderValue = sliderValue.coerceIn(1f, chapterAll.coerceAtLeast(1).toFloat()),
+                sliderValue = readerState.sliderValue,
                 activePanel = panel,
-                onSliderChange = { sliderPreview = it },
-                onSliderFinished = {
-                    // 对齐原 moveStopProgress：抬手取整跳章；预览值只活到抬手，随后回到会话派生的位置
-                    val preview = sliderPreview ?: readerState.sliderValue
-                    var realDur = ceil(preview.toDouble()).toInt()
-                    if (realDur < 1) realDur = 1
-                    sliderPreview = null
+                onChapterSelected = { index ->
                     val state = viewModel.uiState.value
-                    if (state.shelf != null && realDur - 1 != state.chapterIndex) {
-                        gotoPage(realDur - 1, DBCode.BookContentView.DUR_PAGE_INDEX_BEGIN)
+                    if (index in 0 until state.chapterCount && index != state.chapterIndex) {
+                        gotoPage(index, DBCode.BookContentView.DUR_PAGE_INDEX_BEGIN)
                     }
                 },
-                prevEnabled = sliderValue > 1f,
-                nextEnabled = sliderValue < chapterAll.toFloat(),
                 onPrevChapter = {
                     // 读实时状态：组合快照在同帧连点时还没重组，用它算章号会只步进一次
                     val state = viewModel.uiState.value
@@ -908,7 +724,7 @@ private fun ReadBookScreen(
         // 外部打开文本的导入遮罩：共享 LoadingView（透明遮罩 + 居中卡片，语义对齐原 MoProgressHUD.showLoading）。
         // LoadingView 取当前主题的语义色（chrome 层已随外观主题深浅色），无需自绘 scrim 层
         LoadingView(
-            visible = importingBook,
+            visible = readerState.importing,
             modifier = Modifier.fillMaxSize(),
             txt = stringResource(R.string.importing_text),
         )
@@ -941,57 +757,12 @@ private fun ReadBookScreen(
             onDismiss = { panel = ReaderPanel.NONE },
             onTurnModeChanged = { index ->
                 if (index != turnModeIndex) {
-                    // 先快照旧模式的行数：效应跑之前若又有一次 rePaginate，现读就拿到新值了
-                    modeSwitchOldLineCount = activity.pagination.pageLineCount
-                    // 同步改导航判据：pendingTurnModeSwitch 的效应可能在同帧内就调用 setPosition，
-                    // 若等 LaunchedEffect 再改 mode，那一次定位会落到旧模式的控制器上
+                    previousLineCount = block?.lineCount
                     navigation.setMode(turnModeOf(index))
-                    pendingTurnModeSwitch = true
                 }
             }
         )
-        // 换源（ADR-0016 决策 8，P3-d）：候选来自跨源聚合搜索，点中即执行仓库那条「先插新、后删旧」事务
-        ReaderPanel.SOURCE_SWITCH -> readerState.shelf?.let { shelf ->
-            val switchViewModel: SourceSwitchViewModel = hiltViewModel()
-            // 三句反馈在组合期解析好交给回调：回调不是 Composable，在那儿调 context.getString
-            // 会踩 lint LocalContextGetResourceValueCall（同上方 chapterTitle 初值的理由）
-            val movedFormat = stringResource(R.string.source_switch_moved_format)
-            val clampedText = stringResource(R.string.source_switch_clamped)
-            val emptyCatalogText = stringResource(R.string.source_switch_empty_catalog)
-            SourceSwitchSheet(
-                viewModel = switchViewModel,
-                // 仓库按 `oldShelf.durChapter` 把进度映射到新目录：书架快照里的 durChapter 停在
-                // 打开那一刻，直接交出去会把读完几十章的读者拉回开头，故这份「旧条目」带上实时章号
-                oldShelf = shelf.copy(durChapter = readerState.chapterIndex),
-                onDismiss = { panel = ReaderPanel.NONE },
-                onSwitched = { outcome ->
-                    panel = ReaderPanel.NONE
-                    menuVisible = false
-                    // 「当前读的是哪一本」只有一个状态源：会话的书架快照。正文（loadChapter 取它的
-                    // noteUrl/tag/归属）、目录（chapterAt / chapterCount）、进度（updateProgress 写实时
-                    // 章页，saveProgress 按它的 noteUrl 落库）都从这一份来。所以**整行替换**即让新条目
-                    // 成为唯一事实源：旧实体随替换不再被任何地方引用，也就不可能再把旧 noteUrl 的进度
-                    // 写回去（旧行已被换源事务删掉，写回去等于凭空造一本不存在的书的行）。
-                    // 反面做法是「另存一份新条目 + 各处继续读旧条目」——两处各自演进，早晚写错书。
-                    // 换源写的就是书架行本身，故会话同时把 inShelf/shelfChecked 落定为真，
-                    // 不会再残留「未加入书架」的旧判定而弹一次无意义的加架确认。
-                    viewModel.dispatch(BookReadIntent.AdoptAfterSourceSwitch(outcome.newShelf))
-                    // 目录长度已变、页级进度不跨源（仓库把 durChapterPage 复位为「第一页」）：
-                    // 按当前样式重分页后从目标章第一页起排，与首屏同一条启动路径
-                    activity.rePaginate(typesetter, startFromCurrent = false)
-                    gotoPage(outcome.targetChapter, DBCode.BookContentView.DUR_PAGE_INDEX_BEGIN)
-                    ToastUtil.showShort(
-                        context,
-                        when (switchFeedbackOf(outcome.chapterCount, outcome.clamped)) {
-                            // 上屏 +1：targetChapter 是 0 基章序号（与 dur_chapter_index 同口径）
-                            SwitchFeedback.Moved -> movedFormat.format(outcome.targetChapter + 1)
-                            SwitchFeedback.Clamped -> clampedText
-                            SwitchFeedback.EmptyCatalog -> emptyCatalogText
-                        }
-                    )
-                }
-            )
-        }
+        ReaderPanel.SOURCE_SWITCH -> SwitchBookSource(viewModel, readerState) { panel = ReaderPanel.NONE }
         ReaderPanel.NONE -> Unit
     }
 
@@ -1004,7 +775,7 @@ private fun ReadBookScreen(
                 activity.finish()
             },
             onAddShelf = {
-                viewModel.dispatch(BookReadIntent.AddToShelf())
+                viewModel.dispatch(BookReadIntent.AddToShelf)
                 addShelfDialogVisible = false
             },
             onDismiss = { addShelfDialogVisible = false }

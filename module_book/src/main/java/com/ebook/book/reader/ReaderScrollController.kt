@@ -54,7 +54,7 @@ enum class ScrollEdge {
  * `blockCount == 0` 表示这一章的排版还没落定（正文未取回或尚未分块），此时段内只占
  * **1 个占位块**——列表不会因此断开，用户滚过去看到的是加载态/错误态而不是「没有下一章」。
  */
-private data class ChapterSection(val chapterIndex: Int, val blockCount: Int) {
+private data class ChapterSection(val chapterIndex: Int, val blockCount: Int, val target: Int = blockCount) {
     /** 段内 item 数：标题恒在，块数未落定时按 1 个占位块算 */
     val itemCount: Int get() = 1 + blockCount.coerceAtLeast(1)
 }
@@ -72,8 +72,7 @@ private data class ChapterSection(val chapterIndex: Int, val blockCount: Int) {
  * 列表按**章段**（[ChapterSection]）拼成，段内是「标题项 + 块项」，扁平序号与
  * `(章, 块)` 双向映射（[itemAt] / [flatIndexOf]）。章段是**惰性物化**的：进入某章即物化
  * 它的相邻两章（[materializeNeighbors]），于是用户滚到章界时下一章早已在列表里、
- * 排版也早已落定，跨章不需要任何「切章」动作。物化只增不减（章段是纯元数据，
- * 一段两个 int），正文才按章距裁剪（[prune]）。
+ * 排版也早已落定，跨章不需要任何「切章」动作。保留各章块数，正文按章距裁剪（[prune]）。
  *
  * ## 锚点存语义值，不存扁平序号
  *
@@ -81,14 +80,8 @@ private data class ChapterSection(val chapterIndex: Int, val blockCount: Int) {
  * （相邻章由 1 个占位块展开成 N 块）。扁平序号会随之整体平移，故 [anchorItem] 存的是
  * `(章, 块)` 而不是序号——否则一次上方展开就会让进度整体偏移。
  *
- * 视觉位置由 **LazyColumn 的按 key 锚定**保住：只要 item 带稳定 key（[itemKey]），
- * 在首个可见项之上增删 item 时 Compose 会在 measure 阶段按 key 找回原锚点项
- * （`LazyListScrollPosition.updateScrollPositionIfTheFirstItemWasMoved`），画面不动、
- * 也不需要手写 `scrollToItem(anchor + delta)` 补偿。两条随之而来的硬约束：
- * **key 必须全局唯一**（重复 key 会锚到另一项，位置静默跳变），
- * **单次上方插入不得超过约 100 项**（key→index 映射只索引锚点附近
- * `[30*(i/30)-100, 30*(i/30)+130)` 这个窗口，超窗即锚定失败且不会自愈）。
- * 一章通常 5～30 块，远在窗内；真要支持超长章（上百屏）得改成分批插入。
+ * 列表按全局唯一的 [itemKey] 保持可见项。LazyColumn 只在锚点附近约 100 项内
+ * 查找 key，上方长章超出窗口时由 [resizeAboveAnchor] 分帧调整。
  *
  * ## 加载键一律是具体块号，不用哨兵
  *
@@ -150,10 +143,13 @@ class ReaderScrollController internal constructor(
         onLoaded = onLoaded@{ key, loaded ->
             val index = sections.indexOfFirst { it.chapterIndex == key.chapterIndex }
             if (index < 0) return@onLoaded
-            // 块数只在首次落定时变；同章内后续块的 pageAll 必然相同（同一份排版），
-            // 故这里早退既省一次重算，也避免「迟到的加载把用户拽回落点」
-            if (sections[index].blockCount == loaded.pageAll) return@onLoaded
-            sections[index] = sections[index].copy(blockCount = loaded.pageAll)
+            val old = sections[index]
+            if (old.target == loaded.pageAll) return@onLoaded
+            if (key.chapterIndex < anchorChapter && abs(loaded.pageAll - old.blockCount) > RESIZE_STEP) {
+                sections[index] = old.copy(target = loaded.pageAll)
+                return@onLoaded
+            }
+            sections[index] = ChapterSection(key.chapterIndex, loaded.pageAll)
             if (key.chapterIndex != pendingChapter) return@onLoaded
             // 落点是哨兵（END）或越界页号时，此刻才知道它具体是第几块。落定前只能暂记章首，
             // 故「变了」必须补报一次进度：不然跳章到章末会把 dur_chapter_page 存成 0，
@@ -168,6 +164,16 @@ class ReaderScrollController internal constructor(
             // 落点在章末时它会真正补发末块的加载
             store.ensureLoad(ReaderPageKey(pendingChapter, resolved))
         }
+    }
+
+    internal val resizing: Boolean get() = sections.any { it.target != it.blockCount }
+
+    internal fun resizeAboveAnchor() {
+        val index = sections.indexOfFirst { it.target != it.blockCount }
+        if (index < 0) return
+        val section = sections[index]
+        val delta = (section.target - section.blockCount).coerceIn(-RESIZE_STEP, RESIZE_STEP)
+        sections[index] = section.copy(blockCount = section.blockCount + delta)
     }
 
     /** 列表 item 总数（容器 `items(count = ...)` 用它） */
@@ -259,6 +265,8 @@ class ReaderScrollController internal constructor(
     fun setInitData(chapterIndex: Int, pageIndex: Int, reportProgress: Boolean = true) {
         store.clear()
         sections.clear()
+        // 同步命中时也要按新锚点判断上方章节，不能把目标章分帧展开。
+        anchorItem = ScrollItem.Title(chapterIndex)
         pendingChapter = chapterIndex
         pendingTarget = pageIndex
         suppressResolvedProgress = !reportProgress
@@ -280,6 +288,18 @@ class ReaderScrollController internal constructor(
 
     override fun setPosition(chapterIndex: Int, pageIndex: Int, reportProgress: Boolean) =
         setInitData(chapterIndex, pageIndex, reportProgress)
+
+    override fun chapterRefreshed(chapterIndex: Int) {
+        if (anchorChapter == chapterIndex) {
+            setInitData(chapterIndex, anchorBlock)
+            return
+        }
+        if (sections.none { it.chapterIndex == chapterIndex }) return
+        if (pendingChapter == chapterIndex) pendingChapter = -1
+        // 保留原块数到新排版就绪，避免先收起再展开整章。
+        store.invalidateChapter(chapterIndex)
+        if (abs(chapterIndex - anchorChapter) <= RETAIN_CHAPTERS) ensureLoaded(chapterIndex, 0)
+    }
 
     // 导航面把「下一屏/上一屏」统一成同一对语义；音量键在滚屏模式下也走这里
     override fun turnNext() = scrollOneScreen(forward = true)
@@ -441,6 +461,8 @@ class ReaderScrollController internal constructor(
     }
 
     private companion object {
+        const val RESIZE_STEP = 80
+
         /** 预取的邻域半径（块） */
         const val PREFETCH = 2
 

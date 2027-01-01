@@ -23,11 +23,11 @@ import com.ebook.db.entity.*
  * 书正文（含本地书与网络书）已随 M1a/M1b 迁到 BookStore 章文件，`book_content` 表与
  * `chapter_list.has_cache` 列在 v4 迁移中收掉（见 DatabaseModule.MIGRATION_3_4）。
  *
- * 主键策略（见 ADR-0003）：书架/书籍用自然键（`note_url`），章节用 `content_ref`
+ * 主键策略（见 ADR-0003）：书架/书籍用自然键（`note_url`），章节用 (`note_url`, `content_ref`)
  * （原名 `dur_chapter_url`，改名以承载本地章文件路径），书源用自然键 `url`（一个站点只一份规则），
  * 暂停标记用自然键 `note_url`（一本书最多一行标记，REPLACE 即幂等重按）——
  * 同一 URL 天然只存一份、upsert 语义清晰；下载任务与搜索历史是流水型数据，用自增 `id`，
- * 去重责任上移到仓库（如 DownloadRepository.addTasks 按 durChapterUrl 查重）。
+ * 下载任务按书和章节地址查回旧 id。
  *
  * 注意：`com.ebook.db.entity` 包内另有若干非持久化的传输模型（SearchBookEntity、
  * LibraryEntity 等），不在下方 entities 中，勿按表来理解。
@@ -48,7 +48,7 @@ import com.ebook.db.entity.*
         BookSourceEntity::class,
         PausedBookEntity::class
     ],
-    version = 9,
+    version = AppDatabase.VERSION,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -66,10 +66,9 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun bookGroupDao(): BookGroupDao
     /** 书源表：书源站点与解析规则清单，`lib_book_common` 的书源四面（实现为 `BookSourceManagerImpl`）的唯一数据源（见 ADR-0016） */
     abstract fun bookSourceDao(): BookSourceDao
-    /** 按书暂停标记表：行存在即该书下载暂停（v8 新增，见 ADR-0036），取篇遍历跳过命中书 */
-    abstract fun pausedBookDao(): PausedBookDao
 
     companion object {
+        const val VERSION = 10
         /** 数据库文件名；改动等于换库（旧数据不再可见），迁移链只对同名文件生效 */
         const val DATABASE_NAME = "ebook_db"
     }

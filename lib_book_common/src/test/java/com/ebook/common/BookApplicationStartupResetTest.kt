@@ -1,8 +1,10 @@
 package com.ebook.common
 
 import androidx.test.core.app.ApplicationProvider
+import com.ebook.api.auth.SessionVersion
 import com.ebook.api.config.ServerAddress
 import com.ebook.api.config.ServerAddressStore
+import com.ebook.common.domain.SignedInUser
 import com.ebook.common.domain.UserSession
 import com.ebook.common.domain.UserSessionManager
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,54 +38,41 @@ class BookApplicationStartupResetTest {
     private fun newStore() =
         ServerAddressStore(ApplicationProvider.getApplicationContext())
 
-    /**
-     * 记录「清会话那一刻」的标记状态：顺序若反了，clear 时标记已经是 false。
-     * 未登录时 getRefreshToken 返回 null，与生产语义一致。
-     */
+    /** 清会话成功前，换址标记必须仍在。 */
     private class MarkerWatchingSessionManager(
         private val store: ServerAddressStore,
         private val clearSucceeds: Boolean = true,
         private val clearThrows: Boolean = false,
     ) : UserSessionManager {
-        private val _isLoggedIn = MutableStateFlow(true)
-        override val isLoggedIn: StateFlow<Boolean> = _isLoggedIn
-
-        private val _currentUser = MutableStateFlow<UserSession?>(
-            UserSession(
+        override val version = SessionVersion()
+        private val _currentUser = MutableStateFlow<SignedInUser?>(
+            SignedInUser(
                 userId = 1L,
                 username = "old-user",
                 nickname = "旧身份",
                 avatar = "",
-                token = "old-access-token",
             )
         )
-        override val currentUser: StateFlow<UserSession?> = _currentUser
+        override val currentUser: StateFlow<SignedInUser?> = _currentUser
 
         var clearCount = 0
             private set
         var markerAtClear: Boolean? = null
             private set
 
-        override suspend fun saveSession(session: UserSession, refreshToken: String) = Unit
-
-        override suspend fun rotateCredentials(accessToken: String, refreshToken: String) = Unit
+        override suspend fun saveSession(session: UserSession, expected: SessionVersion) = true
 
         override fun clearSession(): Boolean {
             clearCount++
             // 顺序断言点：clear 执行时标记必须仍然在盘上
             markerAtClear = store.hasSessionResetPending()
             if (clearThrows) throw IllegalStateException("磁盘不可写")
-            _isLoggedIn.value = false
             _currentUser.value = null
             return clearSucceeds
         }
 
-        override suspend fun endSession() {
-            clearSession()
-        }
+        override suspend fun endSession(expected: SessionVersion): Boolean = error("Unexpected logout")
 
-        override fun getRefreshToken(): String? =
-            if (_isLoggedIn.value) "old-refresh-token" else null
     }
 
     @Test
@@ -101,8 +90,7 @@ class BookApplicationStartupResetTest {
             true,
             session.markerAtClear,
         )
-        assertFalse("旧地址的登录态必须失效", session.isLoggedIn.value)
-        assertNull("旧地址的 refresh token 不得留到新地址的首个请求", session.getRefreshToken())
+        assertNull("旧地址的登录态必须失效", session.currentUser.value)
         assertFalse("会话清完后才消费标记", newStore().hasSessionResetPending())
     }
 

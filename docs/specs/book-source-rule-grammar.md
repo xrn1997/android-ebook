@@ -29,11 +29,15 @@
 
 ### 1.1 书源对象（顶层）
 
-一个书源文件是**书源对象的数组**（也允许单个对象；导入时逐条处理）。已核实的顶层键：
+一个书源文件可以是单个对象或对象数组，按文件顺序逐条处理。
+
+**本仓的覆盖规则**　文件导入与书库下载共用预览。地址相同才允许覆盖。确认时在同址写锁内核对预览时的行与当前行，包含规则原文、格式、导入时间、名称、启用状态、权重和分组。脚本的启用状态以本机列为准，切换开关不会改写原文。预览时没有记录的地址只允许新增。同址行已经变动时跳过该条，其他地址继续导入。书库下载还会在落库前确认当前会话。
+
+已核实的顶层键如下。
 
 | 键 | 类型 | 语义 | 默认 | Plan 2 |
 |---|---|---|---|---|
-| `bookSourceUrl` | String | 书源唯一标识；重复即覆盖〔语法文档〕 | 必填 | ✅ 主键 |
+| `bookSourceUrl` | String | 书源唯一标识〔语法文档〕 | 必填 | ✅ 主键，按上方规则覆盖 |
 | `bookSourceName` | String | 展示名，可重复〔语法文档〕 | 必填 | ✅ |
 | `bookSourceGroup` | String | 书源分组，仅用于整理〔语法文档〕。多分组之间的分隔符〔未能核实〕（语料中同时出现 `;`、`,`、空格） | "" | ✅ 展示用 |
 | `bookSourceType` | Int | **`0` 文本、`1` 音频、`2` 图片、`3` 文件/下载站、`4` 视频**〔官方文档 + 语料：音频站点取值为 1〕 | 0 | ✅ 导入警示 |
@@ -359,16 +363,16 @@ JS 段与「按 JS 求值的 `{{}}`」中可绑定的变量（〔官方文档〕
 
 ### 5.4 `java.*` 能力面（垫片的正面清单）
 
-§5.3 说 `java` 是「当前求值上下文对象」且「不同场景可用的子集不同」——本仓只有一个子集，且它**写在 `QuickJsPrelude.SOURCE` 一处**。正面清单在这里，负面是「别处也不存在」：脚本碰不到的名字拿到 `ReferenceError`，而不是「方法存在但什么都不做」。名字按**要不要主进程**分三族，三族的登记形状不同、各有各的锁（`JsHostApiTest`）：
+脚本能调用的名字由 `QuickJsPrelude` 提供。`JsHostApi` 决定哪些调用在执行器内完成，哪些可以回到主进程。未登记的宿主能力一律拒绝。
 
-| 族 | 名字 | 表里有没有它 |
+| 类型 | 脚本入口 | 协议映射 |
 |---|---|---|
-| **纯计算**（`JsApiTarget.COMPUTE`，执行器进程内算完就回，不经主进程） | 第一批 15 项：`md5` `sha1` `sha256` `base64Encode`/`base64Decode`/`base64EncodeUrl`/`base64DecodeUrl` `hexEncode`/`hexDecode` `aesEncode`/`aesDecode` `desEncode`/`desDecode` `timestamp` `FormatDate`；2026-09-12 补 6 项：`uriEncode` `randomUUID` `digestHex` `hmacBase64` `symmetricCrypto` `bytesToStr` | 有。顶层与 `java.` 两个入口并存（语料两种写法都有） |
-| **改名（别名）** | `md5Encode`→`md5`、`hexDecodeToString`→`hexDecode`、`HMacBase64`→`hmacBase64`、`encodeURI`→`uriEncode`、`getString`→`queryString`、`timeFormat`→`FormatDate`（单参时补默认格式 `yyyy-MM-dd HH:mm:ss`，语料 32/49 处只给时间戳）、`longToast`→`toast`（2026-09-12：语料两池全量 248 次调用、按 `bookSourceUrl` 去重 34 条源（去重后 144 次），但**按承载字段拆开才是真收益**（`build/survey-longtoast-per-source2.js`）——196 次写在 `loginUrl`(164)/`jsLib`(20)/`loginCheckJs`(6)/`ruleContent.payAction`(6) 这四类**本仓根本不执行**的字段里，落在会求值的规则上的是 **52 次 / 16 条源**（`ruleSearch.bookList`、`ruleToc.chapterList`、`ruleContent.content`、`exploreUrl`、`ruleBookInfo.init`、`searchUrl`）；`bookSourceComment` 里 0 次，那字段是自定义 UI 脚本、本仓不执行；**一律 1 参**，故表里 `TOAST` 的元数不放宽；长短的差别只在弹多久的 UI，本仓这一族一律映射成日志） | 表里只有**目标** api 的名字。只在 `java.` 上，不上 `globalThis` |
-| **门面**（脚本侧把一次调用包成对象或一步） | `createSymmetricCrypto(变换, key, iv)` → `{decryptStr, decrypt, encrypt, encryptBase64, encryptHex}`（语料 91 次）、`aesBase64DecodeToString(密文, key, 变换, iv)`（19 次，实参顺序固定）、`base64DecodeToByteArray`、`hexDecodeToByteArray`、`strToBytes` | **不登记**。登记了就等于声称主进程有这门能力，而它实际只是一次 `symmetricCrypto` 转发或一个标记 |
-| **对象面转发**（第二个名字面，纯转发到 HOST） | `cookie.getCookie(url)` / `setCookie(url, header)` / `removeCookie(url)`，以及上游同义的 `java.getCookie` / `setCookie` / `removeCookie`。2026-09-12 按接收者复测（`build/survey-cookie-receivers.js`，两池全量记录、含 `bookSourceComment`）：`cookie.` 面 31/18/104 次（`removeCookie` 覆盖 49 条记录、是这一族的主力），`java.` 面 10/0/2 次，裸调用 0；再按承载字段拆执行面（`build/survey-field-split.js`，剔除 `loginUrl`/`jsLib`/`bookSourceComment` 等本仓不执行的字段）：`getCookie` 12 次/5 源、`setCookie` 12 次/5 源、`removeCookie` 59 次/31 源；表里 api 名是 `cookieGet`(1) / `cookieSet`(2) / `cookieRemove`(1) | 有。脚本侧名字与表名**不同名**，因此与别名族同样走 `defOn(...)` 转发行、不上 `globalThis` |
+| 纯计算 | `md5` `sha1` `sha256` `base64Encode`/`base64Decode`/`base64EncodeUrl`/`base64DecodeUrl` `hexEncode`/`hexDecode` `aesEncode`/`aesDecode` `desEncode`/`desDecode` `timestamp` `FormatDate` `uriEncode` `randomUUID` `digestHex` `hmacBase64` `symmetricCrypto` `bytesToStr` | 顶层和 `java` 上均可调用，在执行器内完成 |
+| `java` 别名 | `md5Encode`→`md5`、`hexDecodeToString`→`hexDecode`、`HMacBase64`→`hmacBase64`、`encodeURI`→`uriEncode`、`getString`→`queryString`、`timeFormat`→`FormatDate`、`longToast`→`toast` | 只登记目标名。`timeFormat` 省略格式时用 `yyyy-MM-dd HH:mm:ss`。`longToast` 收一个参数，写日志 |
+| 脚本封装 | `createSymmetricCrypto(变换, key, iv)` 提供 `decryptStr`、`decrypt`、`encrypt`、`encryptBase64` 和 `encryptHex`。另有 `aesBase64DecodeToString(密文, key, 变换, iv)`、`base64DecodeToByteArray`、`hexDecodeToByteArray` 和 `strToBytes` | 复用已有计算能力或生成字节标记 |
+| 会话 | `cookie` 和 `java` 均提供 `getCookie(url)`、`setCookie(url, header)`、`removeCookie(url)` | 分别转发到 `cookieGet`、`cookieSet`、`cookieRemove`，不在全局注册 |
 
-五条口径，改动时实现、单测与本节三处同步：
+以下约定适用于这些入口。
 
 1. **字节材料只有字符串过边界**。帧上搬不动 `byte[]`，所以「这是一串字节」用 `"<enc>:<text>"` 令牌表达，`enc` ∈ `base64`/`hex`/`utf8`/`latin1`；**前缀不认得即整串按 UTF-8 文本处理**（`https://x` 含冒号也不会被误当标记）。JS 侧的 `base64DecodeToByteArray` 一族因此**零跨进程往返**——只打标记，真解码发生在下一次计算里（`HostCompute.materialToBytes` 按前缀解，与垫片是同一套约定）。「产物是字节」的调用（`encrypt`/`decrypt`）回 `base64:` 令牌并被就地重新包成对象，好让它接着喂给下一次调用；`decryptStr`/`encryptHex`/`encryptBase64` 才是给人看的形态。
 2. **算法名归一后查表，认不出即拒绝**。归一 = 转小写 + 只留字母数字，故 `SHA-256`/`sha-256`/`SHA256` 同义；`PKCS7Padding` 在 16 字节块上与 `PKCS5Padding` 同义、而 JCE 只认后者，故归一为 `PKCS5Padding`。**绝不回落默认算法**：默默换成 MD5 会算出一个「看着像」的签名，站点回 401 时才查得出来。对称变换必须三段 `algorithm/mode/padding`；ECB 不消费 IV，带 IV 的变换没给 IV 时报可诊断的拒绝而不是 JCE 那句 `IV required`。
@@ -376,7 +380,7 @@ JS 段与「按 JS 求值的 `{{}}`」中可绑定的变量（〔官方文档〕
 4. **`encodeURI` 只挂 `java` 面**：顶层 `encodeURI` 是 ECMA 内建（空格成 `%20`），而 `java.encodeURI` 要的是表单百分号编码（空格成 `+`）。把后者挂上 `globalThis` 会静默改掉前者的语义——纯计算族那个统一的 `globalThis` 落点因此**不适用于别名族**。
 5. **`cookie` 面落在「一源一份」的会话罐上**（2026-09-12）：`SourceCookieJar` 既是守门客户端的 `CookieJar`（自动存 `Set-Cookie`、自动带回 `Cookie`），也是这三个方法的落点，**两处必须同一个实例**——两份罐的形态是「脚本 `java.ajax` 登录攒下了会话，`cookie.getCookie` 永远读到空串」，而装配点因此只有 `ScriptBookParser` 一处（罐随该 parser 进 LRU、被逐出即丢掉，**不落盘**，代价登记在 §11-37）。三条语义口径：实参一律是**地址或裸 host**（裸 host 是语料主流写法，补 `https://` 后交 OkHttp 解析；解不出按参数错误拒绝，静默当「这一域没有 cookie」会把人支去换源）；`setCookie(url, header)` 把 `k=v; k2=v2` **逐对拆成独立 cookie**、路径固定 `/`、hostOnly（整串交给 `Cookie.parse` 会把 `;` 之后的内容当成第一个 cookie 的属性吃掉，症状是脚本自己写进去的 token 下次读又没了），**空串是清除**而不是写入空值（语料登录前的写法就是 `setCookie(url, '')`）；三方法**不烧外呼配额**（一次 `java.ajax` 才是一次外呼，读罐不是）。
 
-> **登记形状与测试锁的对应（本仓规定）**：垫片里字面量 `def('名字', min, max…` 只用于**纯转发到 HOST** 的能力，`JsHostApiTest` 按该字面量比对「名字在表里、元数与表同值」；别名族与门面族刻意用数组在循环里装配（`defOn(java, p[0], …)`），名字对那条正则不可见，改由各自的专门锁把住——别名族锁「转发目标都在表里、脚本侧名单不漂移」，门面族锁「这五个名字**不在**表里、装配点仍在垫片」。把别名或门面改写字面量 `def(`，症状是白名单锁把每条改名都判成「表里查无此名」而红。`cookie` 面同属正则看不见的一类（`defOn(cookie, 'getCookie', 1, 1, fwdVar('cookieGet'))`：脚本名与表名不同名、且实参是 `fwdVar(...)` 的返回值），它由两处把住：`JsHostApiTest` 的**对象面逐条比对**（`cookie` 与 `source`/`book`/`chapter`/`java` 同列，核「转发的 api 在表里、元数同值、目标就是这几个名字」）与 `DesktopJsHostTest` 的**真内核写读清三步**（JVM 侧的代理用例证明不了垫片有没有把这个名字挂上）。另一处只在真内核才现形的约束：转发行引用的 `fwdVar` 是 `var` 赋值的函数表达式，**不提升**，所以 `cookie` 那六行必须排在 `var fwdVar = function (api) {...}` **之后**——挪到前面，症状不是「cookie 用不了」而是**每一条含 JS 的源都解不开**（垫片整体求值失败，`js_bridge` 只留下一行 `prelude eval failed`）。
+宿主回调参数的数量范围包含两端，`0..0` 表示无参。垫片在回调前校验，主进程收到请求后独立检查。`JsHostApiTest` 核对允许回调的能力，`DesktopJsHostTest` 在真实 QuickJS 中验证入口、别名、参数及拒绝行为。
 
 ## 6. URL 语义
 
@@ -438,6 +442,12 @@ https://www.baidu.com,{"charset":"gbk","method":"POST","body":"bid=10086","heade
 | `js` 的变体 `@js:` | 不是一回事：`@js:` 是规则段（§2.1） | — |
 
 图片链接专用选项（正文里的 `<img src="URL,{...}">`，同一套尾段解析）：`click`（点击执行的 JS）、`js`、`style`（`text`/`full`/`single`/`left`/`right`，正文场景大写 `TEXT` 占 1.5 字符位）、`width`（数字=像素、带 `%`=最大宽度百分比）、`reviewCount`（旧书源行内段评兼容，仅 `style` 为 `text`/`TEXT` 且 `click` 非空时生效）。〔官方文档〕
+
+**本仓的请求上限**
+
+- 脚本 URL 的 `timeout` 取 1–60,000 毫秒，表示单次读取超时。`retry` 取 0–3，表示首次请求后的额外尝试次数。超范围的数值在发请求前报 `RuleSyntaxException`。所有尝试共用 60 秒，取消会终止当前请求。
+- 原生和脚本规则均按解压后的单页字节数限流，普通页面最多 4 MiB，目录最多 8 MiB。读到超限立即关闭响应并报 `SourceResponseTooLargeException`，不再重试。
+- JS 单次网络回调另有 5 秒上限，包含重试。回调响应与解码后的 UTF-8 文本各不得超过 900,000 字节，跨进程报文仍受沙箱限制。
 
 ### 6.3 POST 与 body 形态
 
@@ -511,7 +521,7 @@ https://www.baidu.com,{"charset":"gbk","method":"POST","body":"bid=10086","heade
 
 判断这条链：`url` 往往不是字面量，而是形如 `buildUrl(tagId)` 的调用结果，`tagId` 来自**控件当前值**。故没有发现页 UI 宿主（§10 把控件一栏列为 ❌）就拿不到有意义的 URL——把这段 JS 求值出来，得到的仍是一批 `url` 为空串的条目。
 
-本仓口径：**识别出来，按空清单处置，不切、不求值、不落进 `exploreUrl` 的文本切分**。判据是「整串（去前导空白后）以 `<js>` 开头」——只看开头不扫内容，因为 `分类::<js>…</js>` 是合法的格式一，那段 JS 是待求值的目标表达式，不是发现页程序。后果是「该源少整份发现入口」，不是「整条源不可用」：搜索/详情/目录/正文与 `exploreUrl` 无关。这与 §10 矩阵「❌ 项求值时抛类型化异常」的通用口径有一处**明示的例外**（此处不抛，按空清单——与 `getKindBook` 把分类页失败按空列表处置同源），并已在词法层登记为不支持项（见 §10 该行）。
+整串去掉前导空白后以 `<js>` 开头时，按空入口处理，不切分、不求值。`分类::<js>…</js>` 仍是合法的分类目标表达式。此例外只影响发现入口，已选分类的分页失败仍按 §12 报错。
 
 > **为什么必须识别而不是让它掉进文本切分**：按行切会把 **JS 源码逐行当成 URL** 拼到源根地址上发出去。2026-09-10 的真实事故——`番茄（发现）`（`bookSourceUrl = https://fanqienovel.com`）被切成 **105 条**空标题条目、发出 105 次 `HTTP 404：https://fanqienovel.com/<JS 源码行>`，随后 105 个空区块撞死书城列表（`LazyColumn` 的 key 全为 `""`，`IllegalArgumentException: Key "" was already used`）。锁形用例见 `ExploreUrlFormatTest` 与 `ScriptRuleSetTest`。
 
@@ -648,7 +658,7 @@ https://www.baidu.com,{"charset":"gbk","method":"POST","body":"bid=10086","heade
 19. **URL 选项尾段的两个已知边界**（2c 落地）：(a) 尾段只附着在**文本结果**上（`ScriptRuleEvaluator.withOptionTail`）——JSON 结果上直接写 `$.url,{...}` 时尾段被静默放过，§6.1 判为作者用法错误，惯例是把尾段写进替换文本（`##$##,{...}`）随替换落成 Texts；(b) 尾段定位（`ScriptUrlOption.optionTailCut`）要求**整段花括号配平**且候选 `{` 前有 `,`——不配平的段整段当取值串、不切尾段。两者都须 2d 金标准语料验证。
 20. **`{{key}}` 的编码**（2d 本仓规定）：搜索关键词在装进 `EvalContext.key` 前按 `URLEncoder.encode(UTF-8)` 表单百分号编码（`ScriptBookParser.tryEncodeKey`）；不编码时中文关键词在 OkHttp `HttpUrl` 里直接非法。上游是否对 `{{key}}` 自行编码无文档，待真实语料验证——过度编码的证据会是「搜索词含 `+`/`%` 的源取回空结果」。
 21. **`init` 的 AllInOne 键取值语义**（§1.4，2d 本仓规定）：规格「字段按对象键取值」的读法属 JS 分支（Plan 3）；声明式 AllInOne 的产物以**首个匹配**为条目上下文，字段规则经组引用（`$n`）在该条目上求值（`ScriptBookParser.getBookInfo` 的 `initItem`）。求值结果不是 `RuleResult.Matches`（如 init 配成链式规则）或无匹配时视为**无预处理**、字段回落整页求值——init 只是改写「字段规则喂哪个输入」的可选层，不是必经环节。
-22. **`canReName` 无行为差**（§1.4）：本仓 `getBookInfo` 的入参 shelf 不携带搜索值（`addFromSearch` 只装 noteUrl/tag），「允许覆盖搜索页取值」这一前提在本管道无从发生——字段解出即填，与原生 `getBookInfo` 的无条件覆盖同形。§1.4 该行已注记；接入搜索页快照后需重新核实。
+22. **`canReName` 无行为差**（§1.4）。`getBookInfo` 的输入只带书的身份与初始阅读位置，不携带搜索页的书名等展示值。解析得到的字段直接生效。
 23. **翻页数组形态的访问次序**（§7.1/§7.2）：`nextTocUrl`/`nextContentUrl` 的 URL 数组按**固定页序**访问、**入口先抓**，数组元素与入口同址（剥选项尾段后比对）时跳过而不终止（`ScriptPageChain`）。目录链在数组形态下同样适用「零新增即到底」——固定清单也可能配错，零新增是护栏不是障碍；正文链无此判据（§7.2）。须真实源验证数组形态是否真按页序给出。
 24. **content 字段的收敛例外**（§11-2 的例外）：单值字段一律 `firstText`，但 content 是**段落性**字段——各形态值集按 `\n` 连接（`textNodes`、多匹配的段落不许丢，`ScriptContentPager`）。`replaceRegex` 缺前导 `##` 时补一个，按净化形态生效（§2.4）。
 25. **合成金标准与真实语料债**：2c 欠下的语料证据债（§11-7 的 `<>` 真实形态、§11-13 的 `[` 开头误判与朴素引号判定、§11-17 的 JSONPath 子集扩集、§11-6 的选项键频度）在 2d 以**仓内合成源**顶位锁编排行为（`ScriptFixtureSources` + `ScriptSourceEndToEndTest`）。真实 642 条语料不可得（文件已不在原路径），真源金标准 fixtures 待语料回位后按 ADR-0029 决策 8 补齐——**合成源只锁编排，不锁真实站点语义**。
@@ -689,7 +699,7 @@ https://www.baidu.com,{"charset":"gbk","method":"POST","body":"bid=10086","heade
 
 以下判断已在 `lib_book_source` 里落地并有测试锁定，脚本解释器**照用、不另立口径**：
 
-- **列表分页「到底」判据**：越界页会以 HTTP 200 重复返回首页书目（软 404）→ 追加页按 `noteUrl` 去重、无新条目即 `hasMore=false`；列表页以 `noteUrl` 作 item key（`BookPageMergeTest`、`ListPageUrlTest`）。脚本路径同样适用：搜索/发现的每一页解出的条目并入时走同一去重与终止判据。
+- **列表分页**按 `noteUrl` 去重。搜索和发现的追加页只有在成功且没有新条目时才算到底，包括站点越界后重复返回首页的情况。请求失败保留原页号供重试。
 - **章节索引的终止与防御上限**：`contentRef` 跨页去重、零新增即到底、回环即停、`MAX_TOC_CHAPTERS` 触顶按截断记日志不抛（`TocPager`）。脚本路径用 §7.1 的 `nextTocUrl` 驱动，但**终止判据与上限策略复用这一套**。
 - **相对地址落位**：`TocPageUrl.join` 的三形态语义（绝对原样 / `/` 相对源根 / 其余相对当前页目录；基准查询串/片段先剥掉再算目录；**不做点段折叠**，见 §6.5）。
 - **正文分页的「宁漏页不串章」取舍**：属原生链路的推断式判定（§7.3 已说明脚本链路为何不同，但**不推翻**原生链路的既有口径）。

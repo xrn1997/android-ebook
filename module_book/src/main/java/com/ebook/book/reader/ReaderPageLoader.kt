@@ -72,11 +72,11 @@ internal class ReaderPageLoader(
         } catch (e: CancellationException) {
             throw e
         } catch (e: BookSourceNotFoundException) {
-            Logger.e(TAG, "loadPage 书源已失效: chapter=$chapterIndex", e)
+            Logger.e(TAG, "书源已失效，章节序号 $chapterIndex（${e.javaClass.simpleName}）")
             reportFailure(e)
             null
         } catch (e: Exception) {
-            Logger.e(TAG, "loadPage error: chapter=$chapterIndex", e)
+            Logger.e(TAG, "加载章节失败，序号 $chapterIndex（${e.javaClass.simpleName}）")
             null
         }
     }

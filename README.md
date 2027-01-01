@@ -16,7 +16,7 @@
 
 - **账号体系**：邮箱为登录主标识，三步注册（发码 → 建号 → 登录）、双 token 会话静默续期、密码不落盘；忘记密码走邮箱验证码，已登录可凭旧密码直接改密
 
-- **书架与阅读**：本地 txt 导入与书源在线下载，章节缓存离线阅读，阅读界面设置（背景主题/字号等），阅读中可跨书源换书（进度按章序号带过去），下载为前台服务（兼容 Android 14+）
+- **书架与阅读**：本地 TXT / EPUB 导入与书源在线下载，章节缓存离线阅读，阅读界面设置（背景主题/字号等），阅读中可跨书源换书（进度按章序号带过去），下载为前台服务（兼容 Android 14+）
 
 - **书城与搜索**：书源由 **JSON 规则**驱动，适配新网站优先改 JSON 规则；**多书源共存**——书源全部由用户自行导入（应用不随包携带任何书源，见 ADR-0033），「我的 → 设置 → 书源管理」可启用/禁用/删除并设默认源，每本书绑定自己的源各自解析；支持原生规则与脚本书源两种出身，脚本在零权限沙箱进程中执行；搜索为跨源聚合（结果标注所属源，单源失败不影响其余），书城顶部可切换浏览源；搜索历史支持快捷点选与一键清除（粒子爆炸动效）。**注意**：应用只保证书源解析引擎（规则词法/求值/取文 + JS 沙箱执行器）的正确性，不保证用户导入的具体书源能正常加载——书源规则由第三方社区维护，站点改版或规则编写错误可能导致解析失败
 
@@ -66,35 +66,34 @@
 | 项              | 要求                                              |
 | -------------- | ----------------------------------------------- |
 | Android Studio | >= 2026.2.2（Rabbit 2，低版本不支持当前 AGP，见[官方兼容表](https://developer.android.com/studio/releases#android_gradle_plugin_and_android_studio_compatibility)） |
-| JDK            | 17（Android Studio 自带 JBR 即可）                    |
-| Gradle / AGP   | 9.6.0 / 9.5.2（wrapper 自带，无需本地安装）                |
+| JDK            | [Gradle 守护进程使用 JDK 25](gradle/gradle-daemon-jvm.properties)，Android 字节码目标为 17 |
+| Gradle / AGP   | 9.9.4 / 9.5.2（wrapper 自带，无需本地安装）                |
 | 目标设备           | compileSdk/targetSdk 37、minSdk 26（Android 8.0+） |
 
 ### 构建运行
 
-项目提供 **real / mock 双构建**，无需后端服务器也能完整开发调试：
+`mock` 可离线调试账号和书库，`real` 使用你配置的后端。默认从 Maven Central 解析 `io.github.xrn1997:common`。依赖尚未发布时，按[开发指南](docs/development.md#lib_common-的本地联调)放置 Foundation 源码，并在开发命令中加 `-PlocalCommon=true`。
 
 ```bash
 # 克隆项目
 git clone git@github.com:xrn1997/android-ebook.git
+cd android-ebook
+chmod +x gradlew  # Linux / macOS 首次使用
 
-# mock 构建：内存数据源，开箱即用（推荐先跑这个）
+# 离线样本
 ./gradlew :module_app:assembleMockDebug
 
-# real 构建：连接真实后端，需先本地启动
-# ebook-server（Go）：https://github.com/xrn1997/ebook-server
+# real 构建，登录和同步前需配置 ebook-server
 ./gradlew :module_app:assembleRealDebug
 ```
 
 > **Windows PowerShell** 下用 `.\gradlew` 替代 `./gradlew`。
 
-补充说明：
+在「我的 → 设置 → 服务器地址」填写自己的 ebook-server 地址，重启后生效。省略协议默认 HTTPS。远程 HTTP 会明文传输凭据，需要额外确认。换址会退出登录。未配置时仍能阅读与导入书源。
 
-- **后端基址**：应用**不内置服务器地址**（ADR-0053）——在 App 内「设置 → 服务器地址」填入你自己的 ebook-server 地址，重启后生效、改址会退出登录；未配置时阅读与书源照常，登录、评论、书库同步和 OPDS 管理不可用。局域网真机调试的限制见 [docs/architecture.md](docs/architecture.md) 认证与会话一节。
+系统备份与换机仅保留主题和阅读设置。换机前请自行保存书籍原件并按需[导出书库](#使用自建书库)，新设备需重新配置服务器并登录。
 
-- **lib_common 联调** 默认使用 Maven Central 的 `io.github.xrn1997:common`。本地源码联调加 `-PlocalCommon=true`，目录布局见[开发指南](docs/development.md#lib_common-的本地联调)。
-
-- **独立模块开发**：`gradle.properties` 中 `isModule=true` 时，各功能模块可作为独立 App 运行（自带 mock 数据源，免后端），便于单模块开发调试
+运行单个功能模块见[独立调试](docs/development.md#3-模块独立运行与-mock)。
 
 ## 项目结构
 
@@ -120,7 +119,7 @@ docs/adr/         → 架构决策记录（ADR）
 
 > 完整版本以 [`gradle/libs.versions.toml`](gradle/libs.versions.toml) 为准。
 
-- **语言与构建**：Kotlin 2.4.10、Gradle 9.6.0 + AGP 9.5.2（内置 Kotlin）、KSP、版本目录
+- **语言与构建**：Kotlin 2.4.21、AGP 内置 Kotlin、KSP、版本目录
 
 - **UI**：Jetpack Compose（全部页面，含阅读器），Material Design 3
 
@@ -132,63 +131,7 @@ docs/adr/         → 架构决策记录（ADR）
 
 - **跨模块**：TheRouter 路由 + Provider 接口
 
-## 近期重大更新
-
-**界面全面 Compose 化**
-
-- 全部页面已完成迁移（含阅读器：翻页状态机、章节目录、亮度/字体/设置面板均为 Compose），ViewBinding 与 XML 布局已移除（迁移终态见 ADR-0001）
-
-- 认证域四页（登录/注册/验证身份/改密）统一为标准 M3 表单风格，发码按钮带 60 秒倒计时（与服务端频控对齐）
-
-- 书城/搜索页按共享设计语言重设计：胶囊分类标签、圆形揭示、空输入抖动、清除历史的粒子爆炸等动效用 Compose 重制保留（见 ADR-0006）
-
-- 跨模块共享组件收敛到 `lib_book_common`（卡片/列表项/标签/封面统一设计语言，见 ADR-0006）
-
-**认证体系现代化**
-
-- 账号模型对齐：邮箱为登录主标识（用户名仅展示用），三步注册、改密双路径（已登录旧密码 / 忘记密码邮箱验证码）（见 ADR-0009）
-
-- 双 token（access 2h + refresh 30d）会话：密码不落盘、access 只驻内存、启动恢复经 refresh token 静默续期、A0230 过期单飞静默刷新、会话过期统一收口（见 ADR-0008/0010/0011）
-
-- API 契约对齐：HTTP 恒 200 + `RespDTO` 信封 + 五位业务码，传输/业务/客户端异常三层分治（见 ADR-0007）
-
-**后端与离线开发**
-
-- [ebook-server](https://github.com/xrn1997/ebook-server)（Go）重写替代 2022 年过期的旧服务器，提供注册/登录/刷新/改密/忘记密码/评论等能力；应用不内置服务器地址（ADR-0053），基址由用户在 App 内自行配置（重启生效），代码不硬编码
-
-- mock 数据源机制：`real`/`mock` 双 flavor + 独立模块自动切换，无后端也能完整开发调试
-
-- 我的页新增阅读概览、缓存管理、设置/关于体系（用户协议/隐私政策/开源许可）
-
-- 搜索历史语义收敛：全量展示 + 点选快捷搜索 + 一键清除，不做子串过滤（见 ADR-0005）
-
-**架构与工程化**
-
-- Java → Kotlin 100% 迁移；Dagger → Hilt（全项目 `@HiltViewModel` + `@Inject`）
-
-- 删除 MVP 统一 MVVM，移除 DataBinding 与 ViewBinding，界面全部迁移至 Compose
-
-- TheRouter 替换 ARouter（停止维护）（希望开源库作者人没事 🙏）
-
-- RxJava3 → Coroutines 迁移完成：全项目移除 Rx 依赖与引用，异步统一 suspend + Flow
-
-- 增加 build-logic 约定插件（支持 KTS 模块 lib/app 互转）；common 模块（lib\_common）已上传 Maven 中央仓库（迭代期经迷你独立构建联动，如需源码请联系我）
-
-- KSP 全面替代 KAPT；Gradle 升级至 **9.6.0**，Kotlin 升级至 **2.4.10**，AGP **9.5.2**（内置 Kotlin），目标设备 API 37
-
-**UI 与功能**
-
-- 重构头像裁剪功能（[CircleImageView](https://github.com/hdodenhof/CircleImageView)，停止维护），图片选择从真实路径改为全程使用 URI；移除 [AndroidUtilCode](https://github.com/Blankj/AndroidUtilCode)（停止维护）
-
-- 支持沉浸式状态栏；适配深色模式（阅读界面豁免，使用用户自选的阅读背景主题）
-
-- 下载服务改为前台服务，兼容 Android 14+
-
-**数据与存储**
-
-- [greenDAO](https://github.com/greenrobot/greenDAO) → [ObjectBox](https://objectbox.io/) → [Room](https://developer.android.com/jetpack/androidx/releases/room) 两步迁移完成，自然键 + 自增键并存的 ID 策略，规避 ObjectBox 的 ID 复用问题（见 ADR-0003）
-
-- 事件总线从 RxBus 迁移到 SharedFlow（见 ADR-0004）
+发布历史与升级注意事项见[更新日志](CHANGELOG.md)。
 
 ## 项目方向
 
@@ -204,7 +147,7 @@ docs/adr/         → 架构决策记录（ADR）
 
 ## 参与贡献
 
-欢迎 Issue 与 PR：
+欢迎 Issue 与 PR。
 
 - Agent 常驻规则见 [AGENTS.md](AGENTS.md)；当前架构见 [docs/architecture.md](docs/architecture.md)；构建、测试与工具链见 [docs/development.md](docs/development.md)
 
@@ -215,8 +158,6 @@ docs/adr/         → 架构决策记录（ADR）
 - 书源规则说明（格式、导入、创建）见 [docs/book-source-rules.md](docs/book-source-rules.md)
 
 - 重大架构决策以 [docs/adr/](docs/adr/) 的 ADR 为准，术语定义见 [CONTEXT.md](CONTEXT.md)
-
-- 提交遵循 [Conventional Commits](https://www.conventionalcommits.org/)（中文描述，详见 [CONTRIBUTING.md](CONTRIBUTING.md)）
 
 - 无后端环境时使用 mock 构建（见 [快速开始](#构建运行)），涉及新接口请同步 mock 实现与 JSON 资产
 

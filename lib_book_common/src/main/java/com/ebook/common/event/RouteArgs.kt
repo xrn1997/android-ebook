@@ -1,50 +1,46 @@
 package com.ebook.common.event
 
-/**
- * 跨模块路由传参 key 常量。
- *
- * TheRouter 的 with(Bundle) 传参依赖字符串 key；跨模块共享时若各端写各自的
- * 字面量，改 key 编译期无感知、运行时静默丢参。所有跨模块 Bundle key 统一在此声明，
- * 发送方与接收方引用同一常量（如 module_me → module_book 的评论页跳转）。
- */
+import android.content.Context
+import com.ebook.common.domain.CommentKey
+import com.therouter.TheRouter
+import com.therouter.router.Navigator
+
+/** 跨模块 Intent 参数。 */
 object RouteArgs {
+    // 给同一笔 Binder 事务中的其他参数和页面状态留空间。身份字段不截断。
+    const val MAX_LOCATOR_CHARS = 16 * 1024
+    private const val MAX_COMMENT_LABEL = 200
 
-    /** 章节 URL（module_book 评论区定位章节用，已废弃，保留兼容） */
-    const val CHAPTER_URL = "chapterUrl"
-
-    /** 章节名（module_book 评论区展示用） */
     const val CHAPTER_NAME = "chapterName"
-
-    /** 书名（module_book 评论区展示用） */
     const val BOOK_NAME = "bookName"
 
-    /** 评论聚合键（M2：章键或书键，评论区按此做并集查询） */
+    /** 查询按关联键取并集，写入只用显式主键。 */
     const val COMMENT_KEY = "commentKey"
-
-    /**
-     * 写入用评论聚合键（M2，spec §9.2）：`is_primary` 那行的键。
-     *
-     * 与 [COMMENT_KEY]（读并集）分开传：并集列表的顺序不保证，新评论的归属键必须显式给出。
-     */
     const val PRIMARY_COMMENT_KEY = "primaryCommentKey"
 
-    /** 书籍 noteUrl（修键面板定位书架条目用，见 EditBookMetaActivity） */
-    const val NOTE_URL = "noteUrl"
-
-    /**
-     * 恢复阅读的书籍 noteUrl（module_main 启动页 → module_book 阅读页）。
-     *
-     * 不复用 [NOTE_URL]：两者虽然值形相同，但所处路由与接收方语义都不是一回事
-     * （一个是「打开修键面板、定位条目」，一个是「直接进阅读器、按此回查实体」）。
-     * 共用一个 key 后接收方只能靠「自己在哪条路由上」反推含义，再加一处用途就会静默串味。
-     *
-     * 传 noteUrl 而不是整书实体，两条理由：
-     * 1) 暂存区路线走不通——`BitIntentDataManager` 的进程内暂存区在 module_book 内，
-     *    启动页（module_main）拿不到它；
-     * 2) 即使改走 Bundle 直传 Parcelable 也不划算：`chapterList` 动辄上千条，
-     *    撞上 binder 的 1MB 事务上限就是 `TransactionTooLargeException`，
-     *    且这类崩溃只在长篇书上复现、短篇测不出来。按 key 现取还顺带拿到
-     *    「这本书是否已被用户删掉」的最新事实（阅读器据此决定是开还是收摊）。
-     */
+    internal const val SEARCH_BOOK = "searchBook"
+    const val ENTRY_ID = "entryId"
     const val RESUME_NOTE_URL = "resumeNoteUrl"
+
+    fun chapterComments(
+        primary: String?,
+        chapterName: String?,
+        bookName: String?,
+        related: Sequence<String> = emptySequence(),
+    ): Navigator = TheRouter.build(KeyCode.Book.COMMENT_PATH).apply {
+        val filter = CommentKey.forQuery(sequenceOf(primary.orEmpty()) + related).joinToString(",")
+        if (filter.length > MAX_LOCATOR_CHARS) return@apply
+        withString(COMMENT_KEY, filter)
+        withString(PRIMARY_COMMENT_KEY, primary)
+        withString(CHAPTER_NAME, chapterName?.takeCodePoints(MAX_COMMENT_LABEL))
+        withString(BOOK_NAME, bookName?.takeCodePoints(MAX_COMMENT_LABEL))
+    }
 }
+
+internal fun String.takeCodePoints(max: Int): String =
+    if (codePointCount(0, length) <= max) this
+    else substring(0, offsetByCodePoints(0, max))
+
+/** 用 createIntent 探测路由是否已装配，避免启动或进程重建期被异步路由表误判为缺失。 */
+fun Context.hasRoute(path: String): Boolean =
+    TheRouter.build(path).createIntent(this).component != null

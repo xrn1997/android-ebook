@@ -8,17 +8,10 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.DigestInputStream
 import java.security.MessageDigest
-import java.util.zip.CRC32
-import java.util.zip.CheckedInputStream
-import java.util.zip.ZipFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.ExperimentalSerializationApi
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.decodeFromStream
 import okio.ByteString.Companion.encodeUtf8
 import okio.ByteString.Companion.toByteString
 
@@ -61,7 +54,7 @@ internal suspend fun LibraryBook.downloadVerified(
     if (temp.length() != size || digest != sha256) throw LibraryIntegrityException()
 }
 
-private suspend fun File.replaceVerified(prepare: suspend (File) -> Unit) = withContext(Dispatchers.IO) {
+internal suspend fun File.replaceVerified(prepare: suspend (File) -> Unit) = withContext(Dispatchers.IO) {
     val temp = File.createTempFile("ebook-", ".part", absoluteFile.parentFile)
     try {
         prepare(temp)
@@ -92,38 +85,5 @@ internal suspend fun InputStream.copyCancellable(output: OutputStream, limit: Lo
         if (count == -1) break
         output.write(buffer, 0, count)
         remaining -= count
-    }
-}
-
-internal const val ARCHIVE_MANIFEST = "manifest.json"
-internal const val ARCHIVE_VERSION = 1
-
-@Serializable
-private data class ManifestHeader(val version: Int)
-
-/**
- * 服务端中途失败会留下未封口的 ZIP。必须从中央目录打开，不可凭开头的本地文件头判成功。
- * 只读清单版本，不展开书籍或用 ZIP 条目名构造本地路径。
- */
-@OptIn(ExperimentalSerializationApi::class)
-internal suspend fun File.writeArchive(json: Json, write: suspend (File) -> Unit) = replaceVerified { temp ->
-    write(temp)
-    currentCoroutineContext().ensureActive()
-    try {
-        ZipFile(temp).use { archive ->
-            val manifest = archive.getEntry(ARCHIVE_MANIFEST) ?: throw LibraryIntegrityException()
-            CheckedInputStream(archive.getInputStream(manifest), CRC32()).use { input ->
-                val header = json.decodeFromStream<ManifestHeader>(input)
-                if (header.version != ARCHIVE_VERSION || manifest.crc != input.checksum.value) {
-                    throw LibraryIntegrityException()
-                }
-            }
-        }
-    } catch (e: LibraryIntegrityException) {
-        throw e
-    } catch (e: IOException) {
-        throw LibraryIntegrityException(e)
-    } catch (e: IllegalArgumentException) {
-        throw LibraryIntegrityException(e)
     }
 }

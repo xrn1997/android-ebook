@@ -1,412 +1,51 @@
-# M2 评论标识接口协议
+# 公开评论接口协议
 
 > **状态：生效（2026-10-21）。**
 
-> 本文档只定义公开评论。按书籍 ID 限定访问范围的讨论遵循[自建书库协议](library-sync-v1.md)。
-> 服务端（ebook-server）与客户端（android-ebook）各自按此文档独立实现，不互相引用 ADR 编号。
+公开评论通过 `comment_key` 跨书源聚合。书库内限授权读者访问的讨论使用[自建书库协议](library-sync-v1.md)。两套接口不共享评论标识。
 
-## 1. 背景
+## 1. 键的格式
 
-当前评论按 `chapter_url`（第三方书源章节 URL）聚合，问题：
-- 不同用户用不同书源，`chapter_url` 不同，评论无法聚合
-- 本地书的 `chapter_url` 是 `md5_章号`，只有本机认得
-- 书籍级评论靠明文 `BookName` 文本列聚合，无索引、实际已失效
+客户端从匹配书名和作者计算作品键。服务端将键视为不透明字符串，按完整值匹配，无需解析书名或查询书库。
 
-M2 将聚合键换成客户端派生的不透明 token `comment_key`，公开评论接口仅按键过滤与改键，独立于书库的书籍表。
-
-## 2. 键的格式
-
-```
-comment_key = "ck1:" + sha256( len(归一化(书名)) ":" 归一化(书名) len(归一化(作者)) ":" 归一化(作者) )
-章评键      = comment_key + "#" + 章序号(0-based)
+```text
+title  = normalize(匹配书名)
+author = normalize(匹配作者)
+input  = len(title) + ":" + title + len(author) + ":" + author
+作品键  = "ck1:" + hexLower(SHA-256(UTF-8(input)))
+章评键  = 作品键 + "#" + 持久章序号
 ```
 
-- `ck1:` 是算法版本前缀，归一化规则变更时前缀递增
-- 键的拼接采用**长度前缀**格式（如 `5:hello6:world`），避免分隔符冲突（如「AB」+「C」与「A」+「BC」撞键）
-- 章评键是 `comment_key` 加上 `#章序号` 后缀，服务端视为不透明字符串
-- 书籍级评论的 `comment_key` 不含 `#` 后缀
-- 归一化规则：去书名号、折叠空白、全角转半角、转小写；作者占位词（佚名/侠名/未知等）归一为空串
+- `normalize` 去掉 `《》「」『』〈〉`，把全角 ASCII 和全角空格转成半角，逐字符转小写，去掉首尾空白，把连续空白折成一个空格。缺省作者和[作者占位词](../../lib_book_common/src/main/java/com/ebook/common/domain/CommentKey.kt)归为空串。
+- `len` 取 UTF-16 代码单元数的十进制表示。长度前缀区分书名和作者的分界。改变归一化或编码规则时必须递增版本前缀。
+- 章序号从 0 开始，取 `durChapterIndex`。目录有缺号时，序号为 `[0, 2]` 的第二章使用 `#2`。
 
-## 3. 服务端改动
+## 2. HTTP 接口
 
-### 3.1 数据库
+响应信封含 `code`、`error` 和 `data`。成功码为 `00000`。仅查询章节评论无需登录，其他接口使用登录身份。
 
-评论表新增列：
+| 方法与路径 | 输入 | 成功载荷 |
+| --- | --- | --- |
+| `GET /api/comments` | 查询参数 `comment_keys`、`page`、`page_size` | 匹配任一完整键的评论页 |
+| `GET /api/comments/my` | 查询参数 `page`、`page_size` | 本人的评论页 |
+| `POST /api/comments` | 必填 `comment_key`、`content`，可选 `chapter_name`、`book_name` 展示快照 | 含服务端分配的 `id`、`user` 和 `add_time` 的评论 |
+| `DELETE /api/comments/{id}` | 仅本人可删，非本人返回 `A0303`，评论不存在返回 `A0304` | `null` |
+| `POST /api/comments/migrate` | `old_key` 可为空，`new_key` 必填。键最长 200 字节，新旧键相同返回 `A0305` | `{"migrated_count": 3}`，仅更新本人键值恰好等于 `old_key` 的记录 |
 
-```sql
-ALTER TABLE comments ADD COLUMN comment_key TEXT;
-CREATE INDEX idx_comments_comment_key ON comments(comment_key);
-```
+评论页包含 `items`、`total`、`page` 和 `page_size`。服务端默认从第 1 页起，每页 10 条。内嵌作者包含 `uid`、`username`、`nickname`、`avatar`。新评论应有 `comment_key`，旧记录可为空。
 
-- `comment_key` 为不透明 token，服务端不校验其格式
-- 旧 `chapter_url` 列保留但不再作为聚合键（过渡期兼容旧客户端）
-- 旧 `book_name` 聚合列废弃（书籍级评论改按 `comment_key` 前缀匹配）
+`comment_keys` 用逗号分隔，最多接受 50 个键，超限返回 `A0400`。带键时查询并集。过渡期旧客户端仅带 `chapter_url` 时按旧列查询。两者都缺省时返回全站最新评论。
 
-### 3.2 端点变更
+## 3. 客户端行为
 
-#### 3.2.1 查询评论（改造）
+- **读取**。从同一份书架条目快照取主键与历史关联键，逐个追加章序号。试读按当前书名与作者计算作品键。主键优先，过滤空白、去重后取前 50 个。页面间只传评论键和有长度限制的书名、章名，不传章节地址。无键时本地返回空页。章节评论和我的评论均按整页继续、短页结束。
+- **发表**。入口用 `PRIMARY_COMMENT_KEY` 单独指定写入键。只有一个读键时允许沿用它。缺少有效归属时隐藏输入栏，禁止按列表位置猜测主键。书名与章名快照各保留前 200 个 Unicode 码点。正文不能为空白，最多 1000 个码点，超限保留原稿供编辑。
+- **校准**。本地事务核对原条目、更新匹配信息、切换主键并保留旧关联。仅在主键改变且仍为同一登录时请求迁移本人作品评论。章评键含序号，仍经旧关联读取。远端失败不回滚本地校准。
 
-```
-GET /api/comments
-```
+请求声明见 [CommentService](../../lib_ebook_api/src/main/java/com/ebook/api/service/comment/CommentService.kt)，字段映射见 [Comment](../../lib_ebook_api/src/main/java/com/ebook/api/entity/Comment.kt)，调用行为见 [CommentRepository](../../lib_book_common/src/main/java/com/ebook/common/repository/CommentRepository.kt)。
 
-| 参数 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| `comment_keys` | string | 否 | 逗号分隔的 `comment_key` 列表，返回所有匹配键的评论并集。支持章评键（含 `#`）和作品键（不含 `#`） |
-| `chapter_url` | string | 否 | **已废弃**，保留兼容旧客户端。新客户端不使用此参数 |
-| `book_name` | string | 否 | **已废弃**，保留兼容旧客户端 |
-| `page` | int | 否 | 页码，默认 1 |
-| `page_size` | int | 否 | 每页条数，默认 10 |
+## 4. 服务端兼容
 
-**查询语义**：
-- `comment_keys` 提供时：`WHERE comment_key IN (提供的键列表)`
-- 仅 `chapter_url` 提供时（旧客户端）：`WHERE chapter_url = ?`（兼容旧行为）
-- 都没提供时：返回全局最新列表
+评论表增加可空的 `comment_key` 和索引，旧版过渡期保留 `chapter_url` 列、查询参数和响应字段。`book_name` 仅供展示。旧客户端退出后才可移除旧字段。
 
-**响应**：`RespDTO<CommentPage>`，结构不变。
-
-#### 3.2.2 创建评论（改造）
-
-```
-POST /api/comments
-```
-
-请求体 `Comment`：
-
-| 字段 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| `comment_key` | string | 是 | 评论聚合键。章评为 `ck1:hash#N`，书籍级为 `ck1:hash` |
-| `chapter_name` | string | 否 | 章节名快照（展示用，不参与聚合） |
-| `book_name` | string | 否 | 书名快照（展示用，不参与聚合） |
-| `content` | string | 是 | 评论内容 |
-
-**服务端行为**：
-- 将 `comment_key` 存入评论行
-- `chapter_name` / `book_name` 作为展示快照存储（不用于聚合）
-- 旧字段 `chapter_url` 不再使用，新客户端不发送
-
-**响应**：`RespDTO<Comment>`，返回创建的评论（含服务端填充的 `id`、`user`、`add_time`）。
-
-#### 3.2.3 删除评论（不变）
-
-```
-DELETE /api/comments/{id}
-```
-
-无变更。
-
-#### 3.2.4 我的评论（不变）
-
-```
-GET /api/comments/my
-```
-
-| 参数 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| `page` | int | 否 | 页码 |
-| `page_size` | int | 否 | 每页条数 |
-
-**响应**：`RespDTO<CommentPage>`，每条评论包含 `comment_key` 字段。
-
-#### 3.2.5 迁移我的评论（新增）
-
-```
-POST /api/comments/migrate
-```
-
-请求体：
-
-```json
-{
-  "old_key": "ck1:abc123...",
-  "new_key": "ck1:def456..."
-}
-```
-
-**服务端行为**：
-```sql
-UPDATE comments SET comment_key = :new_key
-WHERE user_id = :current_user AND comment_key = :old_key
-```
-
-- 仅修改当前登录用户自己的评论
-- 不需要管理员权限
-- 返回迁移条数
-
-**响应**：
-
-```json
-{
-  "code": "00000",
-  "data": {
-    "migrated_count": 5
-  }
-}
-```
-
-#### 3.2.6 管理员改键（新增，可选）
-
-```
-POST /api/comments/rehash
-```
-
-请求体：
-
-```json
-{
-  "old_key": "ck1:abc123...",
-  "new_key": "ck1:def456..."
-}
-```
-
-**服务端行为**：
-```sql
-UPDATE comments SET comment_key = :new_key WHERE comment_key = :old_key
-```
-
-- 需要管理员权限
-- 用于全局性桶污染修复（错键上已有大量他人评论）
-
-**响应**：
-
-```json
-{
-  "code": "00000",
-  "data": {
-    "migrated_count": 42
-  }
-}
-```
-
-### 3.3 响应 DTO 变更
-
-`Comment` 响应新增字段：
-
-| 字段 | 类型 | 说明 |
-|------|------|------|
-| `comment_key` | string? | 评论聚合键。新评论必有此字段；旧数据迁移前可能为 null |
-
-旧字段 `chapter_url` 保留返回（兼容旧客户端展示），新客户端优先使用 `comment_key`。
-
-### 3.4 迁移策略
-
-1. **Phase 1**：服务端加 `comment_key` 列 + 新端点，旧端点保留。新客户端使用 `comment_keys` 查询，旧客户端继续使用 `chapter_url`
-2. **Phase 2**：旧客户端淘汰后，废弃 `chapter_url` 查询参数和 `chapter_url` 响应字段
-3. **Phase 3**：管理员 `rehash` 将旧 `chapter_url` 时代的评论批量迁移到 `comment_key`（可选，视数据量决定）
-
-## 4. 客户端 API 接口定义
-
-### 4.1 DTO 变更
-
-#### Comment（API 实体）
-
-```kotlin
-@Serializable
-@Parcelize
-data class Comment(
-    var id: Long = 0L,
-    @JvmField
-    var user: User = User(),
-    @SerialName("comment_key")
-    var commentKey: String? = null,    // 新增：评论聚合键
-    @SerialName("chapter_url")
-    var chapterUrl: String? = null,    // 废弃：保留兼容
-    @SerialName("chapter_name")
-    var chapterName: String? = null,
-    @SerialName("book_name")
-    var bookName: String? = null,
-    @SerialName("content")
-    var content: String? = null,
-    @SerialName("add_time")
-    var addTime: String = ""
-) : Parcelable
-```
-
-#### CommentMigrateResponse（新增）
-
-```kotlin
-@Serializable
-data class CommentMigrateResponse(
-    @SerialName("migrated_count")
-    val migratedCount: Int
-)
-```
-
-#### BookComment（领域模型）
-
-```kotlin
-data class BookComment(
-    val id: Long,
-    val userId: Long,
-    val username: String,
-    val avatar: String,
-    val commentKey: String?,     // 新增：评论聚合键
-    val chapterUrl: String?,     // 废弃：保留兼容
-    val chapterName: String?,
-    val bookName: String?,
-    val content: String?,
-    val addTime: String
-)
-```
-
-### 4.2 CommentService（Retrofit 接口）
-
-```kotlin
-interface CommentService {
-    // 创建评论（comment_key 必填）
-    @POST("/api/comments")
-    @Headers("Content-Type:application/json;charset=UTF-8")
-    suspend fun addComment(@Body comment: Comment): RespDTO<Comment>
-
-    // 删除评论（不变）
-    @DELETE("/api/comments/{id}")
-    @Headers("Content-Type:application/json;charset=UTF-8")
-    suspend fun deleteComment(@Path("id") id: Long): RespDTO<Unit>
-
-    // 我的评论列表（不变，但响应含 comment_key）
-    @GET("/api/comments/my")
-    @Headers("Content-Type:application/json;charset=UTF-8")
-    suspend fun getMyComments(
-        @Query("page") page: Int,
-        @Query("page_size") pageSize: Int
-    ): RespDTO<CommentPage>
-
-    // 查询评论（comment_keys 数组过滤，替代 chapter_url）
-    @GET("/api/comments")
-    @Headers("Content-Type:application/json;charset=UTF-8")
-    suspend fun getComments(
-        @Query("comment_keys") commentKeys: String?,  // 逗号分隔的键列表
-        @Query("page") page: Int,
-        @Query("page_size") pageSize: Int
-    ): RespDTO<CommentPage>
-
-    // 迁移我的评论（新增）
-    @POST("/api/comments/migrate")
-    @Headers("Content-Type:application/json;charset=UTF-8")
-    suspend fun migrateMyComments(
-        @Body request: CommentMigrateRequest
-    ): RespDTO<CommentMigrateResponse>
-}
-```
-
-#### CommentMigrateRequest（新增）
-
-```kotlin
-@Serializable
-data class CommentMigrateRequest(
-    @SerialName("old_key")
-    val oldKey: String,
-    @SerialName("new_key")
-    val newKey: String
-)
-```
-
-### 4.3 CommentDataSource（接口）
-
-```kotlin
-interface CommentDataSource {
-    suspend fun addComment(comment: Comment): RespDTO<Comment>
-    suspend fun deleteComment(id: Long): RespDTO<Unit>
-    suspend fun getMyComments(page: Int, pageSize: Int): RespDTO<CommentPage>
-
-    // 改造：多键并集查询（替代 getChapterComments）
-    suspend fun getComments(
-        commentKeys: List<String>,
-        page: Int,
-        pageSize: Int
-    ): RespDTO<CommentPage>
-
-    // 新增：迁移我的评论
-    suspend fun migrateMyComments(oldKey: String, newKey: String): RespDTO<CommentMigrateResponse>
-}
-```
-
-### 4.4 CommentRepository
-
-```kotlin
-@Singleton
-class CommentRepository @Inject constructor(
-    private val dataSource: CommentDataSource,
-    private val coroutineAdapter: CoroutineAdapter
-) {
-
-    // 查询评论（并集读取）：传入聚合键列表即可——章评键（含 #N）或作品键由调用方拼装，
-    // 服务端是同一个 comment_keys 过滤端点，客户端不再拆成两个仅键形态不同的方法。
-    // 分页形态：翻页由调用方推进（首页 page = 1），pageSize 缺省取 PAGE_SIZE。
-    // 空键列表在仓库层直接返回空页、不发请求——comment_keys 缺失时后端返回的是
-    // 全局最新列表（见 §3.2.1），不收口就会把全站最新评论当成该章节的评论。
-    suspend fun getComments(
-        commentKeys: List<String>,
-        page: Int,
-        pageSize: Int = PAGE_SIZE
-    ): Result<BookCommentPage>
-
-    // 发评论：使用主键
-    suspend fun addComment(comment: BookComment): Result<BookComment>
-
-    // 删除评论（不变）
-    suspend fun deleteComment(id: Long): Result<Unit>
-
-    // 我的评论（不变）
-    suspend fun getUserComments(): Result<List<BookComment>>
-
-    // 新增：迁移我的旧评论到新键，返回迁移条数供 UI 文案使用
-    suspend fun migrateMyComments(oldKey: String, newKey: String): Result<Int>
-}
-```
-
-## 5. 客户端使用模式
-
-### 5.1 读评论（并集）
-
-```kotlin
-// 从 book_group 表取出该书目的所有关联 comment_key
-val allKeys = bookGroupDao.getKeysForNoteUrl(noteUrl)  // List<String>
-
-// 构造章评键列表（加 #章序号 后缀）
-val chapterKeys = allKeys.map { "$it#$chapterIndex" }
-
-// 并集查询（首页；翻页由调用方推进，取 page + 1）
-val page1 = commentRepository.getComments(chapterKeys, page = 1)
-```
-
-### 5.2 写评论（主键）
-
-```kotlin
-// 取主键（is_primary = true 的那行）
-val primaryKey = bookGroupDao.getPrimaryKey(noteUrl)  // String
-
-// 构造章评键
-val chapterKey = "$primaryKey#$chapterIndex"
-
-// 发评论
-commentRepository.addComment(BookComment(
-    commentKey = chapterKey,
-    content = "...",
-    ...
-))
-```
-
-### 5.3 改元数据后迁移评论
-
-```kotlin
-// 用户改了书名/作者 → 重算 comment_key
-val newKey = CommentKey.derive(newMatchName, newMatchAuthor)
-
-// 在 book_group 中添加新关联行（旧行保留）
-bookGroupDao.upsert(BookGroupEntity(newKey, noteUrl, is_primary = true))
-// 旧主键降级为非主键
-bookGroupDao.demoteOldPrimary(noteUrl, exceptKey = newKey)
-
-// 迁移自己的旧评论
-val result = commentRepository.migrateMyComments(oldKey, newKey)
-// UI 提示："你的 ${result} 条评论已随之迁移；该桶内他人评论不会移动"
-```
-
-## 6. 不变量
-
-1. **服务端不校验 `comment_key` 格式**：键由客户端算，服务端只存不解释
-2. **服务端不建书籍表**：不提供"列出所有书"接口，`comment_key` 是纯过滤条件
-3. **迁移接口只动本人行**：`migrate` 端点按 `user_id` 过滤，不碰他人评论
-4. **`ck1:` 前缀不可变**：归一化规则变更时前缀递增，新旧键空间不互通
-5. **旧 `chapter_url` 过渡期保留**：服务端同时支持两种查询参数，直到旧客户端淘汰
+管理员删除评论和批量改键分别走后台的 `DELETE /admin/api/comments/{id}` 和 `POST /admin/api/comments/rehash`。批量改键要求旧键非空，作用于所有作者。

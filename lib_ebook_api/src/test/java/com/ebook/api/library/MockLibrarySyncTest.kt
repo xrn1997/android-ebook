@@ -2,9 +2,8 @@ package com.ebook.api.library
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.ebook.api.mockAssets
 import com.ebook.api.utils.CoroutineAdapter.ApiException
-import com.ebook.api.utils.NetworkModule
-import com.ebook.api.utils.TestAssetManager
 import java.io.File
 import java.util.zip.ZipFile
 import kotlinx.coroutines.test.runTest
@@ -26,11 +25,7 @@ import org.robolectric.annotation.Config
 class MockLibrarySyncTest {
     private val context get() = ApplicationProvider.getApplicationContext<Context>()
 
-    private fun library(): LibrarySync = MockLibrarySync(
-        context,
-        NetworkModule.providesNetworkJson(),
-        TestAssetManager { File("src/main/assets", it).inputStream() },
-    )
+    private fun library() = MockLibrarySync(context, mockAssets())
 
     private suspend fun assertCode(code: String, action: suspend () -> Unit) {
         val failure = runCatching { action() }.exceptionOrNull()
@@ -101,7 +96,7 @@ class MockLibrarySyncTest {
     }
 
     @Test
-    fun `上传后清理输入文件仍可取回，重复上传复用同一本书和讨论`() = runTest {
+    fun `清空应用缓存后仍能下载已上传的原件，重复上传沿用书籍和讨论`() = runTest {
         val sync = library()
         val file = File(context.cacheDir, "upload.txt").apply { writeText("第一章") }
         val original = sync.upload(file, "样例", "作者", "txt")
@@ -111,7 +106,7 @@ class MockLibrarySyncTest {
         assertEquals(original, again)
         assertEquals(listOf(original), sync.books())
         assertEquals(original, sync.book(original.id))
-        assertTrue(file.delete())
+        context.cacheDir.listFiles().orEmpty().forEach { assertTrue(it.deleteRecursively()) }
         sync.download(again, file)
         assertEquals("第一章", file.readText())
         assertEquals(listOf(post), sync.comments(again.id))
@@ -163,7 +158,7 @@ class MockLibrarySyncTest {
             fun read(path: String) = zip.getInputStream(zip.getEntry(path)).bufferedReader().use { it.readText() }
             val raw = read("manifest.json")
             assertTrue(!raw.contains(requireNotNull(issued.secret)))
-            val manifest = NetworkModule.providesNetworkJson().parseToJsonElement(raw).jsonObject
+            val manifest = Json.parseToJsonElement(raw).jsonObject
             assertEquals(2, manifest.getValue("sources").jsonArray.size)
             val position = manifest.getValue("positions").jsonArray.single().jsonObject
             assertEquals(book.id.toString(), position.getValue("book_id").toString())

@@ -31,13 +31,7 @@ class BinderJsChannel(
 
     override val isOpen: Boolean get() = !closed && executor.isBinderAlive
 
-    /**
-     * 一帧进、一帧出。
-     *
-     * 回调 binder **每次执行新建**：它捕获的是这一次 execute 的账本（`JsSandboxClient` 里的
-     * `attempt.relayed` 与回调深度标记），复用会让下一次的回调打到上一次的账本上——那正是
-     * 「重放预算被上一次污染」那条用例锁住的东西，只是这次跨了进程。
-     */
+    /** 每帧单独捕获回调，避免串用不同任务的代理和重放记录。 */
     override fun execute(requestFrame: String, hostCallback: (String) -> String): String {
         if (closed) throw ChannelDeadException("通道已关闭")
         val data = Parcel.obtain()

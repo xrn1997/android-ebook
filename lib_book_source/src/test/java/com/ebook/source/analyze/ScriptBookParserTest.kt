@@ -10,8 +10,10 @@ import com.ebook.source.script.ScriptJsBridge
 import com.ebook.source.script.ScriptRuleParseException
 import com.ebook.source.script.ScriptRequest
 import com.ebook.source.script.ScriptTransport
+import java.io.IOException
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -52,12 +54,10 @@ class ScriptBookParserTest {
 
     @Test
     fun `构造期不解析原始 JSON 坏行在首次求值才类型化失败`() = runTest {
-        val parser = ScriptBookParser("{broken json", RecordingTransport())
-        // 构造不抛：resolveSource 的契约是「脚本行永不 Missing/Broken、不在构造期失败」，
-        // 坏行必须等到求值才以类型化异常如实报（§12）。searchBook 第一行就摸 rules（惰性装载），
-        // 异常原样穿透（不裹 runCatching）——完整搜索行为由 Task 2 锁，本用例只锁装载失败时点与类型
+        val parser = ScriptBookParser("""{"apiKey":"private-input","ruleSearch":}""", RecordingTransport())
         val error = runCatching { parser.searchBook("凡人", 1) }.exceptionOrNull()
         assertTrue(error is ScriptRuleParseException)
+        assertFalse(error?.message.orEmpty().contains("private-input"))
     }
 
     /** HTML 链式源的搜索夹具：三个 bookbox，第三条 bookUrl 为空（条目判据用） */
@@ -226,6 +226,21 @@ class ScriptBookParserTest {
         assertEquals("男频连载", blocks[1].kindName)
         assertEquals("", blocks[1].kindUrl)             // 失败块 kindUrl 置空（核心锁定行为）
         assertTrue(blocks[1].books.isEmpty())
+    }
+
+    @Test
+    fun `书城分类全部断网时保留第一个分类的错误`() = runTest {
+        val parser = ScriptBookParser(exploreSource, ScriptTransport { throw IOException(it.url) })
+        val failure = runCatching { parser.fetchLibraryData() }.exceptionOrNull()
+        assertEquals("https://www.example.com/shuku/0_1_0_0_0_1_0_0", (failure as IOException).message)
+    }
+
+    @Test
+    fun `分类翻页网络失败向上抛出以便重试`() = runTest {
+        val parser = ScriptBookParser(exploreSource, ScriptTransport { throw IOException(it.url) })
+        val failure = runCatching { parser.getKindBook("/list", 2) }.exceptionOrNull()
+        assertTrue(failure is IOException)
+        assertEquals("https://www.example.com/list", failure?.message)
     }
 
     @Test

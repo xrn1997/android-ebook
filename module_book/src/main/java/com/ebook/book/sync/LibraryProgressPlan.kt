@@ -1,11 +1,9 @@
 package com.ebook.book.sync
 
 import com.ebook.api.library.LibraryBook
-import com.ebook.book.reader.ReaderResume
 import com.ebook.book.reader.ReaderTextAnchor
 import com.ebook.db.entity.BookShelfEntity
 import com.ebook.db.entity.ChapterListEntity
-import com.ebook.db.event.DBCode
 import java.security.MessageDigest
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -108,12 +106,4 @@ internal data class ChapterPosition(
     }
 }
 
-internal data class ProgressTarget(val chapter: Int, val anchor: ReaderTextAnchor?, val titleOnly: Boolean) {
-    fun resume(shelf: BookShelfEntity): ReaderResume = ReaderResume(
-        shelf.copy(
-            durChapter = chapter, durChapterPage = DBCode.BookContentView.DUR_PAGE_INDEX_BEGIN,
-            progressRef = null, progressOffset = null, progressContext = null,
-        ),
-        anchor,
-    )
-}
+internal data class ProgressTarget(val chapter: Int, val anchor: ReaderTextAnchor?, val titleOnly: Boolean)

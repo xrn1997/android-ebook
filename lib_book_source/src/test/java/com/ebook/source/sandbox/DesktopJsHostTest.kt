@@ -2,7 +2,9 @@ package com.ebook.source.sandbox
 
 import com.ebook.source.analyze.ScriptBookParser
 import com.ebook.source.script.EvalContext
+import com.ebook.source.script.JsApiTarget
 import com.ebook.source.script.JsExecutionFailedException
+import com.ebook.source.script.JsHostApi
 import com.ebook.source.script.RuleResult
 import com.ebook.source.script.RuleValue
 import com.ebook.source.script.SandboxScriptJs
@@ -10,24 +12,19 @@ import com.ebook.source.script.ScriptRequest
 import com.ebook.source.script.ScriptRuleEvaluator
 import com.ebook.source.script.ScriptTransport
 import com.ebook.source.script.firstText
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
+import org.junit.Before
 import org.junit.Test
 
-/**
- * 桌面（开发机）真内核用例：QuickJsNative + js_bridge.cpp + QuickJsPrelude + SandboxScriptJs
- * 全部是真件，只有「binder + `:js` 隔离进程」被 [DirectJsRuntime] 换成进程内直连。
- *
- * 价值：含 JS 的脚本书源从此能在 JVM 单测里跑**真求值器**（此前含 JS 的重源归真机临时验证，
- * 登记见 docs/test-coverage-todo.md）。跑的正是生产同款能力边界——白名单、
- * `java.*` 回调、超时、描述符解包都原样。
- *
- * **库缺席时按跳过处置**：`QuickJsNative.loaded=false`（没装 MinGW、没跑 buildDesktopJsLib）
- * 时这里全部 skip——「没跑」与「跑过且通过」必须在报告里可区分，绝不假绿。
- */
+/** 使用真实 QuickJS 和宿主回调，进程间通信由 [DirectJsRuntime] 替代。 */
 class DesktopJsHostTest {
 
     private val pageUrl = "https://example.com/ch/1.html"
@@ -41,18 +38,15 @@ class DesktopJsHostTest {
         }
     }
 
-    /**
-     * 与「一条源」同生命周期的会话罐：桥每次调用新建（与生产同形），罐不跟着新建。
-     * 生产里这份罐的持有者是 [ScriptBookParser]，它同时把这一份交给守门客户端与沙箱桥。
-     */
+    // 会话罐跨调用复用，每次求值都创建新桥。
     private val cookieJar = SourceCookieJar()
 
+    @Before
+    fun requireDesktopLibrary() {
+        assumeTrue("桌面 QuickJS 未加载，${QuickJsNative.loadError}", QuickJsNative.loaded)
+    }
+
     private fun bridgeFor(ctx: EvalContext): SandboxScriptJs {
-        assumeTrue(
-            "libebook_js 未加载，桌面真内核用例跳过（先跑 :lib_book_source:buildDesktopJsLib）。" +
-                "原因：${QuickJsNative.loadError}",
-            QuickJsNative.loaded,
-        )
         return SandboxScriptJs(
             executeTask = { handler, invocation -> DirectJsRuntime.host.call(handler, invocation) },
             ctx = ctx,
@@ -124,7 +118,6 @@ class DesktopJsHostTest {
     @Test
     fun `白名单外的 host 被拒且不发出请求`() = runTest {
         val t = transport
-        // bridgeFor 内含 assumeTrue，必须留在 runCatching 之外：库缺席时按跳过处置，不得被吞成断言失败
         val bridge = bridgeFor(newCtx())
         val error = runCatching { bridge.runSegment("java.ajax('https://evil.com/x')", page) }
             .exceptionOrNull()
@@ -134,12 +127,104 @@ class DesktopJsHostTest {
     }
 
     @Test
-    fun `白名单外能力报 UNSUPPORTED_API 而不是 ReferenceError`() = runTest {
-        val bridge = bridgeFor(newCtx())
-        val error = runCatching { bridge.runSegment("java.connect('https://x')", page) }
-            .exceptionOrNull()
-        assertTrue(error is JsExecutionFailedException)
-        assertEquals(JsStatus.UNSUPPORTED_API, (error as JsExecutionFailedException).status)
+    fun `脚本按宿主约定转发参数，参数数量越界时不发回调`() {
+        val bindings = mapOf("sourceJson" to "{}", "bookJson" to "{}", "chapterJson" to "{}")
+        val calls = mutableListOf<Pair<String, List<String>>>()
+        val record = HostHandler { name, args ->
+            calls += name to Json.decodeFromString<List<String>>(args)
+            HostReply(true, null, null)
+        }
+        for (api in JsHostApi.entries.filter { it.target == JsApiTarget.HOST }) {
+            for (method in api.scriptMethods()) {
+                for (size in maxOf(0, api.minArgs - 1)..(api.maxArgs + 1)) {
+                    val args = List(size) { "v$it" }
+                    val script = "$method(...${Json.encodeToString(args)})"
+                    calls.clear()
+                    val outcome = DirectJsRuntime.host.call(record, JsInvocation(JsMode.SEGMENT, script, bindings))
+                    if (size in api.minArgs..api.maxArgs) {
+                        assertEquals("$script ${outcome.error}", JsStatus.OK, outcome.status)
+                        assertEquals(script, listOf(api.jsName to args), calls)
+                    } else {
+                        assertEquals(script, JsStatus.RUNTIME, outcome.status)
+                        assertTrue("$script 仍触发了 $calls", calls.isEmpty())
+                    }
+                }
+            }
+        }
+    }
+
+    private fun JsHostApi.scriptMethods() = when (this) {
+        JsHostApi.PUT_VAR -> listOf("java.put", "source.put", "book.putVariable", "chapter.putVariable")
+        JsHostApi.GET_VAR -> listOf("java.get", "source.get", "book.getVariable", "chapter.getVariable")
+        JsHostApi.REMOVE_VAR -> listOf("java.rmKey")
+        JsHostApi.GET_SOURCE_VARIABLE -> listOf("source.getVariable")
+        JsHostApi.SET_SOURCE_VARIABLE -> listOf("source.setVariable", "source.putVariable")
+        JsHostApi.COOKIE_GET -> listOf("cookie.getCookie", "java.getCookie")
+        JsHostApi.COOKIE_SET -> listOf("cookie.setCookie", "java.setCookie")
+        JsHostApi.COOKIE_REMOVE -> listOf("cookie.removeCookie", "java.removeCookie")
+        JsHostApi.TOAST -> listOf("java.toast", "java.longToast")
+        JsHostApi.QUERY_STRING -> listOf("java.queryString", "java.getString")
+        else -> listOf("java.$jsName")
+    }
+
+    @Test
+    fun `脚本只能使用已开放的能力`() {
+        val names = JsHostApi.entries.filter { it.target == JsApiTarget.COMPUTE }.map { it.jsName }
+        val exposed = "${Json.encodeToString(names)}.every(n => " +
+            "typeof java[n] === 'function' && typeof globalThis[n] === 'function')"
+        assertEquals("true", js(exposed))
+
+        val rejected = mapOf(
+            "java" to listOf(
+                "connect", "getConnect", "response", "req", "assets", "files", "Files",
+                "bookSource", "cookieManager", "ajaxAll",
+            ),
+            "source" to listOf(
+                "getLoginInfoMap", "getLoginInfo", "putLoginInfo", "putLoginInfoMap", "removeLoginInfo",
+                "getLoginHeader", "getLoginHeaderMap", "putLoginHeader", "removeLoginHeader",
+                "refreshExplore", "refreshJSLib", "putConcurrent",
+            ),
+        )
+        for ((receiver, methods) in rejected) {
+            for (method in methods) {
+                val script = "$receiver.$method()"
+                val error = runCatching { js(script) }.exceptionOrNull() as? JsExecutionFailedException
+                assertEquals(script, JsStatus.UNSUPPORTED_API, error?.status)
+                assertTrue(script, error?.message.orEmpty().contains(method))
+            }
+        }
+    }
+
+    @Test
+    fun `同一运行时可在不同线程间串行交接，每轮都从干净的上下文开始`() = runTest {
+        val limits = JsLimits()
+        val handle = QuickJsNative.nativeCreate(limits.heapBytes, limits.stackBytes)
+        assertTrue(handle != 0L)
+        fun runTask() {
+            assertTrue("重建上下文失败", QuickJsNative.nativeReset(handle, QuickJsPrelude.SOURCE))
+            val script = "globalThis.count = (globalThis.count ?? 0) + 1"
+            val result = QuickJsNative.nativeEval(handle, "{}", script, Long.MAX_VALUE)
+            assertEquals(JsonPrimitive(1), Json.parseToJsonElement(result).jsonObject["data"])
+        }
+        try {
+            runTask()
+            withContext(Dispatchers.Default) { runTask() }
+            runTask()
+        } finally {
+            QuickJsNative.nativeDestroy(handle)
+        }
+    }
+
+    @Test
+    fun `失败脚本留下的微任务不会写入下一次解析的变量表`() = runTest {
+        val script = "Promise.resolve().then(() => java.put('chapter', 'old')); throw new Error('stop')"
+        val error = runCatching { bridgeFor(newCtx()).runSegment(script, page) }.exceptionOrNull()
+        assertEquals(JsStatus.RUNTIME, (error as JsExecutionFailedException).status)
+        assertTrue(error.message.orEmpty().contains("stop"))
+
+        val next = newCtx()
+        bridgeFor(next).runSegment("java.put('chapter', 'new')", page)
+        assertEquals("new", next.variables["chapter"])
     }
 
     @Test
@@ -220,15 +305,6 @@ class DesktopJsHostTest {
     }
 
     @Test
-    fun `真内核下 source 的登录族报 UNSUPPORTED_API 而不是类型错误`() = runTest {
-        val bridge = bridgeFor(newCtx())
-        val error = runCatching { bridge.runSegment("source.getLoginInfoMap()", page) }.exceptionOrNull()
-        assertTrue(error is JsExecutionFailedException)
-        assertEquals(JsStatus.UNSUPPORTED_API, (error as JsExecutionFailedException).status)
-        assertTrue(error.message!!, error.message!!.contains("getLoginInfoMap"))
-    }
-
-    @Test
     fun `真内核下 book 的持久变量族落进同一张任务变量表`() = runTest {
         val ctx = newCtx()
         bridgeFor(ctx).runSegment("book.putVariable('sign','s1'); 1", page)
@@ -238,14 +314,7 @@ class DesktopJsHostTest {
 
     @Test
     fun `解析器把源级字段与变量整串灌进沙箱`() = runTest {
-        assumeTrue(
-            "libebook_js 未加载，桌面真内核用例跳过（先跑 :lib_book_source:buildDesktopJsLib）。" +
-                "原因：${QuickJsNative.loadError}",
-            QuickJsNative.loaded,
-        )
-        // 本类其余用例各造各的 staticBindings，把 `ScriptBookParser.newContext` 里那两处接线删掉
-        // 它们照样绿；真源上的症状是「凡是引用 source 的规则都 ReferenceError」。
-        // 这条从解析器入口一路打通到沙箱：URL 位读源地址（走 getKey）、字段位读变量整串（走 getVariable）。
+        // 从解析器入口验证源地址和变量确实传入脚本。
         val wiringSource = """
             {"bookSourceUrl":"https://example.com","bookSourceName":"接线源",
              "variable":"{\"api\":\"https://v.example\"}",
@@ -260,11 +329,6 @@ class DesktopJsHostTest {
         assertEquals("凡人修仙传", books.single().name)
         assertEquals("https://v.example", books.single().kind)
     }
-
-    // ==== 第 2 批：`java.*` 名字面（上游别名、加解密对象面、页面基准改写） ====
-    //
-    // 走真内核的理由：这一批的产物**几乎全在垫片里**（别名、对象面、字节标记的进出形态），
-    // JVM 侧的 HostCompute 用例只证明「边界那边算得对」，证明不了「脚本写 java.md5Encode 打得开通话」。
 
     private fun js(script: String, pageText: String = "<p>开局</p>"): String {
         val out = bridgeFor(newCtx()).runSegment(script, RuleValue.Page(pageText, pageUrl))
@@ -287,21 +351,10 @@ class DesktopJsHostTest {
     }
 
     @Test
-    fun `真内核下 longToast 挂在 java 面上而不是 not a function`() {
-        // 语料实测（build/survey-longtoast-arity.js + survey-longtoast-per-source2.js）：`java.longToast` 全量 248 次
-        // 调用、按 URL 去重 34 条源，其中 196 次写在 loginUrl/jsLib/loginCheckJs/payAction 这些本仓不执行的字段里，
-        // 真正落在会求值的规则上的是 52 次 / 16 条源；一律 1 参，而表里只有 `toast` 一个 api。
-        // 这里只证名字挂着，不去调它：调用会走进 `JsSandboxHost` 内部装配的默认日志出口（JVM 上打的是
-        // lib_common 的 Logger），「转发真的落到 host」是 `JsCallbackProxyTest` 用注入收集器管的事。
-        assertEquals("function", js("typeof java.longToast"))
-    }
-
-    @Test
     fun `timeFormat 单参走默认格式而不报元数不符`() {
         // 语料 32/49 处只给时间戳：上游 timeFormat(millis) 自带默认格式，缺这一条就是 not a function
-        val defaulted = js("String(java.timeFormat(0))")
-        assertTrue("timeFormat 单参没给出默认形状的日期：" + defaulted, defaulted.matches(Regex("....-..-.. ..:..:..")))
-        assertEquals("1970/01/01", js("String(java.timeFormat(0,'yyyy/MM/dd'))"))
+        assertEquals(js("FormatDate(0, 'yyyy-MM-dd HH:mm:ss')"), js("java.timeFormat(0)"))
+        assertEquals(js("FormatDate(0, 'yyyy/MM/dd')"), js("java.timeFormat(0, 'yyyy/MM/dd')"))
     }
 
     @Test

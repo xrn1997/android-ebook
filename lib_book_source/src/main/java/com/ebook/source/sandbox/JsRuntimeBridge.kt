@@ -7,23 +7,10 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 
-/**
- * 内核的执行入口：句柄生命周期、描述符解码、失败之后的重置。
- *
- * 与 [JsSandboxClient] 的分工是**一进程一侧**：客户端管跨进程（连接、串行化、重放、断连），
- * 这一层管进程内（runtime、context、四项限值、描述符）。两者都不认识规则语法——
- * 那是 `lib_book_source` 解释器的事。
- *
- * 不是线程安全的，也不需要是：同一时刻只有一帧在飞，而这个保证唯一的来源是主进程
- * `JsSandboxClient` 的 `inFlight` 锁——`:js` 侧没有工作线程，binder 线程池至多 15 条
- * （见 [SandboxService] 的线程模型说明）。哪天放开那把锁，这里的 `handle` 就得改成锁保护。
- */
+/** 由调用方串行驱动。任务间可切换线程，每次 [reset] 都会隔离上一帧的脚本状态。 */
 internal class JsRuntimeBridge(private val limits: JsLimits = JsLimits()) {
 
-    /**
-     * 桥接层描述符（Task 7 开头）。字段全有默认值，解码不开 `ignoreUnknownKeys`：
-     * 生产者与消费者出自同一次构建，这里出现未知键就是两侧不同步，那种错位必须当场响。
-     */
+    /** 与 JNI 同包发布，严格解码以暴露协议不一致。 */
     @Serializable
     private data class NativeDescriptor(
         val kind: String,
@@ -35,7 +22,7 @@ internal class JsRuntimeBridge(private val limits: JsLimits = JsLimits()) {
 
     private var handle = 0L
 
-    /** 供 Task 8 的 `PING` 用：不建 runtime，只回答「.so 在不在」 */
+    /** 探活不分配运行时。 */
     val isReady: Boolean get() = QuickJsNative.loaded
 
     fun evaluate(invocation: JsInvocation, deadlineMonoMs: Long): JsOutcome {
@@ -58,7 +45,7 @@ internal class JsRuntimeBridge(private val limits: JsLimits = JsLimits()) {
         val parsed = runCatching { Json.decodeFromString(NativeDescriptor.serializer(), descriptor) }
             .getOrElse { throw SandboxProtocolException("桥接层描述符形态不符：${descriptor.take(120)}", it) }
         val status = JsProtocol.mapStatus(parsed.kind, parsed.errorName, parsed.errorMessage, parsed.timedOut)
-        if (status == JsStatus.TIMEOUT || status == JsStatus.MEMORY || status == JsStatus.STACK) reset()
+        if (status == JsStatus.TIMEOUT || status == JsStatus.MEMORY || status == JsStatus.STACK) close()
         return JsOutcome(
             status,
             parsed.data.takeIf { status == JsStatus.OK },
@@ -66,21 +53,9 @@ internal class JsRuntimeBridge(private val limits: JsLimits = JsLimits()) {
         )
     }
 
-    /**
-     * 任务边界的强制重置（ADR-0028 决策 5）。
-     *
-     * 超时、堆耗尽、栈耗尽之后，context 自身的状态内核都不再保证：复用它可能让下一条规则拿到
-     * 上一条的残留，或者在「栈已经耗到边界」的姿势上以同样的方式失败——那种失败看起来完全像
-     * 「这条规则自己有问题」，而真话是它借用了别人的残局。重建的代价是一次 context 分配，
-     * 摊在一次的正文请求旁边不构成瓶颈。
-     */
+    /** 有残留微任务或无法重建上下文时，下一帧再创建运行时（ADR-0028）。 */
     fun reset() {
-        if (handle == 0L) return
-        if (!QuickJsNative.nativeReset(handle, QuickJsPrelude.SOURCE)) {
-            // 重建失败就是整个 runtime 不能用了：销毁并在下次调用时新建，不带着坏 context 继续跑
-            QuickJsNative.nativeDestroy(handle)
-            handle = 0L
-        }
+        if (handle != 0L && !QuickJsNative.nativeReset(handle, QuickJsPrelude.SOURCE)) close()
     }
 
     fun close() {
@@ -95,9 +70,8 @@ internal class JsRuntimeBridge(private val limits: JsLimits = JsLimits()) {
         handle = QuickJsNative.nativeCreate(limits.heapBytes, limits.stackBytes)
         if (handle == 0L) return false
         if (QuickJsNative.nativeReset(handle, QuickJsPrelude.SOURCE)) return true
-        QuickJsNative.nativeDestroy(handle)
-        handle = 0L
-        // 垫片随包冻结、永不来自书源：装不上就是本仓的缺陷，抛出去，不伪装成「这条规则解不开」
+        close()
+        // 新运行时装不进随包垫片，按协议故障报告。
         throw SandboxProtocolException("沙箱垫片装载失败：QuickJsPrelude 与 js_bridge 不匹配")
     }
 

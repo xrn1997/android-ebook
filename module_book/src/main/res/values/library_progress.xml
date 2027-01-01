@@ -3,7 +3,7 @@
     <string name="library_progress_mismatch_title">无法核对章内位置</string>
     <string name="library_progress_mismatch">正文可能已变动，无法核对原章内位置。可以从这一章开头阅读，或取消并保留本机进度。</string>
     <string name="library_progress_unavailable_title">暂时无法加载该章</string>
-    <string name="library_progress_unavailable_body">章节正文暂时无法加载。可以重试，或取消并保留本机进度。</string>
+    <string name="library_progress_unavailable_body">可以重试或从目录另选一章。显示正文前会保留原进度。</string>
     <string name="library_progress_start">从章首阅读</string>
     <string name="library_progress_scope">仅你的账号可见。两端各自保存进度，只有手动上传才会更新服务器。</string>
     <string name="library_progress_here">本机书架</string>

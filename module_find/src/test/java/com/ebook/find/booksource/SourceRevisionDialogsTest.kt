@@ -59,7 +59,6 @@ class SourceRevisionDialogsTest {
             scriptRule = ScriptSourceRule(bookSourceName = script.name, bookSourceUrl = script.url),
             scriptRawJson = script.rawJson,
             validation = ValidationResult.Valid,
-            willOverwrite = false,
         )
         var current by mutableStateOf(head)
         var confirmed = 0

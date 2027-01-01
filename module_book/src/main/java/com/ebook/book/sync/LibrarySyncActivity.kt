@@ -44,12 +44,14 @@ import com.ebook.api.library.LibraryIntegrityException
 import com.ebook.api.library.fileMime
 import com.ebook.book.R
 import com.ebook.book.importer.DuplicateDispositionDialog
-import com.ebook.book.importer.DuplicateResolution
-import com.ebook.book.importer.ImportNotice
+import com.ebook.book.importer.UnsupportedDocument
+import com.ebook.book.importer.documentName
+import com.ebook.book.importer.mergeNoticeText
 import com.ebook.common.R as CommonR
 import com.ebook.common.analyze.local.EpubSizeLimitException
-import com.ebook.common.event.FROM_SEARCH
 import com.ebook.common.event.KeyCode
+import com.ebook.common.event.hasRoute
+import com.ebook.common.event.openBookDetail
 import com.ebook.common.ui.CommonItemCard
 import com.ebook.common.ui.CommonUiTokens
 import com.ebook.common.ui.EmptyState
@@ -60,7 +62,6 @@ import com.ebook.common.util.reportFailure
 import com.ebook.common.util.userMessage
 import com.therouter.TheRouter
 import com.therouter.router.Route
-import com.therouter.router.matchRouteMap
 import com.xrn1997.common.mvi.compose.BaseMviComposeActivity
 import dagger.hilt.android.AndroidEntryPoint
 
@@ -132,7 +133,7 @@ class LibrarySyncActivity :
             state = state,
             send = { if (state.sessionId == viewModel.uiState.value.sessionId) viewModel.dispatch(it) },
             onLogin = { TheRouter.build(KeyCode.Login.LOGIN_PATH).navigation(this) },
-            onSources = if (remember { matchRouteMap(KeyCode.Find.SOURCE_SYNC_PATH) != null }) {
+            onSources = if (hasRoute(KeyCode.Find.SOURCE_SYNC_PATH)) {
                 { TheRouter.build(KeyCode.Find.SOURCE_SYNC_PATH).navigation(this) }
             } else null,
             onUpload = { pickDocument() },
@@ -160,21 +161,12 @@ class LibrarySyncActivity :
             LibraryEffect.SourceNeeded -> showToast(getString(R.string.library_source_needed))
             LibraryEffect.LinkRejected -> showToast(getString(R.string.library_link_rejected))
             is LibraryEffect.Open -> if (effect.sessionId == viewModel.uiState.value.sessionId) {
-                TheRouter.build(KeyCode.Book.DETAIL_PATH)
-                    .withInt("from", FROM_SEARCH)
-                    .withObject("data", effect.book)
-                    .navigation(this)
+                effect.book.openBookDetail(this)
             }
             is LibraryEffect.AccessChanged -> showToast(
                 getString(if (effect.enabled) R.string.library_granted else R.string.library_revoked)
             )
-            is LibraryEffect.Merge -> showToast(when (val notice = effect.notice) {
-                is ImportNotice.MergeAppended -> getString(R.string.import_merge_appended, notice.appendedChapters)
-                ImportNotice.MergeEquivalent -> getString(R.string.import_merge_equivalent)
-                ImportNotice.MergeDiverged -> getString(R.string.import_merge_diverged)
-                ImportNotice.MergeTargetNotLocal -> getString(R.string.import_merge_target_network)
-                ImportNotice.MergeEntryMissing -> getString(R.string.import_merge_entry_gone)
-            })
+            is LibraryEffect.Merge -> showToast(mergeNoticeText(effect.notice))
             is LibraryEffect.Failure -> {
                 val message = when (val cause = effect.cause) {
                     is LibraryIntegrityException -> getString(R.string.library_integrity_error)
@@ -282,14 +274,8 @@ private fun LibrarySyncScreen(
             dismissButton = { TextButton(onClick = { link = null }) { Text(stringResource(CommonR.string.cancel)) } },
         )
     }
-    state.duplicate?.let {
-        DuplicateDispositionDialog(
-            detected = it,
-            onKeepBoth = { send(LibraryIntent.Resolve(it, DuplicateResolution.KEEP_BOTH)) },
-            onMerge = { send(LibraryIntent.Resolve(it, DuplicateResolution.MERGE)) },
-            onOverwrite = { send(LibraryIntent.Resolve(it, DuplicateResolution.OVERWRITE)) },
-            onCancel = { send(LibraryIntent.Resolve(it, DuplicateResolution.CANCEL)) },
-        )
+    state.duplicate?.let { detected ->
+        DuplicateDispositionDialog(detected) { send(LibraryIntent.Resolve(detected, it)) }
     }
 }
 

@@ -1,6 +1,6 @@
 package com.ebook.common.analyze.local
 
-import com.ebook.common.domain.FileNameMetadata
+import com.ebook.common.domain.ParsedBookMeta
 import com.ebook.common.store.BookStore
 import com.ebook.common.text.TextNormalizer
 import kotlinx.coroutines.Dispatchers
@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
+import org.jsoup.parser.Parser
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
@@ -47,20 +48,18 @@ class EpubSourceReader @Inject constructor(
     private val store: BookStore,
 ) : SourceReader {
 
-    override suspend fun readMetadata(source: BookSourceFile): LocalBookMeta {
-        val (title, author) = parseOpfMetadata(source.file)
-        val resolved = resolveMetadata(title, author, source.file.name)
-        return LocalBookMeta(title = resolved.first, author = resolved.second, coverFile = null)
+    override fun readMetadata(file: File): ParsedBookMeta = ZipFile(file).use { zip ->
+        val opf = zip.readXml(parseContainerXml(zip), MAX_OPF_BYTES)
+        fun field(name: String) = opf?.selectFirst("*|metadata *|$name")?.text()?.ifBlank { null }
+        ParsedBookMeta.fromFile(file.name, field("title"), field("creator"))
     }
 
     override fun buildChapters(source: BookSourceFile, sink: ChapterSink): Flow<ChapterEntry> =
         flow {
-            val zip = ZipFile(source.file)
-            zip.use { zip ->
+            ZipFile(source.file).use { zip ->
                 val opfPath = parseContainerXml(zip)
-                val opfBytes = zip.readEntryBytes(opfPath, MAX_OPF_BYTES)
+                val opfDoc = zip.readXml(opfPath, MAX_OPF_BYTES)
                     ?: throw IllegalStateException("EPUB 缺少 OPF 文件：$opfPath")
-                val opfDoc = Jsoup.parse(opfBytes.toString(Charsets.UTF_8))
                 val (manifest, spineIds) = parseManifestAndSpine(opfDoc, opfPath)
 
                 var index = 0
@@ -93,7 +92,7 @@ class EpubSourceReader @Inject constructor(
             .flowOn(Dispatchers.IO)
 
     override suspend fun readChapter(entry: ChapterEntry, location: BookLocation): ChapterContent {
-        val paragraphs = store.readParagraphs(location, entry.index)
+        val paragraphs = store.readParagraphs(location, entry.index, entry.contentRef)
         return ChapterContent(title = entry.title, paragraphs = paragraphs)
     }
 
@@ -104,15 +103,13 @@ class EpubSourceReader @Inject constructor(
      * 两种都找不到则不写任何文件——调用方据此判"无封面"。
      */
     override fun extractCover(source: BookSourceFile, targetDir: File) {
-        val zip = ZipFile(source.file)
-        zip.use { zip ->
+        ZipFile(source.file).use { zip ->
             val opfPath = parseContainerXml(zip)
-            val opfBytes = zip.readEntryBytes(opfPath, MAX_OPF_BYTES) ?: return
-            val opfDoc = Jsoup.parse(opfBytes.toString(Charsets.UTF_8))
+            val opfDoc = zip.readXml(opfPath, MAX_OPF_BYTES) ?: return
             val (manifest, _) = parseManifestAndSpine(opfDoc, opfPath)
 
-            val coverItemId = opfDoc.selectFirst("manifest item[properties~=cover-image]")?.attr("id")
-                ?: opfDoc.selectFirst("meta[name=cover]")?.attr("content")
+            val coverItemId = opfDoc.selectFirst("*|manifest *|item[properties~=cover-image]")?.attr("id")
+                ?: opfDoc.selectFirst("*|meta[name=cover]")?.attr("content")
                 ?: return
 
             val item = manifest[coverItemId] ?: return
@@ -132,31 +129,14 @@ class EpubSourceReader @Inject constructor(
      * EPUB 规范要求 `container.xml` 存在且含 `<rootfile full-path="...">` 指向 OPF。
      */
     private fun parseContainerXml(zip: ZipFile): String {
-        val bytes = zip.readEntryBytes("META-INF/container.xml", MAX_CONTAINER_BYTES)
+        val doc = zip.readXml("META-INF/container.xml", MAX_CONTAINER_BYTES)
             ?: throw IllegalStateException("非法 EPUB：缺少 META-INF/container.xml")
-        val xml = bytes.toString(Charsets.UTF_8)
-        val doc = Jsoup.parse(xml, org.jsoup.parser.Parser.xmlParser())
-        return doc.select("rootfile").attr("full-path")
+        return doc.select("*|rootfile").attr("full-path")
             .ifEmpty { throw IllegalStateException("container.xml 缺少 rootfile full-path") }
     }
 
-    /**
-     * 从 OPF `<metadata>` 提取 dc:title 与 dc:creator。
-     *
-     * 返回 `(title?, author?)`，两者均可能为 null——此时由 [resolveMetadata] 回落到文件名解析。
-     */
-    private fun parseOpfMetadata(file: File): Pair<String?, String?> {
-        val zip = ZipFile(file)
-        zip.use { zip ->
-            val opfPath = parseContainerXml(zip)
-            val opfBytes = zip.readEntryBytes(opfPath, MAX_OPF_BYTES)
-                ?: return null to null
-            val opfDoc = Jsoup.parse(opfBytes.toString(Charsets.UTF_8))
-            val title = opfDoc.selectFirst("metadata title")?.text()?.ifBlank { null }
-            val author = opfDoc.selectFirst("metadata creator")?.text()?.ifBlank { null }
-            return title to author
-        }
-    }
+    private fun ZipFile.readXml(path: String, limit: Int): Document? =
+        readEntryBytes(path, limit)?.let { Jsoup.parse(it.toString(Charsets.UTF_8), Parser.xmlParser()) }
 
     /**
      * 解析 OPF 的 `<manifest>` 与 `<spine>`。
@@ -168,14 +148,14 @@ class EpubSourceReader @Inject constructor(
         opfPath: String,
     ): Pair<Map<String, ManifestItem>, List<String>> {
         val opfDir = opfPath.substringBeforeLast('/', "")
-        val manifest = opfDoc.select("manifest item").associate { el ->
+        val manifest = opfDoc.select("*|manifest *|item").associate { el ->
             val id = el.attr("id")
             val href = el.attr("href")
             val mediaType = el.attr("media-type")
             val resolved = if (opfDir.isNotEmpty()) "$opfDir/$href" else href
             id to ManifestItem(id, resolved, mediaType)
         }
-        val spineIds = opfDoc.select("spine itemref").map { it.attr("idref") }
+        val spineIds = opfDoc.select("*|spine *|itemref").map { it.attr("idref") }
         return manifest to spineIds
     }
 
@@ -208,29 +188,6 @@ class EpubSourceReader @Inject constructor(
     /** 整章是否只有一个空白壳：跳过判定走清洗后的视图，纯空白 XHTML 不该占一个索引位 */
     private fun hasBody(paragraphs: List<String>): Boolean =
         paragraphs.any { TextNormalizer.cleanParagraph(it).isNotBlank() }
-
-    // ===== 元数据回落 =====
-
-    /**
-     * OPF 元数据可能为空（劣质 EPUB），此时回落到文件名解析（与 TXT 同一路径）。
-     */
-    private fun resolveMetadata(
-        opfTitle: String?,
-        opfAuthor: String?,
-        fileName: String,
-    ): Pair<String, String?> {
-        val title = opfTitle ?: run {
-            val parsed = FileNameMetadata.parse(fileName.removeSuffix(".epub"))
-            parsed.title
-        }
-        val author = opfAuthor ?: run {
-            val parsed = FileNameMetadata.parse(fileName.removeSuffix(".epub"))
-            parsed.author
-        }
-        return title to author
-    }
-
-    // ===== 工具 =====
 
     private data class ManifestItem(val id: String, val resolvedPath: String, val mediaType: String)
 

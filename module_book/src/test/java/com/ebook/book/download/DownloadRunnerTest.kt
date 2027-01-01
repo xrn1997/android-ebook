@@ -9,12 +9,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/**
- * [DownloadRunner] 的单章重试/出队语义（原 DownloadService.downloading 的核心）。
- *
- * 服务只剩前台生命周期与通知；把「取任务 → 重试 → 出队/跳过/暂停」抽出来后，
- * 失败耗尽必须出队、暂停中断不出队这两条铁律可以在纯 JVM 下锁住。
- */
 class DownloadRunnerTest {
 
     private fun task(forceRefresh: Boolean = false) = DownloadChapterEntity(
@@ -32,26 +26,27 @@ class DownloadRunnerTest {
         var content: () -> ChapterContent = { ChapterContent("章", listOf("正文")) },
         var keepRunning: () -> Boolean = { true },
         var failDeletes: Boolean = false,
+        var publish: Boolean = true,
+        var current: Boolean = true,
     ) {
         var reads = 0
         var deletes = 0
-        var chapterDeletes = 0
+        var forced = false
         var invalidations = 0
         var delays = 0
 
         val runner = DownloadRunner(
-            hasChapter = { _, _ -> hasChapter },
-            deleteChapter = { _, _ ->
-                chapterDeletes++
-                hasChapter = false
-            },
-            readChapter = { _, _ ->
+            hasChapter = { _, _, _ -> hasChapter },
+            readChapter = { entry, _ ->
+                forced = entry.forceRefresh
                 reads++
-                content()
+                content().also { if (publish && it.paragraphs.any(String::isNotBlank)) hasChapter = true }
             },
+            isCurrent = { current },
             deleteTask = {
                 deletes++
                 if (failDeletes) throw IOException("db locked")
+                current
             },
             invalidateBook = { invalidations++ },
             retryDelay = { delays++ },
@@ -69,6 +64,13 @@ class DownloadRunnerTest {
 
         assertEquals(DownloadOutcome.Completed, outcome)
         assertEquals("命中缓存不应再抓正文", 0, h.reads)
+        assertEquals(1, h.deletes)
+    }
+
+    @Test
+    fun `拿到正文但离线文件未发布不能报告下载成功`() = runTest {
+        val h = Harness(publish = false)
+        assertEquals(DownloadOutcome.Skipped, h.run(task()))
         assertEquals(1, h.deletes)
     }
 
@@ -109,20 +111,51 @@ class DownloadRunnerTest {
         val outcome = h.run(task(forceRefresh = true))
 
         assertEquals(DownloadOutcome.Completed, outcome)
-        assertEquals("强刷先删旧章文件", 1, h.chapterDeletes)
+        assertTrue(h.forced)
         assertEquals("重抓成功后失效内存缓存", 1, h.invalidations)
         assertEquals(1, h.deletes)
     }
 
     @Test
-    fun `取源失败与其他失败走同一条重试出队通道`() = runTest {
-        val h = Harness(content = { throw BookSourceNotFoundException("https://source") })
+    fun `强刷只收到空白时保留离线副本并说明刷新失败`() = runTest {
+        val h = Harness(hasChapter = true, content = { ChapterContent("章", listOf("  ", "\t")) })
 
-        val outcome = h.run(task())
-
-        assertEquals(DownloadOutcome.Skipped, outcome)
-        assertEquals(3, h.reads)
+        assertEquals(DownloadOutcome.KeptCached, h.run(task(forceRefresh = true)))
+        assertEquals(0, h.invalidations)
         assertEquals(1, h.deletes)
+    }
+
+    @Test
+    fun `抓取完成时已暂停不移除队列记录`() = runTest {
+        var active = true
+        val h = Harness(content = {
+            active = false
+            ChapterContent("章", listOf("正文"))
+        }, keepRunning = { active })
+        assertEquals(DownloadOutcome.Paused, h.run(task()))
+        assertEquals(0, h.deletes)
+    }
+
+    @Test
+    fun `重试前已撤销的任务不会再写文件或删除新任务`() = runTest {
+        val h = Harness()
+        h.content = {
+            h.current = false
+            throw BookSourceNotFoundException("https://source")
+        }
+        assertEquals(DownloadOutcome.Superseded, h.run(task()))
+        assertEquals(1, h.reads)
+        assertEquals(0, h.deletes)
+    }
+
+    @Test
+    fun `下载中取消的任务即使拿到正文也不计为完成`() = runTest {
+        val h = Harness()
+        h.content = {
+            h.current = false
+            ChapterContent("章", listOf("正文"))
+        }
+        assertEquals(DownloadOutcome.Superseded, h.run(task()))
     }
 
     @Test
@@ -135,7 +168,7 @@ class DownloadRunnerTest {
         assertEquals(1, h.reads)
         assertEquals(1, h.deletes)
         assertEquals(0, h.invalidations)
-        assertTrue("普通抓取没有强刷语义", h.chapterDeletes == 0)
+        assertTrue("普通抓取没有强刷语义", !h.forced)
     }
 
     @Test

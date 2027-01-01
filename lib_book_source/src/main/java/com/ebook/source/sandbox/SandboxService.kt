@@ -200,7 +200,7 @@ class SandboxService : Service() {
             runCatching { JsProtocol.decodeHostReply(frame) }
                 .getOrElse { HostReply(ok = false, data = null, error = "主进程回复解不出来") }
         } catch (t: Throwable) {
-            Logger.w(tag, "host 回调失败：$api", t)
+            Logger.w(tag, "host 回调失败（${t.javaClass.simpleName}）")
             HostReply(ok = false, data = null, error = "主进程回调失败：${t.message?.take(120)}")
         } finally {
             data.recycle()

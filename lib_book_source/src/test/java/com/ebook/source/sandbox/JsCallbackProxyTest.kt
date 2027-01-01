@@ -6,7 +6,12 @@ import com.ebook.source.script.RuleSyntaxException
 import com.ebook.source.script.RuleValue
 import com.ebook.source.script.ScriptRequest
 import com.ebook.source.script.ScriptTransport
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
@@ -37,6 +42,7 @@ class JsCallbackProxyTest {
 
     private fun proxyFor(
         transport: ScriptTransport = FakeTransport(),
+        task: Job? = null,
         statusProbe: suspend (String) -> Int = { 200 },
         variables: MutableMap<String, String> = linkedMapOf(),
         /** 本轮任务上下文。给了它就不再按 [variables] 现造——源级变量整串要断言的就是这个对象 */
@@ -47,6 +53,7 @@ class JsCallbackProxyTest {
         /** 源级会话罐：null 表示「这次装配没有罐」，cookie 族必须报可诊断的拒绝 */
         cookies: SourceCookieJar? = null,
     ): JsCallbackProxy = JsCallbackProxy(
+        task = task,
         // 白名单只含 novel.example：本文件里所有「被拒」用例靠的就是这条边界
         guard = JsNetworkGuard(SourceHostAllowlist.of("", listOf("https://novel.example/"))),
         transport = transport,
@@ -222,15 +229,40 @@ class JsCallbackProxyTest {
         assertEquals("过大的一页不能成为当前页", "<html>入口页</html>", seenPage)
     }
 
-    @Test
-    fun `请求超时回的是请求失败的话术，异常不穿出代理边界`() {
+    @Test(timeout = 5_000)
+    fun `取消解析任务可中止同步回调中的网络等待`() = runBlocking {
+        val task = Job()
+        val started = CompletableDeferred<Unit>()
         val proxy = proxyFor(
-            transport = ScriptTransport { delay(200); "body" },
+            task = task,
+            transport = ScriptTransport {
+                started.complete(Unit)
+                awaitCancellation()
+            },
+            limits = JsLimits(wallClockMs = 60_000L),
+        )
+        val reply = async(Dispatchers.IO) { proxy.handle("ajax", """["https://novel.example/slow"]""") }
+        started.await()
+        task.cancel()
+        assertFalse(reply.await().ok)
+    }
+
+    @Test(timeout = 5_000)
+    fun `请求超时会中止传输并返回失败`() {
+        var cancelled = false
+        val proxy = proxyFor(
+            transport = ScriptTransport {
+                try {
+                    awaitCancellation()
+                } finally {
+                    cancelled = true
+                }
+            },
             limits = JsLimits(wallClockMs = 50L),
         )
         val reply = proxy.handle("ajax", """["https://novel.example/slow"]""")
         assertFalse(reply.ok)
-        assertTrue(reply.error!!.contains("没回结果"))
+        assertTrue(cancelled)
     }
 
     @Test
@@ -466,30 +498,5 @@ class JsCallbackProxyTest {
         val reply = proxyFor().handle("post", """["https://novel.example/x"]""")
         assertFalse(reply.ok)
         assertTrue(reply.error!!.contains("参数个数不符"))
-    }
-
-    // —— 换挡器 ——
-
-    @Test
-    fun `换挡器没挂上任务代理时回一句可诊断的话`() {
-        val reply = HostCallbackRouter().handle("ajax", """["https://novel.example/x"]""")
-        assertFalse(reply.ok)
-        assertTrue(reply.error!!.contains("没有正在进行的脚本任务"))
-    }
-
-    @Test
-    fun `任务代理只在 withProxy 期间生效，返回即摘掉`() {
-        val router = HostCallbackRouter()
-        val variables = linkedMapOf<String, String>()
-        assertFalse(router.handle("putVar", """["k","v"]""").ok)
-        val inside = router.withProxy(proxyFor(variables = variables)) {
-            router.handle("putVar", """["k","v"]""")
-        }
-        assertTrue(inside.ok)
-        assertEquals("v", variables["k"])
-        assertFalse(
-            "任务结束后必须摘掉代理，否则下一个任务的回调会写进上一个任务的变量表",
-            router.handle("getVar", """["k"]""").ok,
-        )
     }
 }

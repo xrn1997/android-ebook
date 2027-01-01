@@ -3,9 +3,7 @@ package com.ebook.api.entity
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
-/**
- * 登录/刷新响应载荷（服务端 TokenPair：双 token + 用户信息）。
- */
+/** 登录返回凭证与用户资料，续期只返回凭证。 */
 @Serializable
 data class LoginDTO(
     var user: User? = null,

@@ -32,11 +32,4 @@ class LibrarySyncViewModelTest {
         assertFalse(canGrant(owned, 0, 2))
         assertFalse(canGrant(owned, 1, -1))
     }
-
-    @Test
-    fun `讨论按 Unicode 码点限长，空白不能发布`() {
-        assertTrue("📚".repeat(1000).validComment())
-        assertFalse("📚".repeat(1001).validComment())
-        assertFalse("   ".validComment())
-    }
 }

@@ -21,6 +21,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -55,7 +56,7 @@ import kotlin.math.abs
  * 块高由 [blockHeightPx] 给定（排版实测，见 [ReaderTypesetter.measureBlock]），
  * 每块恰好一屏、块与块精确无缝拼接。
  *
- * @param onViewportSizeChanged 视口宽高回调（喂 `ReadBookActivity.rePaginate` 测算一屏几行）
+ * @param onViewportSizeChanged 视口宽高回调
  * @param onCenterTap 点击中间三分之一区域唤出菜单（与翻页模式同一分区口径）
  */
 @Composable
@@ -72,6 +73,9 @@ internal fun ReaderScroll(
     modifier: Modifier = Modifier,
 ) {
     val listState = rememberLazyListState()
+    if (controller.resizing) LaunchedEffect(controller) {
+        while (controller.resizing) withFrameNanos { controller.resizeAboveAnchor() }
+    }
     val touchSlop = LocalViewConfiguration.current.touchSlop
     val itemCount = controller.itemCount
     val jump = controller.jump
@@ -146,7 +150,7 @@ internal fun ReaderScroll(
                 .fillMaxWidth()
                 .weight(1f)
                 // 视口尺寸**只在这里回报一次**。绝不能让块自己也回报：块高是由视口高
-                // 算出来的（measureBlock），块再把自己回报成"正文区高度"会让 rePaginate
+                // 算出来的（measureBlock），块再把自己回报成"正文区高度"会让分页器
                 // 拿块高当视口高、算出更少的行数、得到更矮的块——一路自我收缩到空。
                 .onSizeChanged { onViewportSizeChanged(it.width, it.height) }
         ) {
@@ -176,11 +180,12 @@ internal fun ReaderScroll(
                         is ScrollItem.Block -> {
                             // 画出来的块自己请求加载：fling 时 firstVisibleItemIndex 会跳过
                             // 中间块号，只靠预取覆盖不到（理由见 ReaderScrollController.ensureLoaded）
-                            LaunchedEffect(item) {
+                            val ui = controller.uiOf(item.chapterIndex, item.blockIndex)
+                            if (ui == ReaderPageUi.Loading) LaunchedEffect(item) {
                                 controller.ensureLoaded(item.chapterIndex, item.blockIndex)
                             }
                             ScrollBlock(
-                                ui = controller.uiOf(item.chapterIndex, item.blockIndex),
+                                ui = ui,
                                 textColor = textColor,
                                 textSizeSp = textSizeSp,
                                 lineHeight = lineHeight,

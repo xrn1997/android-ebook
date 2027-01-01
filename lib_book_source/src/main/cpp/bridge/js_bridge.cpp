@@ -211,33 +211,16 @@ const JSMallocFunctions BRIDGE_MALLOC_FUNCS = {
     bridge_malloc_usable_size,
 };
 
-/*
- * 栈预算。
- *
- * 内核那道栈检查判的是「距 stack_top 已经用掉多少字节」（quickjs.c 的 update_stack_limit：
- * stack_limit = stack_top - stack_size），所以**预算大于本线程剩余的栈**时，深递归会先把 native
- * 栈撞穿——SIGSEGV、整个 `:js` 进程没，内核那句 "stack overflow" 异常根本来不及抛（设备上实测到的
- * 第一个坑正是这个：配置值 1 MB，而跑用例的那条线程只有 512 KB 栈）。
- *
- * 剩余栈不是常数，也不该写成常数：执行器跑在 binder 线程上，测试跑在应用新建的 Java 线程上
- * （ART 给这类线程的默认栈又与主线程不同档），同一进程里 binder 每次还可能换人。
- * 所以每次执行前按**本线程**现算，配置值退成天花板——天花板之内的深度才是稳定行为，
- * 超出部分只是「这台机器的这条线程今天还能给多少」。
- */
-
-// nativeEval 之上还压着 JNI trampoline、ART 与 Kotlin 的帧，内核每次 JS 调用又要在 C 栈上放一帧
-// （连 opnd 空间一起，见 quickjs.c 里 alloca_size 的算法）。这一笔不归栈检查支配。
-// 96 KB ≈ 6 个页：Android 的 16 KB page 模式（API 36+ 的镜像）下一页就是 16 KB，按 4 KB 留会不够。
+// QuickJS 从本次栈顶向下计算栈限。Binder 线程的可用栈可能小于配置值，
+// 须给 JNI、ART 和内核临时帧留余量，确保深递归先触发脚本异常。
 constexpr size_t STACK_HEADROOM_BYTES = 96 * 1024;
 
-// 问不到本线程栈区时的假定值，取最窄的已知形态：猜松了会撞穿进程，猜紧了只是递归浅一点。
+// 无法查询栈区时按已知的小栈线程估算。
 constexpr size_t ASSUMED_THREAD_STACK_BYTES = 512 * 1024;
 
 // 问出本线程栈区的低端地址（栈向低地址长）。bionic 把 pthread 实现在 libc 里，不需要额外链接。
 bool thread_stack_low(uintptr_t *out) {
 #if defined(_WIN32)
-    // Windows 没有 pthread_getattr_np。GetCurrentThreadStackLimits 直接给出本线程栈区，
-    // 口径与「栈区低端地址」一致，且天然跟随当前线程（不依赖 pthread_self）。
     unsigned long long low = 0, high = 0;
     GetCurrentThreadStackLimits(&low, &high);
     if (low == 0 || high <= low) return false;
@@ -262,11 +245,15 @@ size_t stack_budget(size_t ceiling) {
     const bool known = thread_stack_low(&low) && sp > low;
     const size_t span = known ? sp - low : ASSUMED_THREAD_STACK_BYTES;
     if (span <= STACK_HEADROOM_BYTES) return 1;
-    // 1 而不是 0：内核里 stack_size==0 的语义是「不限」（update_stack_limit 明写 no limit），
-    // 把「剩余栈不够」表达成 0 会在最危险的姿势上把这道检查整个关掉。取 1 字节则第一次函数调用
-    // 就以 stack overflow 失败——一句能归类、能显示、不撞进程的话。
+    // QuickJS 把 0 当成不限，预算耗尽时用 1 触发栈溢出检查。
     const size_t budget = std::min(ceiling, span - STACK_HEADROOM_BYTES);
-    return budget == 0 ? 1 : budget;  // ceiling 为 0 在内核里同样是「不限」，沙箱不接受这种配置
+    return budget == 0 ? 1 : budget;
+}
+
+// Binder 可在任务间换线程。重建上下文要执行垫片，同样需要当前线程的栈顶和预算。
+void prepare_stack(Bridge *b) {
+    JS_UpdateStackTop(b->rt);
+    JS_SetMaxStackSize(b->rt, stack_budget(b->stack_ceiling));
 }
 
 // 内核中断器：返回非 0 就让当前求值以 InternalError("interrupted") 结束。
@@ -708,9 +695,6 @@ Java_com_ebook_source_sandbox_QuickJsNative_nativeCreate(JNIEnv *env, jobject, j
     }
     // 堆限不住一次 host call 拿回来的 900 KB 字符串（那是主进程的账），它管的是脚本自己的分配
     JS_SetMemoryLimit(b->rt, static_cast<size_t>(heap_bytes));
-    // 栈限**不在这里**定死：内核判的是「距 stack_top 用了多少字节」，而用了多少栈是**哪条线程在跑**
-    // 决定的，创建时看到的线程不作数。这里只把配置值存成天花板，每次执行前按本线程剩余栈现算
-    // 再调 JS_SetMaxStackSize（见 stack_budget 与 nativeEval）。
     JS_SetCanBlock(b->rt, 0);  // Atomics.wait 一类阻塞原语直接失败：执行器线程上不能有待不起的等待
     JS_SetInterruptHandler(b->rt, on_interrupt, b);
     JS_SetRuntimeOpaque(b->rt, b);
@@ -722,9 +706,12 @@ Java_com_ebook_source_sandbox_QuickJsNative_nativeReset(JNIEnv *env, jobject, jl
                                                         jstring prelude_source) {
     auto *b = reinterpret_cast<Bridge *>(reinterpret_cast<intptr_t>(handle));
     if (!b || !b->rt) return JNI_FALSE;
+    prepare_stack(b);
     if (b->ctx) {
-        JS_FreeContext(b->ctx);  // 任务边界：脚本留下的全局量、闭包、待办微任务一起没了
+        JS_FreeContext(b->ctx);
         b->ctx = nullptr;
+        // 微任务由 runtime 持有，释放上下文不会清空队列。让调用方丢弃仍有任务的 runtime。
+        if (JS_IsJobPending(b->rt)) return JNI_FALSE;
     }
     b->ctx = JS_NewContext(b->rt);
     if (!b->ctx) return JNI_FALSE;
@@ -776,12 +763,7 @@ Java_com_ebook_source_sandbox_QuickJsNative_nativeEval(JNIEnv *env, jobject, jlo
         return deliver(env, DESCRIPTOR_BRIDGE_BROKEN);
     }
 
-    // 栈基线与栈预算每次执行前刷新：JS_SetMaxStackSize 判的是「距 stack_top 的字节数」，
-    // 而 binder 线程每次可能换人（见 Task 7 开头第 4 条）。换人不只换基线——每条线程的**栈区大小**
-    // 各不相同，所以预算要按这一条线程现算：取配置天花板与「本线程剩余栈减余量」中较小者。
-    // 少了这一道，1 MB 的天花板压在 512 KB 栈的线程上，深递归就是 SIGSEGV 而不是一句 stack overflow。
-    JS_UpdateStackTop(b->rt);
-    JS_SetMaxStackSize(b->rt, stack_budget(b->stack_ceiling));
+    prepare_stack(b);
 
     // 绑定必须是**值**，不是拼进脚本文本的字符串：一段含引号与反斜杠的 HTML 会把整次求值变成语法错误
     ValueGuard global(b->ctx, JS_GetGlobalObject(b->ctx));

@@ -5,9 +5,11 @@ import android.net.Uri
 import androidx.lifecycle.viewModelScope
 import com.ebook.api.config.ServerAddress
 import com.ebook.api.config.ServerAddressStore
+import com.ebook.api.library.LibraryExport
 import com.ebook.api.library.LibraryKey
-import com.ebook.api.library.LibrarySync
-import com.ebook.common.domain.UserSessionManager
+import com.ebook.api.library.LibraryKeys
+import com.ebook.common.domain.SessionReader
+import com.ebook.common.domain.SignedInUser
 import com.xrn1997.common.mvi.MviViewModel
 import com.xrn1997.common.mvi.UiEffect
 import com.xrn1997.common.mvi.UiIntent
@@ -20,8 +22,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -73,20 +73,24 @@ sealed interface LibraryAccessEffect : UiEffect {
 
 @HiltViewModel
 class LibraryAccessViewModel @Inject constructor(
-    private val api: LibrarySync,
-    private val sessions: UserSessionManager,
+    private val credentials: LibraryKeys,
+    private val backup: LibraryExport,
+    private val sessions: SessionReader,
     private val application: Application,
     addresses: ServerAddressStore,
 ) : MviViewModel<LibraryAccessState, LibraryAccessIntent, LibraryAccessEffect>(
     LibraryAccessState(sessions.currentUser.value?.userId ?: 0L, addresses.effective()),
 ) {
     // 备份不依赖 OPDS。即使清单接口失败或在加载，用户仍可导出。
+    private var activeUser: SignedInUser? = null
     private var keyTask: Job? = null
     private var backupTask: Job? = null
 
     override fun onFirstLoad() {
         viewModelScope.launch {
-            sessions.currentUser.map { it?.userId ?: 0L }.distinctUntilChanged().collect { owner ->
+            sessions.currentUser.collect { user ->
+                activeUser = user
+                val owner = user?.userId ?: 0L
                 keyTask?.cancel()
                 backupTask?.cancel()
                 setState { LibraryAccessState(owner, address) }
@@ -96,14 +100,14 @@ class LibraryAccessViewModel @Inject constructor(
     }
 
     override fun handleIntent(intent: LibraryAccessIntent) {
-        val owner = currentState.userId
-        if (owner <= 0 || owner != sessions.currentUser.value?.userId) return
+        val owner = activeUser ?: return
+        if (owner.userId <= 0 || owner !== sessions.currentUser.value) return
         when (intent) {
             LibraryAccessIntent.DismissPassword -> setState { copy(password = null) }
             LibraryAccessIntent.Refresh -> {
                 if (currentState.keyBusy) return
                 keyTask = runAction(AccessOperation.LOAD) {
-                    val list = api.keys().map { it.copy(secret = null) }
+                    val list = credentials.keys().map { it.copy(secret = null) }
                     checkOwner(owner)
                     setState { copy(keys = list, loadFailed = false) }
                 }
@@ -112,7 +116,7 @@ class LibraryAccessViewModel @Inject constructor(
                 val name = opdsKeyName(intent.name) ?: return
                 if (currentState.keyBusy || currentState.password != null) return
                 keyTask = runAction(AccessOperation.ISSUE) {
-                    val key = api.issueKey(name)
+                    val key = credentials.issueKey(name)
                     checkOwner(owner)
                     setState { issued(key) }
                     if (currentState.password == null) sendEffect(LibraryAccessEffect.MissingPassword)
@@ -121,7 +125,7 @@ class LibraryAccessViewModel @Inject constructor(
             is LibraryAccessIntent.Revoke -> {
                 if (currentState.keyBusy || currentState.keys.none { it.id == intent.id }) return
                 keyTask = runAction(AccessOperation.REVOKE) {
-                    api.revokeKey(intent.id)
+                    credentials.revokeKey(intent.id)
                     checkOwner(owner)
                     setState { copy(keys = keys.filterNot { it.id == intent.id }) }
                     sendEffect(LibraryAccessEffect.Revoked)
@@ -133,8 +137,8 @@ class LibraryAccessViewModel @Inject constructor(
                     withContext(Dispatchers.IO) {
                         require(intent.destination.scheme == "content")
                         checkOwner(owner)
-                        writeLibraryArchive(application.cacheDir, api::archive) {
-                            if (sessions.currentUser.value?.userId != owner || currentState.sessionId != intent.sessionId) {
+                        writeLibraryArchive(application.cacheDir, backup::archive) {
+                            if (sessions.currentUser.value !== owner || currentState.sessionId != intent.sessionId) {
                                 throw CancellationException()
                             }
                             application.contentResolver.openOutputStream(intent.destination, "wt")
@@ -147,17 +151,17 @@ class LibraryAccessViewModel @Inject constructor(
         }
     }
 
-    private suspend fun checkOwner(owner: Long) {
+    private suspend fun checkOwner(owner: SignedInUser) {
         currentCoroutineContext().ensureActive()
-        if (sessions.currentUser.value?.userId != owner) throw CancellationException()
+        if (sessions.currentUser.value !== owner) throw CancellationException()
     }
 
     private fun runAction(operation: AccessOperation, action: suspend () -> Unit): Job {
-        val owner = currentState.userId
+        val owner = checkNotNull(activeUser)
         val session = currentState.sessionId
         val backup = operation == AccessOperation.EXPORT
         setState { if (backup) copy(exporting = true) else copy(keyBusy = true) }
-        return viewModelScope.launch {
+        return viewModelScope.launch(owner.session) {
             try {
                 action()
             } catch (e: CancellationException) {

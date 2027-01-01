@@ -17,6 +17,12 @@ internal interface ReaderLayoutEngine {
     fun lineStartOffsets(text: String, widthPx: Int): List<Int>
 }
 
+internal fun resolveReaderPage(requested: Int, pageCount: Int): Int = when {
+    pageCount <= 0 -> 0
+    requested == DBCode.BookContentView.DUR_PAGE_INDEX_END -> pageCount - 1
+    else -> requested.coerceIn(0, pageCount - 1)
+}
+
 /**
  * 一章排版结果的切片视图：页数、哨兵页码解析与原文子串切片。
  *
@@ -34,12 +40,7 @@ internal class ReaderPageWindow(
     val pageCount: Int =
         if (lineStarts.isEmpty()) 0 else (lineStarts.size + pageLineCount - 1) / pageLineCount
 
-    fun resolvePageIndex(requested: Int): Int = when {
-        pageCount == 0 -> 0
-        requested == DBCode.BookContentView.DUR_PAGE_INDEX_BEGIN -> 0
-        requested == DBCode.BookContentView.DUR_PAGE_INDEX_END -> pageCount - 1
-        else -> requested.coerceIn(0, pageCount - 1)
-    }
+    fun resolvePageIndex(requested: Int): Int = resolveReaderPage(requested, pageCount)
 
     fun anchorAt(pageIndex: Int): ReaderTextAnchor? {
         if (pageCount == 0) return null
@@ -85,22 +86,7 @@ internal class ReaderPagination(
     )
 
     @Volatile
-    var widthPx: Int = 0
-        private set
-
-    var heightPx: Int = 0
-        private set
-
-    @Volatile
     private var snapshot: Snapshot? = null
-
-    val pageLineCount: Int get() = snapshot?.metrics?.lineCount ?: 0
-    val blockHeightPx: Int get() = snapshot?.metrics?.heightPx ?: 0
-
-    fun updateViewport(widthPx: Int, heightPx: Int) {
-        if (widthPx > 0) this.widthPx = widthPx
-        if (heightPx > 0) this.heightPx = heightPx
-    }
 
     /**
      * 用渲染引擎实测当前视口放得下几行、这几行多高。
@@ -108,12 +94,10 @@ internal class ReaderPagination(
      * 视口或测量结果非法时返回 null 且**不覆盖**上一次结果：排版未就绪的中间帧
      * 不应把已可用的分页打回 0。
      */
-    fun measure(engine: ReaderLayoutEngine): ReaderBlockMetrics? {
-        val width = widthPx
-        val height = heightPx
+    fun measure(engine: ReaderLayoutEngine, width: Int, height: Int): ReaderBlockMetrics? {
         if (width <= 0 || height <= 0) return null
         val measured = engine.measureBlock(width, height) ?: return null
-        if (measured.lineCount <= 0) return null
+        if (measured.lineCount <= 0 || measured.heightPx <= 0) return null
         snapshot = Snapshot(engine, measured, width)
         return measured
     }
@@ -125,13 +109,11 @@ internal class ReaderPagination(
      * [ReaderLayoutEngine.fontSizeSp]，与测量样式同源。
      */
     fun paginate(text: String, contentRef: String): ReaderPageWindow? {
-        // 引擎、行数与宽度来自同一份快照：并发换字号/改视口时读过多个 volatile 会拼出
-        // 「新字号排版 + 旧每屏行数」或「键里旧宽度、排版用新宽度」的错页。
         val active = snapshot ?: return null
-        if (active.widthPx <= 0 || text.isEmpty()) return null
+        if (text.isEmpty()) return null
         val key = ChapterLayoutKey(
             contentRef = contentRef,
-            contentLength = text.length,
+            text = text,
             fontSizeSp = active.engine.fontSizeSp,
             widthPx = active.widthPx,
         )
@@ -149,8 +131,9 @@ internal class ReaderPagination(
      * 新模式下含该行的屏是 `lineOffset / newLineCount`。
      */
     fun convertPageIndex(oldPageIndex: Int, oldLineCount: Int, newLineCount: Int): Int {
+        if (oldPageIndex == DBCode.BookContentView.DUR_PAGE_INDEX_END) return oldPageIndex
         if (oldLineCount <= 0 || newLineCount <= 0) return 0
-        val lineOffset = oldPageIndex.coerceAtLeast(0) * oldLineCount
-        return lineOffset / newLineCount
+        val lineOffset = oldPageIndex.coerceAtLeast(0).toLong() * oldLineCount
+        return (lineOffset / newLineCount).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
     }
 }

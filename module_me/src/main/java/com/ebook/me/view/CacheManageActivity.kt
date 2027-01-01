@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import androidx.annotation.StringRes
 import com.ebook.common.R as CommonR
 import com.ebook.common.event.KeyCode
+import com.ebook.common.event.hasRoute
 import com.ebook.common.ui.CommonCard
 import com.ebook.common.ui.CommonListDivider
 import com.ebook.common.ui.CommonListItem
@@ -60,26 +61,19 @@ import com.ebook.me.mvvm.viewmodel.CacheManageEffect
 import com.ebook.me.mvvm.viewmodel.CacheManageIntent
 import com.ebook.me.mvvm.viewmodel.CacheManageState
 import com.ebook.me.mvvm.viewmodel.CacheManageViewModel
-import com.ebook.me.mvvm.viewmodel.categoryTitleRes
 import com.ebook.me.repository.CacheType
 import com.ebook.common.util.formatSize
 import com.therouter.TheRouter
 import com.therouter.router.Route
-import com.therouter.router.matchRouteMap
 import com.xrn1997.common.mvi.compose.BaseMviComposeActivity
 import dagger.hilt.android.AndroidEntryPoint
 
-/**
- * 缓存管理页：分类展示 + 分类明细 BottomSheet + 全量清理（带确认）。
- *
- * 设置页的「缓存管理」入口跳转到此。相比设置页原「点击即全清」的交互：
- * - 点击分类行打开 BottomSheet，先看清该类缓存的具体内容（目录/文件 + 大小），
- *   再通过 Sheet 内「清理」按钮显式触发——带箭头的行必须是「点进去」而非直接执行
- * - 「清理全部缓存」保留二次确认（影响面大，防误触）
- *
- * 清理成功提示由 ViewModel 发出 [CacheManageEffect.ShowToast]（携带 [com.xrn1997.common.mvi.UiText]），
- * 由页面在 [handleEffect] 中解析并展示。
- */
+private fun categoryTitleRes(type: CacheType): Int = when (type) {
+    CacheType.IMAGE -> R.string.cache_category_image
+    CacheType.TEMP -> R.string.cache_category_temp
+    CacheType.OTHER -> R.string.cache_category_other
+}
+
 @AndroidEntryPoint
 @Route(path = KeyCode.Me.CACHE_PATH)
 class CacheManageActivity :
@@ -95,7 +89,7 @@ class CacheManageActivity :
     override fun PageContent(state: CacheManageState) {
         // 书架在 module_main，独立运行时该路由不存在（TheRouter 找不到路由只记一行日志、不报错），
         // 所以先探测：取不到就把书籍行留成纯展示，不摆一个点了没反应的箭头
-        val canOpenShelf = matchRouteMap(KeyCode.Main.MAIN_PATH) != null
+        val canOpenShelf = hasRoute(KeyCode.Main.MAIN_PATH)
 
         CacheManageScreen(
             uiState = state.cacheState,
@@ -117,12 +111,13 @@ class CacheManageActivity :
     }
 
     override suspend fun handleEffect(effect: CacheManageEffect) {
-        when (effect) {
-            is CacheManageEffect.ShowCategoryCleared -> {
-                showToast(getString(R.string.cache_cleared_category, getString(categoryTitleRes(effect.type))))
-            }
-            is CacheManageEffect.ShowToast -> showToast(effect.text)
+        val message = when (effect) {
+            CacheManageEffect.Incomplete -> getString(R.string.cache_clear_incomplete)
+            is CacheManageEffect.Cleared -> effect.type?.let {
+                getString(R.string.cache_cleared_category, getString(categoryTitleRes(it)))
+            } ?: getString(R.string.cache_cleared_all)
         }
+        showToast(message)
     }
 }
 

@@ -18,12 +18,13 @@ lib_common（android-foundation 仓库的通用脚手架）与 lib_book_common�
 
 ### 单模块件下沉实例
 
-三个类原在 lib_book_common，按决策第 2 条判据移到各自唯一使用方；它们本就不满足「项目专属共享件」的收录条件，属正确归属而非「反向搬回」：
+下列类由唯一使用方维护。
 
 | 类 | 现位置 | 判定依据 |
 | --- | --- | --- |
 | `ReadBookControl` | `module_book` 阅读器链路 | 阅读设置的单例状态件（字体/字号/颜色/背景/点击与按键翻页开关，内存缓存 + SP 持久化），使用方全在 module_book 的阅读器链路；受阅读器域耦合，换一个无关项目不能原样复用，而本仓也只有它需要 |
-| `BitIntentDataManager` | `module_book` | 仅 module_book 的 `BookDetailActivity`、`BookShelfPage`、`ReadBookActivity` 三个文件使用，跨不出该模块 |
+| `ReaderEntry.kt` | `module_book` | 试读目录只在进程内交接，在架书按身份回查 |
+| `LibraryDiskCache` | `module_find` | 只有书城仓库读写分类书目缓存 |
 | `ClipImageActivity` | `module_me` | 头像裁剪页，仅 module_me 的 `ModifyInformationActivity` 以 Intent 打开一处，无跨模块消费者；页面自身只用 Compose Canvas + 手势，共享库层不留任何多余依赖 |
 
 判据覆盖的典型分类：
@@ -40,16 +41,11 @@ lib_common（android-foundation 仓库的通用脚手架）与 lib_book_common�
 ## 下游影响
 
 - 删除/迁移 lib_book_common 组件前，先按此判据判定归属；仅 lib_common 持有通用能力，lib_book_common 不再收录通用件。
-- 专项库的依赖面：`lib_book_source` 的唯一 Gradle 消费方是 `lib_book_common`，且以 `api(project(...))` 暴露——业务模块经 lib_book_common 的门面拿到解析器，不直接依赖该模块，专项库因此不会顺着业务模块的编译类路径扩散。
+- 专项库的依赖面：`lib_book_source` 的唯一 Gradle 消费方是 `lib_book_common`，且以 `api(project(...))` 暴露——业务模块经 lib_book_common 的门面拿到解析器，不直接依赖该模块，专项库的公开类型对业务模块可见。
 - 迁移前后同步维护 `docs/architecture.md` 的模块职责描述与本文档，保持一致。
 
-## 遗留
+## 当前边界
 
-以下通用件经判据应归 lib_common，但上移依赖 android-foundation（lib_common）侧的收纳与发版，暂留在 lib_book_common：
+评论的时间格式和阅读设置属于 ebook，分别由 `BookComment` 和 `ReaderPreferences` 管理。目录大小计算暂留在 `FileTree.kt`，待 Foundation 提供相同能力后再迁移。
 
-- `com.ebook.common.util.DateUtil`（日期格式化，调用方只有 lib_book_common 内部的 `CommentTime`——用它算评论的相对时间，页面侧是「书评」与「我的评论」；阅读器链路不引用它。`FileTree` 的 KDoc 把它列为同一批待迁移项，但不调用它。类上的 `@Suppress("unused")` 早已失效，随上移一并清）
-- `com.ebook.common.util.SPUtil`（SharedPreferences 封装，会话持久化、登录拦截与阅读设置多处依赖）
-
-上移时同步：改 import 到 lib_common 坐标、清理失效注解、更新 `docs/architecture.md` 与相关文档。
-
-锚点：`ReadBookControl`；`BitIntentDataManager`；`BookDetailActivity`
+锚点：`ReadBookControl`；`ReaderEntry.kt`；`BookDetailActivity`

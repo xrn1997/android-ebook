@@ -60,16 +60,12 @@ class ReaderPaginationTest {
 
     private class FakeLayoutEngine(
         private val metrics: ReaderBlockMetrics? = ReaderBlockMetrics(lineCount = 10, heightPx = 100),
-        private val lineStarts: List<Int> = (0 until 10).map { it * 10 },
+        private val lineStarts: List<Int> = (0 until 10).toList(),
         override val fontSizeSp: Float = 18f,
     ) : ReaderLayoutEngine {
-        var measureCalls = 0
         var layoutCalls = 0
 
-        override fun measureBlock(widthPx: Int, viewportHeightPx: Int): ReaderBlockMetrics? {
-            measureCalls++
-            return metrics
-        }
+        override fun measureBlock(widthPx: Int, viewportHeightPx: Int) = metrics
 
         override fun lineStartOffsets(text: String, widthPx: Int): List<Int> {
             layoutCalls++
@@ -78,47 +74,20 @@ class ReaderPaginationTest {
     }
 
     @Test
-    fun `measure 一次落定行数与块高`() {
+    fun `尺寸未就绪或测量失败时仍按上一次有效排版切页`() {
         val pagination = ReaderPagination()
-        pagination.updateViewport(100, 200)
-
-        val metrics = pagination.measure(FakeLayoutEngine())
-
-        assertEquals(ReaderBlockMetrics(lineCount = 10, heightPx = 100), metrics)
-        assertEquals(10, pagination.pageLineCount)
-        assertEquals(100, pagination.blockHeightPx)
+        val engine = FakeLayoutEngine(ReaderBlockMetrics(2, 37))
+        assertEquals(ReaderBlockMetrics(2, 37), pagination.measure(engine, 100, 200))
+        assertNull(pagination.measure(engine, 0, 200))
+        assertNull(pagination.measure(FakeLayoutEngine(metrics = null), 120, 200))
+        assertEquals("23", pagination.paginate("0123456789", "chapter")?.slice(1))
     }
 
     @Test
-    fun `未测量视口时 measure 返回 null`() {
-        val pagination = ReaderPagination()
-
-        assertNull(pagination.measure(FakeLayoutEngine()))
-        assertEquals(0, pagination.pageLineCount)
-    }
-
-    @Test
-    fun `measure 返回 null 时不覆盖上次结果`() {
-        val pagination = ReaderPagination()
-        pagination.updateViewport(100, 200)
-        pagination.measure(FakeLayoutEngine())
-        val failingEngine = object : ReaderLayoutEngine {
-            override val fontSizeSp: Float = 18f
-            override fun measureBlock(widthPx: Int, viewportHeightPx: Int): ReaderBlockMetrics? = null
-            override fun lineStartOffsets(text: String, widthPx: Int): List<Int> = emptyList()
-        }
-
-        assertNull(pagination.measure(failingEngine))
-        assertEquals("已可用的分页不能被中间帧打回 0", 10, pagination.pageLineCount)
-        assertEquals(100, pagination.blockHeightPx)
-    }
-
-    @Test
-    fun `paginate 对同一章同一字号只调用一次排版引擎`() {
+    fun `同一排版翻页复用结果 改字号或宽度重排`() {
         val engine = FakeLayoutEngine(metrics = ReaderBlockMetrics(lineCount = 2, heightPx = 100))
         val pagination = ReaderPagination()
-        pagination.updateViewport(100, 200)
-        pagination.measure(engine)
+        pagination.measure(engine, 100, 200)
 
         val first = pagination.paginate("0123456789", "chapter-1")
         val second = pagination.paginate("0123456789", "chapter-1")
@@ -126,25 +95,45 @@ class ReaderPaginationTest {
         assertEquals(1, engine.layoutCalls)
         assertEquals(5, first?.pageCount)
         assertEquals(5, second?.pageCount)
+
+        val larger = FakeLayoutEngine(fontSizeSp = 22f)
+        pagination.measure(larger, 100, 200)
+        pagination.paginate("0123456789", "chapter-1")
+        pagination.measure(larger, 120, 200)
+        pagination.paginate("0123456789", "chapter-1")
+        assertEquals(2, larger.layoutCalls)
+    }
+
+    @Test
+    fun `同址等长正文刷新后按新换行位置切页`() {
+        val pagination = ReaderPagination()
+        pagination.measure(object : ReaderLayoutEngine {
+            override val fontSizeSp = 18f
+            override fun measureBlock(widthPx: Int, viewportHeightPx: Int) = ReaderBlockMetrics(1, 30)
+            override fun lineStartOffsets(text: String, widthPx: Int) = listOf(0, text.indexOf('\n') + 1)
+        }, 100, 100)
+
+        assertEquals("乙丙", pagination.paginate("甲\n乙丙", "shared")?.slice(1))
+        assertEquals("丙", pagination.paginate("甲乙\n丙", "shared")?.slice(1))
     }
 
     @Test
     fun `paginate 内容为空时返回 null`() {
         val engine = FakeLayoutEngine()
         val pagination = ReaderPagination()
-        pagination.updateViewport(100, 200)
-        pagination.measure(engine)
+        pagination.measure(engine, 100, 200)
 
         assertNull(pagination.paginate("", "chapter-1"))
         assertEquals(0, engine.layoutCalls)
     }
 
     @Test
-    fun `convertPageIndex 按行号换算并钳住非负`() {
+    fun `切换模式按行号定位并保留尚在加载的章末目标`() {
         val pagination = ReaderPagination()
 
         assertEquals(4, pagination.convertPageIndex(2, 10, 5))
-        assertEquals(0, pagination.convertPageIndex(-1, 10, 5))
+        val end = DBCode.BookContentView.DUR_PAGE_INDEX_END
+        assertEquals(end, pagination.convertPageIndex(end, 10, 5))
         assertEquals(0, pagination.convertPageIndex(2, 0, 5))
     }
 }

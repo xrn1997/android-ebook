@@ -1,41 +1,31 @@
 package com.ebook.book.sync
 
-import android.app.Application
 import androidx.lifecycle.SavedStateHandle
-import androidx.lifecycle.viewModelScope
-import androidx.test.core.app.ApplicationProvider
 import com.ebook.api.library.LibraryBook
 import com.ebook.api.library.LibraryPosition
-import com.ebook.api.library.LibrarySync
-import com.ebook.api.library.MockLibrarySync
+import com.ebook.api.library.LibraryProgress
 import com.ebook.api.utils.CoroutineAdapter.ApiException
-import com.ebook.api.utils.NetworkModule
 import com.ebook.book.reader.ReaderTextAnchor
 import com.ebook.common.analyze.source.FakeBookSourceManager
-import com.ebook.common.domain.UserSession
-import com.ebook.common.domain.UserSessionManager
+import com.ebook.common.domain.SessionReader
+import com.ebook.common.domain.SignedInUser
 import com.ebook.common.repository.BookRepository
 import com.ebook.common.repository.DirectTransactionRunner
 import com.ebook.common.repository.FakeDaos
 import com.ebook.common.store.BookStore
 import com.ebook.common.store.ChapterContentCache
+import com.ebook.common.testing.ViewModelRule
 import com.ebook.db.entity.BookShelfEntity
 import com.ebook.db.entity.BookShelfFullInfo
 import com.ebook.db.entity.ChapterListEntity
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -52,21 +42,15 @@ import org.robolectric.annotation.Config
 @Config(sdk = [34])
 class LibraryProgressViewModelTest {
     @get:Rule val tmp = TemporaryFolder()
-    private val main = StandardTestDispatcher()
-    private val me = UserSession(7, "reader", "", "", "")
-    private val sessions = object : UserSessionManager {
-        override val isLoggedIn = MutableStateFlow(true)
-        override val currentUser = MutableStateFlow<UserSession?>(me)
-        override suspend fun saveSession(session: UserSession, refreshToken: String): Unit = error("unused")
-        override suspend fun rotateCredentials(accessToken: String, refreshToken: String): Unit = error("unused")
-        override fun clearSession(): Boolean = error("unused")
-        override suspend fun endSession(): Unit = error("unused")
-        override fun getRefreshToken(): String? = error("unused")
+    @get:Rule(order = 1) val viewModels = ViewModelRule()
+    private val me = SignedInUser(7, "reader", "", "")
+    private val sessions = object : SessionReader {
+        override val currentUser = MutableStateFlow<SignedInUser?>(me)
     }
     private val book = LibraryBook(19, "山海", "作者", "txt", "a".repeat(64), 15, "", "", false)
     private val anchor = checkNotNull(ReaderTextAnchor.at("　　📘abc", 4))
     private val local = BookShelfEntity(
-        "local", durChapter = 1, durChapterPage = 4, tag = BookShelfEntity.LOCAL_TAG,
+        "local", entryId = "original", durChapter = 1, durChapterPage = 4, tag = BookShelfEntity.LOCAL_TAG,
         bookFormat = "TXT", originalSha256 = book.sha256,
         progressRef = "second", progressOffset = anchor.offset, progressContext = anchor.contextSha256,
         chapterList = listOf(
@@ -95,11 +79,7 @@ class LibraryProgressViewModelTest {
 
     @Before
     fun setup() {
-        Dispatchers.setMain(main)
-        val app = ApplicationProvider.getApplicationContext<Application>()
-        val backing = MockLibrarySync(app, NetworkModule.providesNetworkJson(), NetworkModule.providesTestAssetManager(app))
-        val client = object : LibrarySync by backing {
-            override suspend fun books(): List<LibraryBook> = error("不能为了单本进度读取全库")
+        val client = object : LibraryProgress {
             override suspend fun book(bookId: Long): LibraryBook {
                 assertEquals(book.id, bookId)
                 if (revoked) throw ApiException("A0404", "gone")
@@ -125,12 +105,7 @@ class LibraryProgressViewModelTest {
         )
         val handle = SavedStateHandle(mapOf("reader_id" to me.userId, "book_id" to book.id))
         vm = LibraryProgressViewModel(handle, sessions, client, shelf) { error("不应下载原件") }
-    }
-
-    @After
-    fun stop() {
-        vm.viewModelScope.cancel()
-        Dispatchers.resetMain()
+            .also(viewModels::track)
     }
 
     private suspend fun open(): ProgressReview {
@@ -146,7 +121,7 @@ class LibraryProgressViewModelTest {
     }
 
     @Test
-    fun `访客可首次上传本账号的进度，重复确认失效`() = runTest(main) {
+    fun `访客可首次上传本账号的进度，重复确认失效`() = runTest {
         val review = open()
         assertTrue(review.canUpload)
         assertTrue(writes.isEmpty())
@@ -159,7 +134,7 @@ class LibraryProgressViewModelTest {
     }
 
     @Test
-    fun `展示后本机或远端变化都中止旧操作，提交时冲突不重试`() = runTest(main) {
+    fun `展示后本机或远端变化都中止旧操作，提交时冲突不重试`() = runTest {
         val initial = open()
         putLocal(local.copy(durChapterPage = 9))
         confirm(ProgressAction.UPLOAD, initial)
@@ -178,19 +153,29 @@ class LibraryProgressViewModelTest {
     }
 
     @Test
-    fun `按服务器位置打开只发阅读请求，原书架和远端都不改写`() = runTest(main) {
+    fun `同一本书原样重新入架后旧确认不能上传进度`() = runTest {
+        val review = open()
+        putLocal(local.copy(entryId = "another"))
+        confirm(ProgressAction.UPLOAD, review)
+        assertTrue(writes.isEmpty())
+        assertEquals(ProgressNotice.CHANGED, state.notice)
+    }
+
+    @Test
+    fun `按服务器位置打开只发阅读请求，原书架和远端都不改写`() = runTest {
         remote = saved(0)
         val review = open()
         confirm(ProgressAction.READ, review)
         val effect = vm.uiEffect.first() as ProgressEffect.Read
-        assertEquals(0, effect.resume.shelf.durChapter)
-        assertNull(effect.resume.anchor)
+        assertEquals(local.entryId, effect.entry.entryId)
+        assertEquals("first", effect.entry.position?.ref)
+        assertNull(effect.entry.position?.anchor)
         assertEquals(1, daos.shelf.getBookByUrl("local")?.durChapter)
         assertTrue(writes.isEmpty())
     }
 
     @Test
-    fun `等待确认时撤权会清空预览并禁止上传`() = runTest(main) {
+    fun `等待确认时撤权会清空预览并禁止上传`() = runTest {
         val review = open()
         revoked = true
         confirm(ProgressAction.UPLOAD, review)
@@ -200,14 +185,14 @@ class LibraryProgressViewModelTest {
     }
 
     @Test
-    fun `等待进度请求期间换号，旧请求即使返回也不能打开书或跨号写入`() = runTest(main) {
+    fun `等待进度请求期间换号，旧请求即使返回也不能打开书或跨号写入`() = runTest {
         val review = open()
         val blocked = CompletableDeferred<Unit>()
         gate = blocked
         vm.dispatch(ProgressIntent.Confirm(ProgressAction.UPLOAD, review))
         advanceUntilIdle()
         assertTrue(state.busy)
-        sessions.currentUser.value = me.copy(userId = 8)
+        sessions.currentUser.value = SignedInUser(8, "other", "", "")
         advanceUntilIdle()
         blocked.complete(Unit)
         advanceUntilIdle()

@@ -59,13 +59,9 @@ Scope 优先使用模块目录名：
 
 ## 版本号
 
-**版本号只在发版时定，不在提交时定**；单个提交不携带版本号。定档判据是「用户视角三问」：升级会不会让老用户出问题 → MAJOR；有没有用户拿得到的新东西 → MINOR；只是把已有东西修对 → PATCH。自上而下问、命中即停，一批改动取最高档。
-
-提交类型是近似而非判据：`fix` 顺带改交互/观感是 MINOR，`feat` 纯内部能力是 PATCH；`BREAKING CHANGE` / `!` 不自动定档——破坏用户的东西才是 MAJOR，只是代码内部契约则落回第 2/3 问。本仓无对外 API，内部破坏不构成 MAJOR。
-
-完整判据、六条边界、`versionCode` 进制（`MAJOR*1_000_000 + MINOR*1_000 + PATCH`）与例外表见 [`docs/versioning-practice.md`](docs/versioning-practice.md)。
-
-**没有自动化**：本仓无 CI、无 release 工具，bump 与打 tag 都由发布者本地手工执行（一个 `build:` 提交 + annotated tag）。
+1. 发布者按[版本判据](docs/versioning-practice.md)为整批改动定档。提交里的 `BREAKING CHANGE` 或 `!` 需要结合用户升级影响判断。
+2. 更新 [APP_VERSION_NAME](module_app/build.gradle.kts) 和 [CHANGELOG](CHANGELOG.md)，发布说明与变更记录保持一致。
+3. 按[开发手册](docs/development.md#1-常用命令)关闭联调开关，执行 `:module_app:verifyRelease`。完成下文的人工验收后，为发布提交创建带注释的 tag。
 
 ## Revert 格式
 

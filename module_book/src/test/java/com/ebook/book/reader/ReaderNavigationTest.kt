@@ -26,6 +26,8 @@ class ReaderNavigationTest {
             reported = reportProgress
         }
 
+        override fun chapterRefreshed(chapterIndex: Int) = Unit
+
         override fun turnNext() {
             next++
         }
@@ -46,6 +48,8 @@ class ReaderNavigationTest {
             position = chapterIndex to pageIndex
             reported = reportProgress
         }
+
+        override fun chapterRefreshed(chapterIndex: Int) = Unit
 
         override fun turnNext() {
             scrolls += true
@@ -134,7 +138,7 @@ class ReaderNavigationTest {
      * 冷启动与重分页走 [ReaderNavigation.converge]：当前模式照常定位并报进度，另一侧只放落点。
      *
      * 另一侧此刻没有渲染，不预热就带着「章号 0、块数 0」的初值躺着——用户一换模式，新容器成形的
-     * 那一帧落点是错的，而 pendingTurnModeSwitch 的换算赶在这一帧之后。让它连进度一起报回来同样
+     * 那一帧落点是错的，而 新容器的换算赶在这一帧之后。让它连进度一起报回来同样
      * 不行：滚屏的屏号是章内块号，与翻页的屏号不是同一个量，会把当前模式刚写的进度盖掉（ADR-0037）。
      */
     @Test

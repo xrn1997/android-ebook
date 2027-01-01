@@ -1,130 +1,259 @@
 package com.ebook.common.store
 
+import com.ebook.common.analyze.local.BookFormat
 import com.ebook.common.analyze.local.BookLocation
 import com.ebook.common.util.treeSize
+import com.ebook.db.entity.ChapterAddress
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.security.MessageDigest
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 
-/**
- * 内容仓库的占用统计，由 [BookStore.storageUsage] 一次遍历得出。
- *
- * 两个量必须成对取（缓存页同一行同时显示它们），所以是一个类型而不是 `Pair`。
- *
- * @param bytes 章文件字节总数，含 `.tmp` 暂存与散落文件——它们确实占着磁盘
- * @param bookCount 书目目录数，不含 `.tmp` 半成品
- */
+/** 字节含暂存文件，册数只统计正式目录。 */
 data class StorageUsage(val bytes: Long, val bookCount: Int)
 
-/**
- * 本地书籍内容仓库（spec §4）：`filesDir/books/<书目录名>/cNNNNN.txt`，一章一个文件。
- *
- * 只收一个 [booksRoot] 目录参数、不碰 `Context`，因此整本书内容基座可在纯 JVM 下测试。
- * 生产环境由 `ContentStoreModule` 传入 `File(context.filesDir, "books")`。
- *
- * **目录名由 [dirName] 从 bookId 派生，不一定等于 bookId**：bookId 即 `book_shelf.note_url`。
- * 本地书是内容 md5（本身就是合法单段名，原样用作目录名，故 `chapter_list.content_ref` 的既有
- * 取值一字不变）；网络书是站点 URL——含路径分隔符，直接当目录名会落成一棵嵌套目录树
- * （`books/https:/host/30/c00000.txt`），于是所有按「`booksRoot` 第一层目录名 = 一本书」工作的
- * 逻辑全部判错：[reconcile] 拿第一层名（`https:`）与在册 note_url 全串比对、永不相等，把**全部
- * 网络书的章缓存**当无主目录删掉（每次启动一次，表现为冷启动必读已缓存的章还要重抓）；
- * [storageUsage] 把所有网络书数成 1 册；[deleteBook] 在一条 URL 的路径是另一条的前缀时连带删除。
- * 派生规则与「为什么不能对所有 bookId 统一取 md5」见 [dirName] 与 ADR-0038；这一映射只在本类
- * 内做一次——调用方一律传 bookId，不得自己拼目录名。
- *
- * **章文件存 UTF-8 重编码的规范化前文本**：无损指文本层（字符不缺），字节层统一 UTF-8，
- * 于是读取侧不必再管源编码。段落之间以单个 LF 分隔，不写缩进（缩进是表现层，见 spec §8）。
- */
+/** 本地书和网络缓存共用同一套文件定位。目录名只在这里从 note_url 派生（ADR-0038）。 */
 class BookStore(private val booksRoot: File) {
+    private val libraryLock = Mutex()
+    private val network = ChapterLoads<List<String>>()
+    private val legacyFiles = ConcurrentHashMap<File, Map<String, File>>()
+    private val activeStaging = ConcurrentHashMap.newKeySet<File>()
 
-    /** content_ref 是自包含的 filesDir 相对路径，读取方拿到即用、不回查书级字段（spec §4） */
+    /** 导入发布文件后仍持锁调用入架。用协程上下文识别这次嵌套调用，跨 IO 调度仍有效。 */
+    private class LibraryChange(val store: BookStore) : AbstractCoroutineContextElement(Key) {
+        companion object Key : CoroutineContext.Key<LibraryChange>
+    }
+
+    suspend fun <T> changeLibrary(block: suspend () -> T): T {
+        if (currentCoroutineContext()[LibraryChange]?.store === this) return block()
+        return libraryLock.withLock { withContext(LibraryChange(this)) { block() } }
+    }
+
     fun chapterRef(bookId: String, index: Int): String =
         "$DIR_NAME/${dirName(bookId)}/${chapterFileName(index)}"
 
+    internal fun cacheKey(location: BookLocation, index: Int, contentRef: String): String =
+        "$DIR_NAME/${dirName(location.bookId)}/${fileName(location, index, contentRef)}"
+
+    /** 换源再切回时，原来的序号可能已指向另一章。网络缓存还需区分书源和正文地址。 */
+    private fun fileName(location: BookLocation, index: Int, contentRef: String): String {
+        val name = chapterFileName(index)
+        if (location.format != BookFormat.NETWORK || contentRef.isEmpty()) return name
+        val identity = "${location.sourceUrl}\u0000$contentRef"
+        val digest = MessageDigest.getInstance("SHA-256").digest(identity.toByteArray()).toHexString()
+        return "${name.removeSuffix(".txt")}-$digest.txt"
+    }
+
+    /** 新入架复用旧目录时，旧版仅有序号的章文件不再有可信归属。升级留在架上的书不受影响。 */
+    internal fun startNetworkEntry(bookId: String) {
+        val dir = File(booksRoot, dirName(bookId))
+        if (dir.isDirectory) File(dir, BY_REF).createNewFile()
+    }
+
+    fun matchesChapterRef(bookId: String, index: Int, ref: String): Boolean =
+        ref.substringBeforeLast('/') == "$DIR_NAME/${dirName(bookId)}" &&
+            asciiDigits(ref.substringAfterLast('/')) == chapterFileName(index)
+
     fun bookDir(location: BookLocation): File = File(booksRoot, dirName(location.bookId))
 
-    fun chapterFile(location: BookLocation, index: Int): File =
-        File(bookDir(location), chapterFileName(index))
+    /** 旧版文件名可能含本地数字。优先使用该章有效的旧引用，再取新名，最后兼容未记录文件名的缓存。 */
+    fun chapterFile(location: BookLocation, index: Int, ref: String = ""): File {
+        val dir = bookDir(location)
+        if (location.format == BookFormat.NETWORK && ref.isNotEmpty()) {
+            val file = File(dir, fileName(location, index, ref))
+            if (file.exists() || !location.allowLegacyCache || File(dir, BY_REF).exists()) return file
+            return legacyChapterFile(dir, index).takeIf { it.isFile } ?: file
+        }
+        return legacyChapterFile(dir, index, ref)
+    }
 
-    fun hasChapter(location: BookLocation, index: Int): Boolean = chapterFile(location, index).exists()
+    private fun legacyChapterFile(dir: File, index: Int, ref: String = ""): File {
+        val name = chapterFileName(index)
+        val canonical = File(dir, name)
+        if (ref.startsWith("$DIR_NAME/${dir.name}/")) {
+            val oldName = ref.substringAfterLast('/')
+            if (oldName != name && asciiDigits(oldName) == name) {
+                File(dir, oldName).takeIf { it.isFile }?.let { return it }
+            }
+        }
+        if (canonical.exists() || !dir.isDirectory) return canonical
+        // 网络书批量查询缓存时，不能每个未下载的章节都遍历整本目录。
+        val aliases = legacyFiles.computeIfAbsent(dir) {
+            it.listFiles().orEmpty().asSequence()
+                .filter { file -> file.name.any { ch -> ch.isDigit() && ch !in '0'..'9' } && file.isFile }
+                .sortedBy { file -> file.name }
+                .associateBy { file -> asciiDigits(file.name) }
+        }
+        return aliases[name]?.takeIf { it.isFile } ?: canonical
+    }
 
-    /** 写一章正文：段落以单个 LF 连接，UTF-8 */
+    fun hasChapter(location: BookLocation, index: Int, contentRef: String = ""): Boolean {
+        val file = chapterFile(location, index, contentRef)
+        return file.isFile && (location.format != BookFormat.NETWORK || file.length() > 0)
+    }
+
+    /** 文件名只用于快速排除缺章。候选仍按单章读取规则核对来源、正文引用和文件长度。 */
+    suspend fun cachedChapterIndices(location: BookLocation, chapters: Sequence<ChapterAddress>): Set<Int> {
+        val names = bookDir(location).list() ?: return emptySet()
+        val context = currentCoroutineContext()
+        val candidates = names.mapNotNullTo(hashSetOf()) { name ->
+            context.ensureActive()
+            if (name.startsWith('c') && name.endsWith(".txt")) {
+                name.substring(1).takeWhile(Char::isDigit).toIntOrNull()
+            } else null
+        }
+        if (candidates.isEmpty()) return emptySet()
+        return buildSet {
+            for ((index, ref) in chapters) {
+                context.ensureActive()
+                if (index in candidates && hasChapter(location, index, ref)) {
+                    add(index)
+                }
+            }
+        }
+    }
+
+    /** 阅读与下载共享抓取。强制刷新保留已有正文，直到新内容完整写入同目录临时文件。 */
+    internal suspend fun loadNetworkChapter(
+        location: BookLocation,
+        index: Int,
+        contentRef: String,
+        forceRefresh: Boolean,
+        fetch: suspend () -> List<String>,
+    ): List<String> {
+        val key = cacheKey(location, index, contentRef)
+        fun cached(): List<String>? {
+            val file = chapterFile(location, index, contentRef)
+            if (!file.isFile || file.length() == 0L) return null
+            return runCatching { readParagraphs(file) }.getOrNull()?.takeIf { it.isNotEmpty() }
+        }
+        return network.load(key, forceRefresh, whileRefreshing = ::cached) { publish ->
+            if (!forceRefresh) cached()?.let { return@load it }
+            val paragraphs = fetch()
+            if (paragraphs.isNotEmpty()) {
+                stageChapter(bookDir(location), key.substringAfterLast('/'), paragraphs.joinToString("\n"), publish)
+            }
+            paragraphs
+        }
+    }
+
     fun writeChapter(location: BookLocation, index: Int, paragraphs: List<String>) {
         writeChapterRaw(bookDir(location), index, paragraphs.joinToString("\n"))
     }
 
-    /** 读一章正文并切回段落；文件不存在返回空表（调用方据此判"内容缺失"而非抛异常） */
-    fun readParagraphs(location: BookLocation, index: Int): List<String> {
-        val file = chapterFile(location, index)
-        if (!file.exists()) return emptyList()
-        return file.readText(Charsets.UTF_8).split('\n').filter { it.isNotEmpty() }
+    /** 补章必须能读出完整的 UTF-8。缺文件或解码失败时抛出，合法空章仍能原样复制。 */
+    fun requireChapter(location: BookLocation, index: Int, ref: String): String =
+        chapterFile(location, index, ref).readBytes().decodeToString(throwOnInvalidSequence = true)
+
+    fun readParagraphs(location: BookLocation, index: Int, ref: String = ""): List<String> {
+        val file = chapterFile(location, index, ref)
+        if (!file.isFile) return emptyList()
+        return readParagraphs(file)
     }
 
-    /** 导入暂存目录：带 `.tmp` 后缀，未改名的目录在对账时一律作废（spec §4 原子提交点） */
+    private fun readParagraphs(file: File) =
+        file.readBytes().decodeToString(throwOnInvalidSequence = true).split('\n').filter { it.isNotEmpty() }
+
     fun beginImport(bookId: String): File =
-        File(booksRoot, "${dirName(bookId)}$TMP_SUFFIX").apply {
-            if (exists()) deleteRecursively()
-            mkdirs()
+        File(booksRoot, "${dirName(bookId)}-${UUID.randomUUID()}$TMP_SUFFIX").also {
+            if (!it.mkdirs()) throw IOException("无法创建书籍暂存目录")
         }
 
-    /** 往暂存目录直接写一章（导入期还没有 BookLocation） */
-    fun writeChapterRaw(dir: File, index: Int, text: String) {
-        val target = File(dir, chapterFileName(index))
-        target.parentFile?.mkdirs()
-        target.writeText(text, Charsets.UTF_8)
+    fun writeChapterRaw(dir: File, index: Int, text: String) = stageChapter(dir, chapterFileName(index), text) { it() }
+
+    private fun stageChapter(dir: File, name: String, text: String, publish: (() -> Unit) -> Unit) {
+        var staging: File? = null
+        publish {
+            dir.mkdirs()
+            staging = File.createTempFile(CHAPTER_TMP_PREFIX, TMP_SUFFIX, dir).also(activeStaging::add)
+        }
+        val temp = staging ?: return
+        try {
+            temp.writeText(text, Charsets.UTF_8)
+            publish {
+                Files.move(temp.toPath(), File(dir, name).toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+            }
+        } finally {
+            activeStaging.remove(temp)
+            temp.delete()
+        }
     }
 
-    /**
-     * 写封面图片到指定目录（spec §4：`books/<bookId>/cover.<ext>`）。
-     *
-     * 导入期 [targetDir] 是暂存目录（`commitImport` 后随目录改名到正式位置）；
-     * 扩展名随源文件（EPUB 封面条目的后缀）变化，没有可拼的固定路径，调用方在 `commitImport`
-     * 之后到 [bookDir] 下取文件名以 `cover.` 开头的那一个。
-     */
     fun writeCover(targetDir: File, ext: String, bytes: ByteArray) {
-        val target = File(targetDir, "cover.$ext")
-        target.parentFile?.mkdirs()
-        target.writeBytes(bytes)
+        File(targetDir, "cover.$ext").writeBytes(bytes)
     }
 
+    /** 调用方已在锁内确认书架没有这个条目。只允许同一文件系统内整目录提交。 */
     fun commitImport(staging: File, bookId: String) {
-        val final = File(booksRoot, dirName(bookId))
-        if (final.exists()) final.deleteRecursively()
-        // renameTo 同分区是原子操作：要么整本可见，要么完全不存在，不会有半本被读到
-        if (!staging.renameTo(final)) {
-            staging.copyRecursively(final, overwrite = true)
-            staging.deleteRecursively()
-        }
+        val target = File(booksRoot, dirName(bookId))
+        if (target.exists() && !target.deleteRecursively()) throw IOException("无法清理上次导入残留")
+        Files.move(staging.toPath(), target.toPath(), ATOMIC_MOVE)
+        legacyFiles.remove(target)
     }
 
     fun abortImport(staging: File) {
         staging.deleteRecursively()
     }
 
+    /**
+     * 仅发布缺少的章。进程中断留下的同内容文件可复用，已有不同内容绝不覆盖。
+     * 数据库回滚时只撤销本次新建的文件，提交成功后取消也不能撤销正文。
+     */
+    suspend fun publishChapters(
+        staging: File,
+        location: BookLocation,
+        indices: List<Int>,
+        commit: suspend () -> Boolean,
+    ): Boolean {
+        val created = mutableListOf<File>()
+        var committed = false
+        try {
+            bookDir(location).mkdirs()
+            for (index in indices) {
+                currentCoroutineContext().ensureActive()
+                val source = File(staging, chapterFileName(index))
+                val target = chapterFile(location, index)
+                if (target.exists()) {
+                    if (!target.isFile || !source.readBytes().contentEquals(target.readBytes())) {
+                        throw IOException("补入的章节与已有正文冲突")
+                    }
+                    continue
+                }
+                Files.move(source.toPath(), target.toPath(), ATOMIC_MOVE)
+                created += target
+            }
+            currentCoroutineContext().ensureActive()
+            return withContext(NonCancellable) {
+                commit().also { committed = it }
+            }
+        } finally {
+            if (!committed) created.forEach { it.delete() }
+        }
+    }
+
+    internal fun invalidateNetwork(bookId: String) {
+        network.invalidate(cacheMarker(bookId))
+    }
+
     fun deleteBook(location: BookLocation) {
-        bookDir(location).deleteRecursively()
+        val directory = bookDir(location)
+        network.invalidate(cacheMarker(location.bookId))
+        legacyFiles.remove(directory)
+        directory.deleteRecursively()
     }
 
-    /**
-     * 删一章正文文件（强制重抓单章用）。
-     *
-     * 与 [deleteBook] 的区别就是这一章与整本书：重下第 N 章只需让第 N 章的缓存失效，
-     * 拿 deleteBook 会把该书其余已缓存章节一并清掉。
-     */
-    fun deleteChapter(location: BookLocation, index: Int) {
-        chapterFile(location, index).delete()
-    }
-
-    /**
-     * 内容仓库占用统计（字节 + 册数），**一次遍历**得到。
-     *
-     * 由本类回答而不是让调用方自行遍历——「一本书一个子目录、章文件怎么命名」是内容仓库的内部知识。
-     * 合成一个查询的理由是纯粹的性能：缓存管理页每次刷新都要这两个数，分成两个方法就会把
-     * 整棵章文件树走两遍（几十本书 × 数千章文件时是能感知的 IO）。
-     *
-     * 口径：[StorageUsage.bytes] 是全部章文件之和，含导入中断的 `.tmp` 暂存与散落文件（它们确实占着磁盘）；
-     * [StorageUsage.bookCount] 只数书目目录——半成品不是一本「看得见的书」，算进去会让缓存页报出
-     * 书架上并不存在的册数。设置页据此**单列一行**呈现，不在该页删书（清理缓存从不碰这里）。
-     */
     fun storageUsage(): StorageUsage {
         var bytes = 0L
         var books = 0
@@ -139,79 +268,52 @@ class BookStore(private val booksRoot: File) {
         return StorageUsage(bytes, books)
     }
 
-    /**
-     * 对账：删除"DB 里已不存在的书"的目录、所有 `.tmp` 残留目录，以及散落在仓库根的文件。
-     *
-     * 存在理由是删书与导入中断都会留下无主文件，而没有对账就没人再发现它们（用户侧表现为
-     * "占了空间却看不见书"）。 loose 文件一并清掉是因为正常路径不会在 `books/` 根下产生文件。
-     *
-     * 入参是 bookId（`note_url`）集合，但**比对发生在 [dirName] 派生出的目录名上**：磁盘上只有
-     * 目录名，拿 bookId 原值去比会让网络书（URL → md5 目录名）永远匹配不上，于是每次启动都把
-     * 全部网络书章缓存当无主目录删光——派生规则收在一处，这条就不会再错。
-     */
-    fun reconcile(liveBookIds: Set<String>) {
-        val liveDirs = liveBookIds.mapTo(mutableSetOf()) { dirName(it) }
-        booksRoot.listFiles()?.forEach { entry ->
-            when {
-                entry.isDirectory && entry.name.endsWith(TMP_SUFFIX) -> entry.deleteRecursively()
-                entry.isDirectory && entry.name !in liveDirs -> entry.deleteRecursively()
-                entry.isFile -> entry.delete()
+    /** 快照只筛选候选。删除前在导入共用的锁内复查，避开正在写的暂存目录、刚提交的书和在写临时章文件。 */
+    suspend fun reconcile(liveBookIds: suspend () -> Collection<String>) {
+        suspend fun liveDirs() = liveBookIds().mapTo(hashSetOf()) { dirName(it) }
+        val snapshot = liveDirs()
+        val entries = booksRoot.listFiles().orEmpty()
+        val candidates = entries.filter { it.name !in snapshot }
+        val orphanTemps = entries
+            .filter { it.isDirectory && it.name in snapshot }
+            .flatMap { dir ->
+                dir.listFiles().orEmpty().filter { it.isFile && it.isChapterTemp() && it !in activeStaging }
             }
+        if (candidates.isEmpty() && orphanTemps.isEmpty()) return
+        changeLibrary {
+            val confirmed = liveDirs()
+            candidates.filterNot { it.name in confirmed }.forEach {
+                network.invalidate("/${it.name}/")
+                legacyFiles.remove(it)
+                it.deleteRecursively()
+            }
+            orphanTemps.filter { it !in activeStaging }.forEach { it.delete() }
         }
     }
 
+    private fun File.isChapterTemp(): Boolean =
+        name.startsWith(CHAPTER_TMP_PREFIX) && name.endsWith(TMP_SUFFIX)
+
     companion object {
-        /** 仓库目录名，同时是 content_ref 的首段 */
         const val DIR_NAME = "books"
+        private const val BY_REF = ".by-ref"
+        private const val CHAPTER_TMP_PREFIX = ".chapter-"
         private const val TMP_SUFFIX = ".tmp"
+        private const val ILLEGAL_DIR_CHARS = "/\\:*?\"<>|\u0000"
 
-        /**
-         * 不能出现在单段目录名里的字符：路径分隔符（各平台）+ Windows 保留字符。
-         *
-         * 带上 Windows 那一组是为了让判据**与宿主无关**：同一个 note_url 在设备与在开发机
-         * 的单测里必须派生出同一个目录名，否则单测绿的形态和真机跑的形态不是一回事
-         * （实测过：`https:` 在 Windows 上根本不是合法目录名，mkdirs 静默失败）。
-         */
-        private const val ILLEGAL_DIR_CHARS = "/\\:*?\"<>|"
+        fun chapterFileName(index: Int): String = "c${index.toString().padStart(5, '0')}.txt"
 
-        /** 序号零填充到 5 位，保证字典序等于数值序；上限 99999 章足够 */
-        fun chapterFileName(index: Int): String = "c%05d.txt".format(index)
+        private fun asciiDigits(name: String): String = buildString {
+            name.forEach { append(it.digitToIntOrNull()?.digitToChar() ?: it) }
+        }
 
-        /**
-         * bookId → 书目录名：本类唯一的命名出口，读写两侧都必须经它（各拼一次就会漂移成
-         * 「写完永远读不到」）。判据是「bookId 本身能不能当一个合法的单段目录名」：能就原样用，
-         * 不能就取 md5。
-         *
-         * **为什么不干脆对所有 bookId 取 md5**（只留一种命名更好讲）：本地书的
-         * `chapter_list.content_ref` 存的正是 `books/<目录名>/cNNNNN.txt`，而该列是自然键——
-         * 目录名一变，既有行全部指向不存在的文件，得配一次 DB 迁移；导入补章又按 `content_ref`
-         * 判重、新章索引取 `max+1`，同一本书混用两种形状的 ref 还会撞键。本地书的 note_url
-         * 本来就是内容 md5（合法单段名），原样用即恒等映射，一行都不用迁。
-         *
-         * **为什么用 md5 而不是把非法字符替换掉**：替换会撞——`https://x/a/b` 与 `https://x/a_b`
-         * 替换后同名，两本书共用一个目录就是串书。md5 与仓内 `LibraryDiskCache` 对 sourceUrl
-         * 取 md5 当文件名的做法同构。代价是目录名不可读，排查时先算一次 md5。
-         */
-        private fun dirName(bookId: String): String =
-            if (bookId.any { it in ILLEGAL_DIR_CHARS }) md5Hex(bookId) else bookId
+        private fun dirName(bookId: String): String = when {
+            bookId.isBlank() || bookId == "." || bookId == ".." ||
+                bookId.endsWith(TMP_SUFFIX) || bookId.any { it in ILLEGAL_DIR_CHARS } ->
+                MessageDigest.getInstance("MD5").digest(bookId.toByteArray()).toHexString()
+            else -> bookId
+        }
 
-        private fun md5Hex(key: String): String =
-            MessageDigest.getInstance("MD5").digest(key.toByteArray())
-                .joinToString("") { "%02x".format(it) }
-
-        /**
-         * 缓存失效用的书级片段：`content_ref` 形如 `books/<目录名>/cNNNNN.txt`，
-         * 按 `/<目录名>/` 剔除即覆盖一本书的全部条目。目录名经 [dirName] 派生——拿 bookId
-         * 原值拼这个片段的话，网络书（URL → md5）永远匹配不上，「删书/强刷后失效缓存」对
-         * 网络书全部空转。
-         *
-         * 只有正文缓存 [ChapterContentCache] 用它——该缓存的键由 `BookRepository.loadChapter`
-         * 统一取 `chapterRef(noteUrl, index)`，本地书与网络书都是上面这个形状，故按书剔除两者都命中。
-         *
-         * **排版缓存不要照搬这条规则**：`ChapterLayoutCache` 的键取自 `chapter_list.content_ref`，
-         * 网络书那一列存的是章节 URL，不含 `/<目录名>/` 片段，按书剔除对网络书永远匹配不上
-         * （而「强制刷新缓存」恰恰只发生在网络书上）。它的失效改由键内的内容指纹承担。
-         */
         fun cacheMarker(bookId: String): String = "/${dirName(bookId)}/"
     }
 }

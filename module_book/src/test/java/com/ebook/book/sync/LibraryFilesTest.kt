@@ -1,5 +1,7 @@
 package com.ebook.book.sync
 
+import com.ebook.book.importer.UnsupportedDocument
+import com.ebook.book.importer.documentName
 import com.ebook.common.analyze.local.EpubSizeLimitException
 import com.ebook.common.domain.FileNameMetadata
 import com.ebook.common.domain.ParsedBookMeta
@@ -16,7 +18,7 @@ import org.junit.Test
 class LibraryFilesTest {
     @Test
     fun `恢复文件名保留标题与作者供本地判重使用`() {
-        val name = documentName("《云山》 作者：张三", "txt")
+        val name = documentName("《云山》 作者:张三", "txt")
         assertEquals(FileNameMetadata.Parsed("云山", "张三"), FileNameMetadata.parse(name))
     }
 

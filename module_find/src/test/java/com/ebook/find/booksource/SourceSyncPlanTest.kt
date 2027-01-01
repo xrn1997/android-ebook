@@ -7,13 +7,18 @@ import com.ebook.api.entity.ContentRule
 import com.ebook.api.entity.SearchRule
 import com.ebook.api.entity.SourceFormat
 import com.ebook.api.library.LibrarySource
-import com.ebook.api.library.LibrarySync
+import com.ebook.api.library.LibraryRevisions
 import com.ebook.api.library.MockLibrarySync
 import com.ebook.api.utils.CoroutineAdapter.ApiException
+import com.ebook.api.utils.MockAssets
 import com.ebook.api.utils.NetworkModule
 import com.ebook.common.ui.preview.sampleScriptSource
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -32,9 +37,9 @@ class SourceSyncPlanTest {
     private val local = FakeBookSourceManager()
     private val remote by lazy {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        MockLibrarySync(context, NetworkModule.providesNetworkJson(), NetworkModule.providesTestAssetManager(context))
+        MockLibrarySync(context, MockAssets(context, NetworkModule.providesNetworkJson()))
     }
-    private val plan by lazy { SourceSyncPlan(local, local, SourceImportPlan(local, local, local), remote) }
+    private val plan by lazy { SourceSyncPlan(local, local, SourceImportPlan(local, local), remote) }
 
     private val native = BookSourceRule(
         name = "甲站", url = "https://source.example",
@@ -54,7 +59,7 @@ class SourceSyncPlanTest {
         assertEquals(tags.drop(1), selected.tags)
 
         val requests = mutableListOf<String>()
-        val racing = object : LibrarySync by remote {
+        val racing = object : LibraryRevisions by remote {
             override suspend fun saveSource(
                 name: String, tag: String, dialect: String, ruleJson: String, baseRevision: Long, baseSourceId: Long,
             ): LibrarySource {
@@ -66,7 +71,7 @@ class SourceSyncPlanTest {
                 return remote.saveSource(name, tag, dialect, ruleJson, baseRevision, baseSourceId)
             }
         }
-        val batch = SourceSyncPlan(local, local, SourceImportPlan(local, local, local), racing)
+        val batch = SourceSyncPlan(local, local, SourceImportPlan(local, local), racing)
         val progress = mutableListOf<Int>()
         val first = batch.uploadMissing(selected, { true }) { progress.add(it) }
         assertEquals(tags.drop(1), requests)
@@ -118,7 +123,7 @@ class SourceSyncPlanTest {
     @Test
     fun `脚本上传保留原文与未知字段，下载先展示警告再落库，往返后相同内容不升版`() = runTest {
         val script = sampleScriptSource()
-        val raw = script.rawJson.replace("\"enabled\": true", "\"enabled\": true, \"custom\": \"@js:1+2\"")
+        val raw = script.rawJson.replace("\"enabled\": true", "\"enabled\": true, \"custom\": \"\\u003cjs\\u003e1+2\\u003c/js\\u003e\"")
         local.addScriptSource(raw).getOrThrow()
         val upload = plan.prepareUpload(script.url, null) as SourceChange.Upload
         assertEquals(0L, upload.revision)
@@ -129,7 +134,7 @@ class SourceSyncPlanTest {
         assertEquals("legado", selection.dialect)
         assertEquals(raw, remote.source(selection.id).ruleJson)
         val other = FakeBookSourceManager()
-        val restore = SourceSyncPlan(other, other, SourceImportPlan(other, other, other), remote)
+        val restore = SourceSyncPlan(other, other, SourceImportPlan(other, other), remote)
         val download = restore.prepareDownload(selection) as SourceChange.Download
         assertTrue(other.scriptRawSources().isEmpty())
         assertTrue(ScriptWarning.HAS_EXECUTABLE_CODE in download.preview.scriptWarnings)
@@ -157,6 +162,67 @@ class SourceSyncPlanTest {
         assertEquals(SourceFormat.NATIVE, confirmed.preview.overwriteFormat)
         assertTrue(plan.restore(confirmed))
         assertFalse(local.rules().single().enabled)
+    }
+
+    @Test
+    fun `预览后仅停用脚本源也必须保留本机状态，重新预览后可确认`() = runTest {
+        val old = sampleScriptSource(url = native.url)
+        local.addScriptSource(old.rawJson).getOrThrow()
+        val raw = old.rawJson.replace(old.name, "云端修订")
+        val selection = remote.saveSource("云端修订", old.url, "legado", raw, 0)
+        val download = plan.prepareDownload(selection) as SourceChange.Download
+        local.setEnabled(old.url, false)
+        assertFalse(local.observeSources().first().single().rule.enabled)
+
+        assertFalse(plan.restore(download))
+        assertEquals(old.rawJson, local.scriptRawSources()[old.url])
+        assertFalse(local.observeSources().first().single().rule.enabled)
+        assertTrue(plan.restore(plan.prepareDownload(selection) as SourceChange.Download))
+        assertEquals(raw, local.scriptRawSources()[old.url])
+    }
+
+    @Test
+    fun `确认时已有同址写入在途，旧下载不能在它提交后覆盖`() = runTest {
+        val selection = remote.saveSource(native.name, native.url, "android", local.exportToJson(native), 0)
+        val download = plan.prepareDownload(selection) as SourceChange.Download
+        val newer = native.copy(name = "设备上的新规则")
+        val pending = whileSaving(newer) {
+            async(start = CoroutineStart.UNDISPATCHED) { plan.restore(download) }
+        }
+        assertFalse(pending.await())
+        assertEquals(newer, local.rules().single())
+    }
+
+    @Test
+    fun `排队等待同址写入时换号，即使本机规则没有变化也要取消下载`() = runTest {
+        val localRule = native.copy(name = "本机版本")
+        local.addSource(localRule).getOrThrow()
+        val selection = remote.saveSource(native.name, native.url, "android", local.exportToJson(native), 0)
+        val download = plan.prepareDownload(selection) as SourceChange.Download
+        var owned = true
+        val pending = whileSaving(localRule) {
+            async(start = CoroutineStart.UNDISPATCHED) { plan.restore(download) { owned } }
+                .also { owned = false }
+        }
+        assertTrue(runCatching { pending.await() }.exceptionOrNull() is CancellationException)
+        assertEquals(localRule, local.rules().single())
+    }
+
+    /** 让另一个写入停在提交前，待下载确认已发起再放行。 */
+    private suspend fun <T> whileSaving(rule: BookSourceRule, confirm: () -> T): T = coroutineScope {
+        val writing = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        local.beforeNextWrite = {
+            writing.complete(Unit)
+            release.await()
+        }
+        launch { local.addSource(rule).getOrThrow() }
+        writing.await()
+        try {
+            confirm()
+        } finally {
+            release.complete(Unit)
+        }
     }
 
     @Test
@@ -230,10 +296,10 @@ class SourceSyncPlanTest {
         val change = plan.prepareRevision(head, 1) as SourceChange.Revision
 
         var reads = 0
-        val switched = object : LibrarySync by remote {
+        val switched = object : LibraryRevisions by remote {
             override suspend fun source(id: Long): LibrarySource = remote.source(id).also { reads++ }
         }
-        val session = SourceSyncPlan(local, local, SourceImportPlan(local, local, local), switched)
+        val session = SourceSyncPlan(local, local, SourceImportPlan(local, local), switched)
         val cancelled = runCatching { session.publishRevision(change) { reads == 0 } }.exceptionOrNull()
         assertTrue(cancelled is CancellationException)
         assertEquals(1, reads)
@@ -251,7 +317,7 @@ class SourceSyncPlanTest {
         val head = remote.saveSource(second.name, native.url, "android", local.exportToJson(second), 1, first.id)
         val change = plan.prepareRevision(head, 1) as SourceChange.Revision
         var writes = 0
-        val racing = object : LibrarySync by remote {
+        val racing = object : LibraryRevisions by remote {
             override suspend fun saveSource(
                 name: String, tag: String, dialect: String, ruleJson: String, baseRevision: Long, baseSourceId: Long,
             ): LibrarySource {
@@ -263,7 +329,7 @@ class SourceSyncPlanTest {
                 return remote.saveSource(name, tag, dialect, ruleJson, baseRevision, baseSourceId)
             }
         }
-        val action = SourceSyncPlan(local, local, SourceImportPlan(local, local, local), racing)
+        val action = SourceSyncPlan(local, local, SourceImportPlan(local, local), racing)
         val conflict = runCatching { action.publishRevision(change) { true } }.exceptionOrNull() as ApiException
         assertEquals("A0409", conflict.code)
         assertEquals(1, writes)

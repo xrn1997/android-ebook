@@ -1,5 +1,6 @@
 package com.ebook.login.mvvm.viewmodel
 
+import androidx.annotation.StringRes
 import androidx.lifecycle.viewModelScope
 import com.ebook.common.util.reportFailure
 import com.ebook.login.R
@@ -38,29 +39,16 @@ sealed interface RegisterEffect : UiEffect {
     data object Finish : RegisterEffect
 }
 
-/**
- * 注册 ViewModel：三步注册
- * （按邮箱发码 → register(邮箱+验证码+密码) → 用户主动登录）。
- *
- * 注册即激活但不发 token，因此注册成功不保存会话、直接引导去登录页。
- */
+/** 注册成功后由用户主动登录。 */
 @HiltViewModel
 class RegisterViewModel @Inject constructor(
     private val userRepository: UserRepository,
 ) : MviViewModel<RegisterState, RegisterIntent, RegisterEffect>(RegisterState()) {
 
-    /** 发码倒计时的共享实现（60 秒频控口径见 [CodeResendCountdown]） */
-    private val codeResendCountdown = CodeResendCountdown()
-
-    init {
-        viewModelScope.launch {
-            codeResendCountdown.seconds.collect { sec ->
-                setState { copy(codeCountdown = sec) }
-            }
-        }
-    }
+    private val countdown = CodeResendCountdown { seconds -> setState { copy(codeCountdown = seconds) } }
 
     override fun handleIntent(intent: RegisterIntent) {
+        if (currentState.overlay == Overlay.Loading) return
         when (intent) {
             is RegisterIntent.SendCode -> sendCode(intent.email)
             is RegisterIntent.Register ->
@@ -68,78 +56,41 @@ class RegisterViewModel @Inject constructor(
         }
     }
 
-    /**
-     * 发送注册验证码（注册专用发码端点，与忘记密码发码分离）。
-     * 仅在请求成功后启动倒计时：失败（邮箱为空/网络错误等）不锁按钮，用户可立即重试。
-     */
     private fun sendCode(email: String) {
-        if (email.isEmpty()) {
-            sendEffect(RegisterEffect.ShowToast(UiText.Res(R.string.email_empty)))
-            return
-        }
-        viewModelScope.launch {
-            setState { copy(overlay = Overlay.Loading) }
-            try {
-                val result = userRepository.sendRegisterCode(email)
-                result.onSuccess {
-                    sendEffect(RegisterEffect.ShowToast(UiText.Res(R.string.code_sent)))
-                    startResendCountdown()
-                }.onFailure { exception ->
-                    reportFailure(TAG, exception) { msg ->
-                        sendEffect(RegisterEffect.ShowToast(UiText.Raw(msg)))
-                    }
-                }
-            } finally {
-                setState { copy(overlay = Overlay.None) }
-            }
+        if (currentState.codeCountdown > 0) return
+        if (email.isBlank()) return toast(R.string.email_empty)
+        submit({ userRepository.sendRegisterCode(email.trim()) }) {
+            countdown.start(viewModelScope)
+            toast(R.string.code_sent)
         }
     }
 
-    /**
-     * 启动 60 秒重发倒计时（秒级递减，归零后按钮恢复可点）。
-     * 倒计时驻留 ViewModel 而非 Compose 局部状态：配置变更（旋转）不丢倒计时进度。
-     */
-    private fun startResendCountdown() = codeResendCountdown.start(viewModelScope)
-
-    /**
-     * 注册：邮箱 + 验证码 + 密码。
-     *
-     * 客户端只做完整性校验（非空/6 位/两次一致），邮箱格式与验证码正确性
-     * 交给服务端业务码；成功后跳登录页并预填邮箱（注册不发 token，需主动登录）。
-     */
     private fun register(email: String, code: String, firstPwd: String, secondPwd: String) {
-        if (email.isEmpty()) { //邮箱为空
-            sendEffect(RegisterEffect.ShowToast(UiText.Res(R.string.email_empty)))
-            return
+        if (email.isBlank()) return toast(R.string.email_empty)
+        if (code.trim().length != 6) return toast(R.string.verify_code_invalid)
+        if (firstPwd.isEmpty() || secondPwd.isEmpty()) return toast(R.string.pwd_incomplete)
+        if (firstPwd != secondPwd) return toast(R.string.pwd_mismatch)
+        val address = email.trim()
+        submit({ userRepository.register(address, code.trim(), firstPwd) }) {
+            toast(R.string.register_success)
+            sendEffect(RegisterEffect.NavigateToLogin(address))
+            sendEffect(RegisterEffect.Finish)
         }
-        if (code.trim().length != 6) { //验证码应为 6 位
-            sendEffect(RegisterEffect.ShowToast(UiText.Res(R.string.verify_code_invalid)))
-            return
-        }
-        if (firstPwd.isEmpty() || secondPwd.isEmpty()) {
-            sendEffect(RegisterEffect.ShowToast(UiText.Res(R.string.pwd_incomplete)))
-            return
-        }
-        if (firstPwd != secondPwd) { //两次密码不一致
-            sendEffect(RegisterEffect.ShowToast(UiText.Res(R.string.pwd_mismatch)))
-            return
-        }
+    }
+
+    private fun submit(request: suspend () -> Result<Unit>, success: () -> Unit) {
+        setState { copy(overlay = Overlay.Loading) }
         viewModelScope.launch {
-            setState { copy(overlay = Overlay.Loading) }
             try {
-                val result = userRepository.register(email, code.trim(), firstPwd)
-                result.onSuccess {
-                    sendEffect(RegisterEffect.ShowToast(UiText.Res(R.string.register_success)))
-                    sendEffect(RegisterEffect.NavigateToLogin(email))
-                    sendEffect(RegisterEffect.Finish)
-                }.onFailure { exception ->
-                    reportFailure(TAG, exception) { msg ->
-                        sendEffect(RegisterEffect.ShowToast(UiText.Raw(msg)))
-                    }
+                request().onSuccess { success() }.onFailure { error ->
+                    reportFailure(TAG, error) { sendEffect(RegisterEffect.ShowToast(UiText.Raw(it))) }
                 }
             } finally {
                 setState { copy(overlay = Overlay.None) }
             }
         }
     }
+
+    private fun toast(@StringRes text: Int) =
+        sendEffect(RegisterEffect.ShowToast(UiText.Res(text)))
 }

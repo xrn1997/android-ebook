@@ -1,13 +1,15 @@
 package com.ebook.me.library
 
+import kotlinx.coroutines.Dispatchers
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
 /**
- * 在 IO 线程执行。下载和完整性校验由 LibrarySync.archive 完成，成功后才允许截断目标文档。
+ * 在 IO 线程执行。下载和完整性校验由 LibraryExport.archive 完成，成功后才允许截断目标文档。
  * 每次导出独占一份私有副本，写入失败、任务取消也要清理。
  */
 internal suspend fun writeLibraryArchive(
@@ -15,7 +17,9 @@ internal suspend fun writeLibraryArchive(
     archive: suspend (File) -> Unit,
     openDestination: () -> OutputStream?,
 ) {
-    val file = File.createTempFile("library-backup-", ".zip", cache)
+    val file = withContext(Dispatchers.IO) {
+        File.createTempFile("library-backup-", ".zip", cache)
+    }
     try {
         archive(file)
         currentCoroutineContext().ensureActive()

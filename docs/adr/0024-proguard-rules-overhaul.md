@@ -1,6 +1,6 @@
 # 混淆规则体系重构：双态文件拆分 + EncodingInterceptor 去反射
 
-Status: accepted
+Status: superseded by 0071
 
 全仓 9 份 `proguard-rules.pro` 从未生效（所有模块 release `isMinifyEnabled = false`），内容存在机制错误（功能模块用 `proguardFiles` 在集成态不生效）、死规则（EventBus/`sqlcipher`/`rx.**` 等无对应依赖的 dontwarn）、重复规则（6 份手写 androidx `@Keep` 块与 AAR 自带规则重复）三类问题。决定遵循 Android 标准约定做双态文件拆分，同时将 `EncodingInterceptor` 从反射 OkHttp 私有字段改为公开 API，消除混淆下必崩的反射依赖。
 

@@ -1,10 +1,8 @@
 package com.ebook.db.entity
 
-import android.os.Parcelable
 import androidx.room3.ColumnInfo
 import androidx.room3.Entity
 import androidx.room3.Index
-import kotlinx.parcelize.Parcelize
 
 /**
  * 作品分组关联行（spec §3 §9.2）：把"一个来源条目"与"一个评论桶键"绑起来。
@@ -17,7 +15,6 @@ import kotlinx.parcelize.Parcelize
  * 只用它）。"恰好一行"SQLite 与 Room 都表达不了（无部分唯一索引），由调用方在
  * `withWriteTransaction` 内保证。
  */
-@Parcelize
 @Entity(
     tableName = "book_group",
     primaryKeys = ["comment_key", "note_url"],
@@ -33,4 +30,4 @@ data class BookGroupEntity(
     /** 写评论时使用的键所在行 */
     @ColumnInfo(name = "is_primary")
     var isPrimary: Boolean = false,
-) : Parcelable
+)

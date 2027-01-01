@@ -13,7 +13,6 @@ import com.ebook.db.dao.BookShelfDao
 import com.ebook.db.dao.BookSourceDao
 import com.ebook.db.dao.ChapterListDao
 import com.ebook.db.dao.DownloadChapterDao
-import com.ebook.db.dao.PausedBookDao
 import com.ebook.db.dao.SearchHistoryDao
 import dagger.Module
 import dagger.Provides
@@ -26,13 +25,7 @@ import javax.inject.Singleton
 @InstallIn(SingletonComponent::class)
 object DatabaseModule {
 
-    /**
-     * v1 → v2：download_chapter 新增强制刷新标记列。
-     *
-     * 选用显式 ALTER TABLE 而非破坏性迁移：开发期库里也有真实验证成本（书架/
-     * 已缓存正文），旧行补默认值 0 后普通任务语义不变；若后续进入稳定期带数据
-     * 上线，迁移链必须继续逐版追加，不得改为清库。
-     */
+    /** 保留现有任务，存量行按普通下载处理。 */
     private val MIGRATION_1_2 = object : Migration(1, 2) {
         override suspend fun migrate(connection: SQLiteConnection) {
             connection.execSQL(
@@ -41,19 +34,7 @@ object DatabaseModule {
         }
     }
 
-    /**
-     * v2 → v3（M1a，spec §5）：本地书正文从 `book_content` 迁到应用私有目录的章文件。
-     *
-     * 做四件事：建 `book_group`、给 `book_shelf` 补本地来源所需列、把 `chapter_list` 主键列
-     * 改名成通用内容定位符、**直接删除全部本地书数据**。
-     *
-     * 删而不迁移是刻意的：本地书的索引与正文都可再生（重新导入即得），而旧正文是**被清洗过**
-     * 的——旧实现删光了行内空格并把全角缩进写进正文，把它搬进章文件等于将损毁固化成新基座。
-     * 判据见 spec §2 决定 9（可再生则不背兼容）。
-     *
-     * `book_content` 表与 `chapter_list.has_cache` 本次都不删：网络书正文要到 M1b 才出 DB，
-     * M1a 期间它们仍是网络书的缓存事实源与"已缓存"徽章依据，v4 一并收掉。
-     */
+    /** 旧本地正文已丢失原始空白，需重新导入。网络缓存到 v4 再清理。 */
     private val MIGRATION_2_3 = object : Migration(2, 3) {
         override suspend fun migrate(connection: SQLiteConnection) {
             connection.execSQL(
@@ -77,12 +58,7 @@ object DatabaseModule {
         }
     }
 
-    /**
-     * v3 → v4（M1b，spec §5）：网络书正文从 `book_content` 迁到章文件。
-     *
-     * 做两件事：删 `book_content` 表、删 `chapter_list.has_cache` 列。
-     * 缓存存在性改由 BookStore 章文件存在性判定，不再需要数据库标记。
-     */
+    /** 清除失效的网络缓存，后续按章下载到文件。 */
     private val MIGRATION_3_4 = object : Migration(3, 4) {
         override suspend fun migrate(connection: SQLiteConnection) {
             connection.execSQL("DROP TABLE IF EXISTS book_content")
@@ -90,23 +66,7 @@ object DatabaseModule {
         }
     }
 
-    /**
-     * v4 → v5（ADR-0016 多书源共存）：新增 `book_source` 表，把书源从编译期 assets 配置升级成运行时可管理数据。
-     *
-     * 只有 CREATE TABLE、无破坏性变更：老用户升级后书架/章节/下载队列等数据完全保留。
-     * 业务表里既有的 `tag` 值本就是那唯一书源的 URL，而这张表建成即空、**且此后不会有任何代码往里灌数据**
-     * （书源一律由用户自行导入，应用不随包携带任何书源）——因此升级后这些 `tag` 暂时指向不存在的行，
-     * 按既有语义显示「书源已失效」，由用户导入该书源后恢复。
-     * 所以本迁移不去读 assets 自行灌数据（如今 assets 里也没有书源清单了）：`lib_ebook_db` 依赖不到
-     * 书源规则模型（`BookSourceRule` 在 `lib_ebook_api`），在迁移里硬编码站点与规则等于把业务配置抄进 schema 层。
-     *
-     * **刻意不写 DEFAULT**（与 MIGRATION_2_3 建 `book_group` 同写法）：实体没有声明任何
-     * `@ColumnInfo(defaultValue = ...)`，Room 为全新安装生成的建表语句也就不带 DEFAULT，而 Room 的
-     * schema 校验只比对实体声明过的东西——这里多写一份实体没有的默认值，覆盖安装得到的库与全新安装的
-     * 库结构就会漂移，且这种漂移 Room 查不出来。漂移的实际后果不是崩溃而是行为分叉：同一条漏列的裸
-     * INSERT 在一侧成功、在另一侧违约束失败（或静默落 `added_at = 0`、在页面上显示成 1970 年），
-     * 两种装机形态各走一套规则。DAO 一律整列绑定写入，本来也不需要数据库侧补默认值。
-     */
+    /** 只建空表，保留旧书的 tag 供重新导入书源后恢复关联。列默认值与 Room 建表保持一致。 */
     private val MIGRATION_4_5 = object : Migration(4, 5) {
         override suspend fun migrate(connection: SQLiteConnection) {
             connection.execSQL(
@@ -127,61 +87,23 @@ object DatabaseModule {
         }
     }
 
-    /**
-     * v5 → v6（ADR-0029 脚本书源双格式共存）：`book_source` 增加判别列 `format`，
-     * 让原生规则书源与脚本书源在同一张表里并存、按出身各走各的求值路径。
-     *
-     * 只有一个 ALTER TABLE ADD COLUMN，无破坏性变更，且**必须带 DEFAULT**：SQLite 给存量行补列时取的就是
-     * 这个默认值，v5 时代的表里只可能有原生规则书源，故存量行零感知地全部落成 `native`，不需要额外的回填语句。
-     *
-     * 与 [MIGRATION_4_5] 那次「实体没有 defaultValue、所以刻意不写 DEFAULT」的写法相反，本次实体声明了
-     * `@ColumnInfo(defaultValue = "native")`，Room 为全新安装生成的建表语句于是也带 `DEFAULT 'native'`——
-     * 这里的 SQL 必须与实体声明一致，否则覆盖安装与全新安装两份库结构漂移（Room 查不出来），
-     * 裸写漏列的 INSERT 在两侧一成一败，同一个功能长出两套行为。
-     */
+    /** v5 的书源均为原生格式，存量行与新库使用同一默认值。 */
     private val MIGRATION_5_6 = object : Migration(5, 6) {
         override suspend fun migrate(connection: SQLiteConnection) {
             connection.execSQL("ALTER TABLE book_source ADD COLUMN format TEXT NOT NULL DEFAULT 'native'")
         }
     }
 
-    /**
-     * v6 → v7：应用不再随包携带任何书源，`book_source` 去掉 `is_user_imported` 列。
-     *
-     * 两条语句，顺序不可颠倒：
-     * 1. 先按该列清掉内置行——`is_user_imported = 0` 只可能由内置源种下（首启灌库，或用户以同 URL
-     *    覆盖过它）；列一删就再也分不出来这些行了；
-     * 2. 再删列，删除保护随之整体下线。
-     *
-     * `DROP COLUMN` 可用：本仓 `MIGRATION_3_4` 已在用（`chapter_list DROP COLUMN has_cache`），
-     * 且数据库由 `BundledSQLiteDriver` 承接，DDL 能力取决于随包 SQLite 而非设备系统版本——
-     * `sqlite-bundled` 2.7.0 携带的是 SQLite 3.50.1，高于该语法所需的 3.35；
-     * `is_user_imported` 是普通列（非主键、无索引），不触及 `DROP COLUMN` 的限制。
-     *
-     * 后果：装过开发包的设备上，原本绑定该内置源的书升级后按既有语义显示「书源已失效」。
-     * 这正是本迁移的目的（该源本就不该随包下发），不是回归。发布基线 `master` 从未有过本表
-     * （其 `AppDatabase` 是 v2），正式用户的升级路径由 [MIGRATION_4_5] 建出一张空表，不受本迁移影响。
-     *
-     * 声明为 `internal` 而非 `private`：让同模块测试（`BookSourceMigration6To7Test`）能引用它，并把
-     * `migrate(connection)` 直接驱动在**生产同款**的 bundled 引擎上——语句的顺序、条件与效果因此有
-     * 回归覆盖（测试自己开 bundled 连接造出 v6 形态的表，走的就是本模块 `provideAppDatabase` 同一驱动）。
-     * 「覆盖安装后 Room 认出 v7 结构并正常打开」仍归人工装机验证：那要接 Room 侧的建库链，测试不碰。
-     */
-    internal val MIGRATION_6_7 = object : Migration(6, 7) {
+    /** 先区分并删除内置源，再移除归属列。 */
+    private val MIGRATION_6_7 = object : Migration(6, 7) {
         override suspend fun migrate(connection: SQLiteConnection) {
             connection.execSQL("DELETE FROM book_source WHERE is_user_imported = 0")
             connection.execSQL("ALTER TABLE book_source DROP COLUMN is_user_imported")
         }
     }
 
-    /**
-     * v7 → v8：新增按书暂停标记表 `paused_book`（见 ADR-0036）。
-     *
-     * 建表语句与 Room 导出的 createSql 同字（`AppDatabaseSchemaTest` 从生成物侧钉住
-     * 「v8 相对 v7 只多这张表」）。纯新增表，无数据搬运、无顺序依赖；旧行为不变——
-     * 表初始为空，升级后没有任何书处于暂停态。
-     */
-    internal val MIGRATION_7_8 = object : Migration(7, 8) {
+    /** 新增按书暂停标记表。升级时表为空，已有任务继续下载（ADR-0036）。 */
+    private val MIGRATION_7_8 = object : Migration(7, 8) {
         override suspend fun migrate(connection: SQLiteConnection) {
             connection.execSQL(
                 "CREATE TABLE IF NOT EXISTS `paused_book` (`note_url` TEXT NOT NULL, PRIMARY KEY(`note_url`))"
@@ -190,12 +112,52 @@ object DatabaseModule {
     }
 
     /** 原件和章内位置均不能由旧页号推算，保留 null 直到有真实来源。 */
-    internal val MIGRATION_8_9 = object : Migration(8, 9) {
+    private val MIGRATION_8_9 = object : Migration(8, 9) {
         override suspend fun migrate(connection: SQLiteConnection) {
             connection.execSQL("ALTER TABLE book_shelf ADD COLUMN original_sha256 TEXT")
             connection.execSQL("ALTER TABLE book_shelf ADD COLUMN progress_ref TEXT")
             connection.execSQL("ALTER TABLE book_shelf ADD COLUMN progress_offset INTEGER")
             connection.execSQL("ALTER TABLE book_shelf ADD COLUMN progress_context TEXT")
+        }
+    }
+
+    /** 书架条目区分同键重建，章节与下载的定位符只在书内唯一。下载表保留原有自增 id。 */
+    private val MIGRATION_9_10 = object : Migration(9, 10) {
+        override suspend fun migrate(connection: SQLiteConnection) = with(connection) {
+            execSQL("ALTER TABLE book_shelf ADD COLUMN entry_id TEXT NOT NULL DEFAULT ''")
+            execSQL("UPDATE book_shelf SET entry_id = lower(hex(randomblob(16)))")
+            execSQL(
+                """
+                CREATE TABLE chapter_list_new (
+                    note_url TEXT NOT NULL, dur_chapter_index INTEGER NOT NULL,
+                    content_ref TEXT NOT NULL, dur_chapter_name TEXT NOT NULL, tag TEXT NOT NULL,
+                    PRIMARY KEY(note_url, content_ref)
+                )
+                """.trimIndent()
+            )
+            execSQL(
+                "INSERT INTO chapter_list_new " +
+                    "SELECT note_url, dur_chapter_index, content_ref, dur_chapter_name, tag FROM chapter_list"
+            )
+            execSQL("DROP TABLE chapter_list")
+            execSQL("ALTER TABLE chapter_list_new RENAME TO chapter_list")
+            execSQL("CREATE INDEX idx_chapter_list_book_index ON chapter_list(note_url, dur_chapter_index)")
+            execSQL("DROP INDEX idx_download_chapter_note_url")
+            execSQL("DROP INDEX idx_download_chapter_dur_chapter_url")
+            execSQL("CREATE INDEX idx_download_chapter_book_index ON download_chapter(note_url, dur_chapter_index)")
+            execSQL("CREATE UNIQUE INDEX idx_download_chapter_book_url ON download_chapter(note_url, dur_chapter_url)")
+            // 旧版移除书架条目时可能留下任务。同址重加后旧章不能交给新书下载。
+            execSQL(
+                """
+                DELETE FROM download_chapter WHERE NOT EXISTS (
+                    SELECT 1 FROM book_shelf s JOIN chapter_list c ON c.note_url = s.note_url
+                    WHERE s.note_url = download_chapter.note_url AND s.tag = download_chapter.tag
+                      AND s.tag != 'loc_book' AND c.content_ref = download_chapter.dur_chapter_url
+                      AND c.dur_chapter_index = download_chapter.dur_chapter_index
+                )
+                """.trimIndent()
+            )
+            execSQL("DELETE FROM paused_book WHERE note_url NOT IN (SELECT note_url FROM download_chapter)")
         }
     }
 
@@ -215,6 +177,7 @@ object DatabaseModule {
             MIGRATION_6_7,
             MIGRATION_7_8,
             MIGRATION_8_9,
+            MIGRATION_9_10,
         ).setDriver(BundledSQLiteDriver()).build()
     }
 
@@ -246,9 +209,4 @@ object DatabaseModule {
     @Provides
     @Singleton
     fun provideBookSourceDao(db: AppDatabase): BookSourceDao = db.bookSourceDao()
-
-    /** 按书暂停标记表访问器：由 `module_book` 的 DownloadRepository 消费（取篇跳过/暂停/继续，见 ADR-0036） */
-    @Provides
-    @Singleton
-    fun providePausedBookDao(db: AppDatabase): PausedBookDao = db.pausedBookDao()
 }

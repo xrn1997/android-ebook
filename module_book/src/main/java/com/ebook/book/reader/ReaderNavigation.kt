@@ -16,6 +16,8 @@ interface ReaderTurnController {
      */
     fun setPosition(chapterIndex: Int, pageIndex: Int, reportProgress: Boolean = true)
 
+    fun chapterRefreshed(chapterIndex: Int)
+
     fun turnNext()
 
     fun turnPrev()
@@ -71,6 +73,10 @@ internal class ReaderNavigation(
     fun converge(chapterIndex: Int, pageIndex: Int) {
         activeController()?.setPosition(chapterIndex, pageIndex)
         inactiveController()?.setPosition(chapterIndex, pageIndex, reportProgress = false)
+    }
+
+    fun chapterRefreshed(chapterIndex: Int) {
+        activeController()?.chapterRefreshed(chapterIndex)
     }
 
     fun turnNext() {

@@ -3,10 +3,6 @@ package com.ebook.book.importer
 import com.ebook.common.analyze.local.BookFormat
 import com.ebook.common.analyze.local.BookLocation
 import com.ebook.common.analyze.local.BookSourceFile
-import com.ebook.common.analyze.local.ChapterContent
-import com.ebook.common.analyze.local.ChapterEntry
-import com.ebook.common.analyze.local.ChapterSink
-import com.ebook.common.analyze.local.LocalBookMeta
 import com.ebook.common.analyze.local.SourceReader
 import com.ebook.common.analyze.local.TxtSourceReader
 import com.ebook.common.analyze.source.FakeBookSourceManager
@@ -16,9 +12,6 @@ import com.ebook.common.repository.FakeDaos
 import com.ebook.common.repository.ImmediateTransactionRunner
 import com.ebook.common.store.BookStore
 import com.ebook.common.store.ChapterContentCache
-import com.ebook.db.entity.BookShelfEntity
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -29,19 +22,9 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
+import java.nio.charset.CharacterCodingException
 import java.security.MessageDigest
 
-/**
- * [LocalBookImporter] 的端到端测试（纯 JVM，临时目录 + fake DAO + 立即执行的事务接缝）。
- *
- * 锁住五件事，每一件都对应旧实现的一处缺陷：
- * 1. 一次导入只提交**一个**事务（旧实现逐章 2 次、共 6000 次）；
- * 2. 源文件只被完整读**一遍**（拷贝即哈希，旧实现读三遍）；
- * 3. 同一文件重复导入直接命中、**不重解析也不重复写**；
- * 4. 章文件真的按 `books/<md5>/cNNNNN.txt` 落盘，且索引里的 `content_ref` 与之严格一致
- *    （不一致的症状是"导入成功但翻开空白"）；
- * 5. 解码失败时不留半成品目录。
- */
 class LocalBookImporterTest {
 
     @get:Rule val tmp = TemporaryFolder()
@@ -62,14 +45,11 @@ class LocalBookImporterTest {
         importer = importerWith(TxtSourceReader(store))
     }
 
-    /** 用给定 reader 组一个导入器；失败用例靠它换成一写就抛的假 reader */
     private fun importerWith(reader: SourceReader): LocalBookImporter = LocalBookImporter(
         bookStore = store,
         scratchDir = scratch,
         readers = mapOf(BookFormat.TXT to reader),
         bookShelfDao = daos.shelf,
-        bookInfoDao = daos.info,
-        chapterListDao = daos.chapter,
         bookShelfRepository = BookRepository(
             daos.shelf, daos.info, daos.chapter, daos.group, daos.download,
             chapterReaders = mapOf(BookFormat.TXT to reader),
@@ -83,45 +63,29 @@ class LocalBookImporterTest {
     )
 
     @Test
-    fun `import writes one transaction and chapter files match content_ref`() = runTest {
+    fun `完整导入一次提交，原件摘要与可读章节一致且不留暂存文件`() = runTest {
         val source = book("第一章 起\n正文甲\n\n第二章 承\n正文乙")
-
         val result = importer.import(source)
+        val shelf = result.bookShelf
+        val location = BookLocation(shelf.noteUrl, BookFormat.TXT, shelf.tag)
 
-        assertTrue("应为新书", result.new)
-        assertEquals("整次导入只该提交一个事务", 1, txCount)
-        val noteUrl = result.bookShelf.noteUrl
-        val chapters = daos.chapter.storedValues()
-        assertEquals(2, chapters.size)
-        chapters.forEachIndexed { i, row ->
-            assertEquals(store.chapterRef(noteUrl, i), row.contentRef)
-            assertTrue(
-                "章文件必须存在：c%05d.txt".format(i),
-                File(File(booksRoot, noteUrl), "c%05d.txt".format(i)).exists()
-            )
-        }
-    }
-
-    @Test
-    fun `noteUrl is content MD5 and dir name matches it`() = runTest {
-        val source = book("第一章 起\n正文甲")
-
-        val shelf = importer.import(source).bookShelf
-
-        assertEquals(32, shelf.noteUrl.length)
+        assertTrue(result.added)
+        assertEquals(1, txCount)
         val digest = MessageDigest.getInstance("SHA-256").digest(source.readBytes()).toHexString()
-        assertEquals(digest, shelf.originalSha256)
         assertEquals(digest, daos.shelf.getBookByUrl(shelf.noteUrl)?.originalSha256)
-        assertTrue(shelf.noteUrl.all { it in "0123456789abcdef" })
-        assertTrue("提交后的目录名就是 md5", File(booksRoot, shelf.noteUrl).isDirectory)
-        assertFalse("暂存目录必须已被改名掉", File(booksRoot, "${shelf.noteUrl}.tmp").exists())
+        val content = daos.chapter.getChaptersForBook(shelf.noteUrl).map {
+            store.requireChapter(location, it.durChapterIndex, it.contentRef)
+        }
+        assertEquals(listOf("正文甲", "正文乙"), content)
+        assertEquals(listOf(source), scratch.listFiles()?.toList())
+        assertEquals(listOf(store.bookDir(location)), booksRoot.listFiles()?.toList())
     }
 
     @Test
     fun `旧条目验证同一份原件后只补摘要并保留原章页`() = runTest {
         val file = book("第一章 起\n正文甲\n\n第二章 承\n正文乙")
         val book = importer.import(file).bookShelf
-        val legacy = book.copy(originalSha256 = null, durChapter = 1, durChapterPage = 9)
+        val legacy = book.copy(bookInfo = null, chapterList = emptyList(), originalSha256 = null, durChapter = 1, durChapterPage = 9)
         daos.shelf.insert(legacy)
         assertFalse(importer.verifyOriginal(file, "0".repeat(64)))
         assertEquals(legacy, daos.shelf.getBookByUrl(book.noteUrl))
@@ -134,7 +98,7 @@ class LocalBookImporterTest {
         val file = book("第一章 起\n正文甲\n\n第二章 承\n正文乙")
         val entry = importer.import(file).bookShelf
         val digest = requireNotNull(entry.originalSha256)
-        val legacy = entry.copy(originalSha256 = null)
+        val legacy = entry.copy(bookInfo = null, chapterList = emptyList(), originalSha256 = null)
         daos.shelf.insert(legacy)
         val first = File(File(booksRoot, entry.noteUrl), "c00000.txt")
         val original = first.readBytes()
@@ -149,6 +113,42 @@ class LocalBookImporterTest {
     }
 
     @Test
+    fun `含 BOM 的旧书仍按旧目录验证和补章`() = runTest {
+        val source = book("\uFEFF第一章 起\n正文")
+        val book = importer.import(source).bookShelf
+        val location = BookLocation(book.noteUrl, BookFormat.TXT, book.tag)
+        val digest = requireNotNull(book.originalSha256)
+        // 旧版把首个标题前的 BOM 单独写成第 0 章。
+        val first = book.chapterList.single()
+        val second = first.copy(durChapterIndex = 1, contentRef = store.chapterRef(book.noteUrl, 1))
+        daos.chapter.insertAll(listOf(second))
+        store.writeChapter(location, 0, listOf("\uFEFF"))
+        assertTrue(importer.verifyOriginal(source, digest))
+        assertEquals("正文", store.requireChapter(location, 1, second.contentRef))
+        assertEquals("\uFEFF", store.requireChapter(location, 0, first.contentRef))
+        assertTrue(importer.verifyOriginal(source, digest))
+    }
+
+    @Test
+    fun `同一份原件只能补回缺失文件 其他章节有冲突时不动两边`() = runTest {
+        val source = book("第一章 起\n正文甲\n\n第二章 承\n正文乙")
+        val entry = importer.import(source).bookShelf
+        val location = BookLocation(entry.noteUrl, BookFormat.TXT, entry.tag)
+        val first = store.chapterFile(location, 0)
+        val second = store.chapterFile(location, 1)
+        val before = first.readText()
+        val expected = second.readText()
+        assertTrue(second.delete())
+        first.writeText("另一版")
+        assertTrue(runCatching { importer.import(source) }.isFailure)
+        assertEquals("另一版", first.readText())
+        assertFalse(second.exists())
+        first.writeText(before)
+        assertEquals(entry, importer.import(source).bookShelf)
+        assertEquals(expected, second.readText())
+    }
+
+    @Test
     fun `reimporting same file short-circuits without reparse`() = runTest {
         val source = book("第一章 起\n正文甲")
         val first = importer.import(source)
@@ -156,37 +156,41 @@ class LocalBookImporterTest {
         txCount = 0
         val second = importer.import(source)
 
-        assertFalse("重复导入不该再开事务", second.new)
+        assertFalse("重复导入不该再开事务", second.added)
         assertEquals(first.bookShelf.noteUrl, second.bookShelf.noteUrl)
         assertEquals(0, txCount)
     }
 
     @Test
-    fun `title and author come from file name and go into book_info`() = runTest {
-        val source = book("第一章 起\n正文甲", name = "《星辰变》作者：我吃西红柿.txt")
-
-        val shelf = importer.import(source).bookShelf
-        val info = daos.info.storedValues().single()
-
+    fun `只读一次的外部流保留书名和作者，关闭后无暂存副本`() = runTest {
+        val stream = object : java.io.ByteArrayInputStream("第一章 起\n正文甲".toByteArray()) {
+            var closed = false
+            override fun close() {
+                closed = true
+                super.close()
+            }
+        }
+        val result = importer.import("《星辰变》作者：我吃西红柿.TXT") { stream }
+        val info = requireNotNull(result.bookShelf.bookInfo)
         assertEquals("星辰变", info.name)
         assertEquals("我吃西红柿", info.author)
-        assertEquals(BookShelfEntity.LOCAL_TAG, shelf.tag)
-        assertEquals(BookFormat.TXT.name, shelf.bookFormat)
+        assertEquals(BookFormat.TXT.name, result.bookShelf.bookFormat)
+        assertTrue(stream.closed)
+        assertEmptyDir(scratch)
     }
 
     @Test
-    fun `parseMetadata resolves title and author without writing anything`() = runTest {
-        val source = book("第一章 起\n正文甲", name = "《星辰变》作者：我吃西红柿.txt")
-
-        val meta = importer.parseMetadata(source)
-
-        assertEquals("星辰变", meta.title)
-        assertEquals("我吃西红柿", meta.author)
-        assertTrue(
-            "判重用的轻量解析不落任何一张表、也不切章",
-            daos.shelf.storedValues().isEmpty() && daos.info.storedValues().isEmpty() &&
-                daos.chapter.storedValues().isEmpty()
-        )
+    fun `网络书标记不可作为扩展名导入 文件内容不被打开`() = runTest {
+        var opened = false
+        val failure = runCatching {
+            importer.import("书.network") {
+                opened = true
+                "第一章\n正文".byteInputStream()
+            }
+        }.exceptionOrNull()
+        assertTrue(failure is IllegalArgumentException && failure.message.orEmpty().contains("network"))
+        assertFalse(opened)
+        assertEmptyDir(scratch)
     }
 
     @Test
@@ -231,19 +235,17 @@ class LocalBookImporterTest {
     }
 
     @Test
-    fun `failure mid split leaves no partial book and no rows`() = runTest {
-        // 前提要可靠：与其赌"这三个字节会被探测成什么编码"，不如直接注入一个写到一半就抛的
-        // reader —— 要验的是"失败不留半成品"这条提交顺序保证，不是解码本身（解码已在 Task 3 锁）
-        val failing = FailingReader(store, failAfter = 2)
-        val failImporter = importerWith(failing)
-        val source = book("第一章\n甲\n第二章\n乙\n第三章\n丙\n第四章\n丁")
+    fun `正文后段出现损坏字节时拒绝整本导入 并清理章节与临时原件`() = runTest {
+        val source = book("\uFEFF第一章 起\n甲\n第二章 承\n" + "正文\n".repeat(100_000))
+        source.appendBytes(byteArrayOf(0xFF.toByte()))
 
-        val outcome = runCatching { failImporter.import(source) }
+        val failure = runCatching { importer.import(source) }.exceptionOrNull()
 
-        assertTrue("应报错而不是产出一本坏书", outcome.isFailure)
+        assertTrue("应在读取正文时解码失败，实际为 $failure", failure is CharacterCodingException)
         assertEmptyDir(booksRoot)
-        assertEquals("不该写进任何章节行", 0, daos.chapter.storedValues().size)
-        assertEquals("不该写进书架行", 0, daos.shelf.storedValues().size)
+        assertEquals(listOf(source), scratch.listFiles()?.toList())
+        assertTrue(daos.shelf.storedValues().isEmpty())
+        assertTrue(daos.chapter.storedValues().isEmpty())
     }
 
     private fun book(content: String, name: String = "样本书.txt"): File =
@@ -252,23 +254,4 @@ class LocalBookImporterTest {
     private fun assertEmptyDir(dir: File) {
         assertEquals("$dir 应为空", 0, dir.list()?.size ?: 0)
     }
-}
-
-/** 写完 [failAfter] 章就抛错的 reader，用来验证导入不是"边写边提交" */
-private class FailingReader(
-    private val store: BookStore,
-    private val failAfter: Int,
-) : SourceReader {
-    override suspend fun readMetadata(source: BookSourceFile) = LocalBookMeta("t", null, null)
-
-    override fun buildChapters(source: BookSourceFile, sink: ChapterSink): Flow<ChapterEntry> = flow {
-        repeat(failAfter + 1) { i ->
-            if (i == failAfter) throw IOException("模拟解码失败")
-            val ref = sink.write(i, listOf("段落$i"))
-            emit(ChapterEntry(i, "第${i + 1}章", ref))
-        }
-    }
-
-    override suspend fun readChapter(entry: ChapterEntry, location: BookLocation) =
-        ChapterContent(entry.title, emptyList())
 }

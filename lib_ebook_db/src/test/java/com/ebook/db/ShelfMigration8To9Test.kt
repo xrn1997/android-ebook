@@ -1,12 +1,12 @@
 package com.ebook.db
 
-import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
-import com.ebook.db.di.DatabaseModule
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
+import org.junit.Assert.assertNull
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
@@ -14,27 +14,28 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class ShelfMigration8To9Test {
+    @get:Rule val root = TemporaryFolder()
+
     @Test
-    fun `原有书架行保留章页时间和匹配信息且不伪造原件关联和精确位置`() = runBlocking {
-        BundledSQLiteDriver().open(":memory:").use { db ->
-            db.execSQL(
-                "CREATE TABLE book_shelf (note_url TEXT NOT NULL PRIMARY KEY, dur_chapter INTEGER NOT NULL, " +
-                    "dur_chapter_page INTEGER NOT NULL, final_date INTEGER NOT NULL, tag TEXT NOT NULL, " +
-                    "book_format TEXT, text_charset TEXT, match_name TEXT, match_author TEXT)"
+    fun `保留旧书的章页和匹配信息，未记录的原件与精确位置仍为空`() = runBlocking {
+        root.checkDatabase(8, seed = {
+            execSQL(
+                """
+                INSERT INTO book_shelf(note_url,dur_chapter,dur_chapter_page,final_date,tag,book_format,
+                                       text_charset,match_name,match_author)
+                VALUES ('old',42,7,1234,'loc_book','TXT','GBK','书','作者')
+                """.trimIndent()
             )
-            db.execSQL("INSERT INTO book_shelf VALUES ('old', 42, 7, 1234, 'loc_book', 'TXT', 'GBK', '书', '作者')")
-            DatabaseModule.MIGRATION_8_9.migrate(db)
-            db.prepare(
-                "SELECT dur_chapter, dur_chapter_page, final_date, match_name, original_sha256, " +
-                    "progress_ref, progress_offset, progress_context FROM book_shelf WHERE note_url = 'old'"
-            ).use { row ->
-                assertTrue(row.step())
-                assertEquals(42L, row.getLong(0))
-                assertEquals(7L, row.getLong(1))
-                assertEquals(1234L, row.getLong(2))
-                assertEquals("书", row.getText(3))
-                for (index in 4..7) assertTrue(row.isNull(index))
-            }
+        }) { db ->
+            val shelf = checkNotNull(db.bookShelfDao().getBookByUrl("old"))
+            assertEquals(42 to 7, shelf.durChapter to shelf.durChapterPage)
+            assertEquals(1234L, shelf.finalDate)
+            assertEquals("书" to "作者", shelf.matchName to shelf.matchAuthor)
+            assertEquals("GBK", shelf.textCharset)
+            assertNull(shelf.originalSha256)
+            assertNull(shelf.progressRef)
+            assertNull(shelf.progressOffset)
+            assertNull(shelf.progressContext)
         }
     }
 }

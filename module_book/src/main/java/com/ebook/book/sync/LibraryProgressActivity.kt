@@ -1,6 +1,5 @@
 package com.ebook.book.sync
 
-import android.content.Intent
 import android.os.Bundle
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Arrangement
@@ -25,9 +24,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import com.ebook.book.R
-import com.ebook.book.manager.BitIntentDataManager
-import com.ebook.book.reader.BookReadViewModel
-import com.ebook.book.reader.ReadBookActivity
+import com.ebook.common.R as CommonR
+import com.ebook.book.reader.openReader
 import com.ebook.common.analyze.local.EpubSizeLimitException
 import com.ebook.common.event.KeyCode
 import com.ebook.common.ui.CommonItemCard
@@ -71,15 +69,10 @@ internal class LibraryProgressActivity :
         when (effect) {
             ProgressEffect.Close -> finish()
             is ProgressEffect.Read -> if (viewModel.active()) {
-                val key = BitIntentDataManager.putData(effect.resume)
                 try {
-                    startActivity(Intent(this, ReadBookActivity::class.java).apply {
-                        putExtra("from", BookReadViewModel.OPEN_FROM_APP)
-                        putExtra("data_key", key)
-                    })
+                    openReader(effect.entry)
                     refreshOnReturn = true
                 } catch (error: Exception) {
-                    BitIntentDataManager.cleanData(key)
                     reportFailure("LibraryProgress", error, getString(R.string.reader_load_failed)) { showToast(it) }
                 }
             }
@@ -249,6 +242,6 @@ private fun ProgressConfirmation(
             }
         },
         confirmButton = { TextButton(onClick = confirm) { Text(stringResource(R.string.library_progress_confirm)) } },
-        dismissButton = { TextButton(onClick = dismiss) { Text(stringResource(android.R.string.cancel)) } },
+        dismissButton = { TextButton(onClick = dismiss) { Text(stringResource(CommonR.string.cancel)) } },
     )
 }

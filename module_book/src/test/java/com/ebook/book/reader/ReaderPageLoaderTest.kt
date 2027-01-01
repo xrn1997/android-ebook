@@ -32,8 +32,7 @@ class ReaderPageLoaderTest {
     }
 
     private fun readyPagination(): ReaderPagination = ReaderPagination().apply {
-        updateViewport(100, 200)
-        measure(FakeEngine())
+        measure(FakeEngine(), 100, 200)
     }
 
     private fun chapter(text: String = "abcdefghij") =
@@ -52,7 +51,7 @@ class ReaderPageLoaderTest {
         val anchor = requireNotNull(loaded.anchor)
         assertEquals("c1", loaded.contentRef)
         assertEquals(5, anchor.offset)
-        val changed = readyPagination().apply { measure(FakeEngine(listOf(0, 2, 4, 6, 8))) }
+        val changed = ReaderPagination().apply { measure(FakeEngine(listOf(0, 2, 4, 6, 8)), 60, 200) }
         assertEquals(AnchorLocateResult.Found(2), loader({ chapter() }, changed).locate(0, anchor))
         assertEquals(AnchorLocateResult.Mismatch, loader({ chapter("abcdeXghij") }).locate(0, anchor))
         assertEquals(AnchorLocateResult.Unavailable, loader({ null }).locate(0, anchor))

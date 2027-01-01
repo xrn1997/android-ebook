@@ -1,6 +1,3 @@
-// Gradle 9 的 updateDaemonJvm/toolchain auto-provisioning 需要 foojay resolver +
-// toolchainManagement 里的下载仓库声明，否则 Android Studio sync 报
-// "Toolchain download repositories have not been configured"
 pluginManagement {
     includeBuild("build-logic")
     repositories {
@@ -25,9 +22,17 @@ plugins {
     id("org.gradle.toolchains.foojay-resolver-convention") version "1.0.0"
 }
 
+val commonGroup = "io.github.xrn1997"
+val commonArtifact = "common"
+
 dependencyResolutionManagement {
     repositoriesMode = RepositoriesMode.FAIL_ON_PROJECT_REPOS
     repositories {
+        // 只向发布仓库查询 common，避免其他仓库拒绝访问时中断解析。
+        exclusiveContent {
+            forRepository { mavenCentral { name = "CommonReleases" } }
+            filter { includeModule(commonGroup, commonArtifact) }
+        }
         // 阿里云 google 镜像：AGP / AndroidX 制品默认走 dl.google.com，国内干净环境（无 Gradle 缓存）易解析失败
         maven("https://maven.aliyun.com/repository/google")
         google()
@@ -42,12 +47,11 @@ dependencyResolutionManagement {
     }
 }
 
-
 // 本地联调使用 -PlocalCommon=true，源码位置见 lib-common-build/settings.gradle.kts。
 if (providers.gradleProperty("localCommon").orNull.toBoolean()) {
     includeBuild("lib-common-build") {
         dependencySubstitution {
-            substitute(module("io.github.xrn1997:common"))
+            substitute(module("$commonGroup:$commonArtifact"))
                 .using(project(":lib_common"))
         }
     }

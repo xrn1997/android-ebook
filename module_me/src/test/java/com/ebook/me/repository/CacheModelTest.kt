@@ -37,7 +37,7 @@ class CacheModelTest {
         return this
     }
 
-    /** 一棵覆盖四个分类的目录树：图片 1000+500、临时 300、其他 200 */
+    /** 一棵覆盖三类缓存的目录树：图片 1000+500、临时 300、其他 200 */
     private fun buildTree(root: File) {
         File(root, "image_cache/cover_1.bin").touch(1_000)
         File(root, "image_manager_disk_cache/legacy_1.bin").touch(500)
@@ -108,7 +108,7 @@ class CacheModelTest {
         buildTree(root)
         val model = CacheModel(root)
 
-        model.clearOtherCache()
+        assertTrue(model.clear(CacheType.OTHER))
 
         assertTrue("图片缓存必须留下（用户单独清的是「其他」）", File(root, "image_cache").exists())
         assertFalse("未识别子目录应被删除", File(root, "import").exists())
@@ -122,7 +122,7 @@ class CacheModelTest {
         buildTree(root)
         val model = CacheModel(root)
 
-        model.clearImageCache()
+        assertTrue(model.clear(CacheType.IMAGE))
 
         assertFalse(File(root, "image_cache").exists())
         assertFalse("老版本遗留的 Glide 目录一并回收", File(root, "image_manager_disk_cache").exists())
@@ -138,7 +138,7 @@ class CacheModelTest {
         buildTree(root)
         val model = CacheModel(root)
 
-        model.clearCache()
+        assertTrue(model.clear())
 
         assertEquals(0L, model.cacheSizeBytes())
         assertTrue("清的是子项，cacheDir 本身不该被删掉", root.exists())
@@ -146,16 +146,10 @@ class CacheModelTest {
     }
 
     @Test
-    fun `空缓存目录不抛异常且各项归零`() = runTest {
-        val root = tempFolder.newFolder()
-        val model = CacheModel(root)
-
-        val breakdown = model.cacheBreakdown()
-
-        assertEquals(0L, breakdown.totalBytes)
-        assertEquals(0L, breakdown.imageBytes)
-        assertEquals(0L, breakdown.otherBytes)
-        assertEquals(emptyList<CacheEntry>(), model.cacheEntries(CacheType.IMAGE))
+    fun `无法枚举仍存在的缓存根目录时不能报告清理成功`() = runTest {
+        val badRoot = tempFolder.newFile("unexpected")
+        assertFalse(CacheModel(badRoot).clear())
+        assertTrue(badRoot.isFile)
     }
 
     @Test
@@ -165,7 +159,7 @@ class CacheModelTest {
 
         assertEquals(0L, model.cacheSizeBytes())
         assertEquals(0L, model.cacheBreakdown().totalBytes)
-        model.clearCache()
-        model.clearImageCache()
+        assertTrue(model.clear())
+        assertTrue(model.clear(CacheType.IMAGE))
     }
 }

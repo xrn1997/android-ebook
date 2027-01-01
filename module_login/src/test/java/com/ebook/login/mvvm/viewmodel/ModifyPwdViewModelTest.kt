@@ -1,191 +1,119 @@
 package com.ebook.login.mvvm.viewmodel
 
-import com.ebook.api.entity.LoginDTO
-import com.ebook.api.entity.LoginRequest
+import com.ebook.api.auth.SessionVersion
 import com.ebook.api.entity.ModifyPwdRequest
-import com.ebook.api.entity.RegisterRequest
 import com.ebook.api.entity.ResetPasswordRequest
 import com.ebook.api.entity.SendCodeRequest
 import com.ebook.api.service.user.AccountPassword
-import com.ebook.api.service.user.AccountSignIn
 import com.ebook.api.utils.CoroutineAdapter
+import com.ebook.common.domain.SignedInUser
 import com.ebook.common.domain.UserSession
 import com.ebook.common.domain.UserSessionManager
-import com.ebook.login.R
+import com.ebook.common.testing.ViewModelRule
 import com.ebook.login.repository.UserRepository
-import com.xrn1997.common.mvi.UiText
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.test.StandardTestDispatcher
-import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
-import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.test.setMain
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 
-/**
- * [ModifyPwdViewModel] 的改密收尾测试：服务端改密成功后本机会话必须被清，
- * 且提示先于去登录/关页下发。
- */
 class ModifyPwdViewModelTest {
+    @get:Rule val viewModels = ViewModelRule()
+    private val sessions = RecordingSessionManager()
+    private val modify = ModifyPwdIntent.Modify("old", "new", "new")
 
-    private val mainDispatcher = StandardTestDispatcher()
+    private fun model(password: AccountPassword = NoPassword) =
+        ModifyPwdViewModel(UserRepository(NoSignIn, password), sessions).also(viewModels::track)
 
-    @Before
-    fun setUp() {
-        Dispatchers.setMain(mainDispatcher)
-    }
-
-    @After
-    fun tearDown() {
-        Dispatchers.resetMain()
+    @Test
+    fun `重复提交只改密一次 成功后退出并回到登录页`() = runTest {
+        var attempts = 0
+        val vm = model(object : AccountPassword by NoPassword {
+            override suspend fun modifyPwd(request: ModifyPwdRequest): Result<Unit> {
+                attempts++
+                return Result.success(Unit)
+            }
+        })
+        val effects = record(vm.uiEffect)
+        repeat(2) { vm.dispatch(modify) }
+        advanceUntilIdle()
+        assertEquals(1, attempts)
+        assertTrue(sessions.endSessionCalled)
+        assertTrue(effects.contains(ModifyPwdEffect.NavigateToLogin()))
+        assertTrue(effects.contains(ModifyPwdEffect.Finish))
     }
 
     @Test
-    fun `改密成功先弹提示再清会话并回登录页`() = runTest(mainDispatcher) {
-        val sessionManager = RecordingSessionManager()
-        val viewModel = ModifyPwdViewModel(
-            userRepository = UserRepository(signIn(), password()),
-            userSessionManager = sessionManager,
-        )
-        val effects = mutableListOf<ModifyPwdEffect>()
-        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
-            viewModel.uiEffect.collect { effects += it }
-        }
-
-        viewModel.dispatch(ModifyPwdIntent.Modify("old", "new", "new"))
+    fun `同一账号重新登录后旧表单不能提交密码或退出新会话`() = runTest {
+        val vm = model()
+        val effects = record(vm.uiEffect)
+        sessions.loginAgain()
+        vm.dispatch(modify)
         advanceUntilIdle()
-
-        assertTrue("改密成功必须清本机会话（服务端已作废全部 token）", sessionManager.endSessionCalled)
-        assertEquals(
-            listOf(
-                ModifyPwdEffect.ShowToast(UiText.Res(R.string.modify_success)),
-                ModifyPwdEffect.NavigateToLogin(email = null),
-                ModifyPwdEffect.Finish,
-            ),
-            effects,
-        )
+        assertFalse(sessions.endSessionCalled)
+        assertTrue(effects.contains(ModifyPwdEffect.Finish))
     }
 
     @Test
-    fun `改密遇到 A0230 时不弹提示也不清本机会话`() = runTest(mainDispatcher) {
-        val sessionManager = RecordingSessionManager()
-        val viewModel = ModifyPwdViewModel(
-            userRepository = UserRepository(
-                accountSignIn = signIn(),
-                accountPassword = password(
-                    modifyResult = Result.failure(CoroutineAdapter.SessionExpiredException("A0230")),
-                ),
-            ),
-            userSessionManager = sessionManager,
-        )
-        val effects = mutableListOf<ModifyPwdEffect>()
-        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
-            viewModel.uiEffect.collect { effects += it }
-        }
-
-        viewModel.dispatch(ModifyPwdIntent.Modify("old", "new", "new"))
+    fun `找回密码只发一封邮件 重置后带邮箱返回登录且不清当前会话`() = runTest {
+        var sent = 0
+        val vm = model(object : AccountPassword by NoPassword {
+            override suspend fun sendForgotPasswordCode(request: SendCodeRequest): Result<Unit> {
+                sent++
+                return Result.success(Unit)
+            }
+            override suspend fun resetPassword(request: ResetPasswordRequest) = Result.success(Unit)
+        })
+        val effects = record(vm.uiEffect)
+        val email = "a@b.com"
+        repeat(2) { vm.dispatch(ModifyPwdIntent.SendForgotCode(email)) }
+        runCurrent()
+        assertEquals(1, sent)
+        assertTrue(vm.uiState.value.codeCountdown > 0)
+        vm.dispatch(ModifyPwdIntent.Reset(email, "123456", "new", "new"))
         advanceUntilIdle()
-
-        assertTrue("A0230 已由网络层全局提示，本页不得再次提示", effects.isEmpty())
-        assertFalse("会话过期失败路径不得额外清会话", sessionManager.endSessionCalled)
+        assertTrue(effects.contains(ModifyPwdEffect.NavigateToLogin(email)))
+        assertFalse(sessions.endSessionCalled)
     }
 
     @Test
-    fun `重置密码遇到 A0230 时不弹提示也不清本机会话`() = runTest(mainDispatcher) {
-        val sessionManager = RecordingSessionManager()
-        val viewModel = ModifyPwdViewModel(
-            userRepository = UserRepository(
-                accountSignIn = signIn(),
-                accountPassword = password(
-                    resetResult = Result.failure(CoroutineAdapter.SessionExpiredException("A0230")),
-                ),
-            ),
-            userSessionManager = sessionManager,
-        )
-        val effects = mutableListOf<ModifyPwdEffect>()
-        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
-            viewModel.uiEffect.collect { effects += it }
-        }
-
-        viewModel.dispatch(ModifyPwdIntent.Reset("a@b.com", "123456", "new", "new"))
+    fun `改密遇到会话过期不重复处理`() = runTest {
+        val vm = model(object : AccountPassword by NoPassword {
+            override suspend fun modifyPwd(request: ModifyPwdRequest): Result<Unit> =
+                Result.failure(CoroutineAdapter.SessionExpiredException("A0230"))
+        })
+        val effects = record(vm.uiEffect)
+        vm.dispatch(modify)
         advanceUntilIdle()
-
-        assertTrue("A0230 已由网络层全局提示，本页不得再次提示", effects.isEmpty())
-        assertFalse("会话过期失败路径不得额外清会话", sessionManager.endSessionCalled)
-    }
-
-    @Test
-    fun `发送忘记密码验证码遇到 A0230 时不弹提示`() = runTest(mainDispatcher) {
-        val viewModel = ModifyPwdViewModel(
-            userRepository = UserRepository(
-                accountSignIn = signIn(),
-                accountPassword = password(
-                    sendForgotResult =
-                        Result.failure(CoroutineAdapter.SessionExpiredException("A0230")),
-                ),
-            ),
-            userSessionManager = RecordingSessionManager(),
-        )
-        val effects = mutableListOf<ModifyPwdEffect>()
-        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
-            viewModel.uiEffect.collect { effects += it }
-        }
-
-        viewModel.dispatch(ModifyPwdIntent.SendForgotCode("a@b.com"))
-        advanceUntilIdle()
-
-        assertTrue("A0230 已由网络层全局提示，发码失败不得再次提示", effects.isEmpty())
-    }
-
-    private fun signIn(): AccountSignIn = object : AccountSignIn {
-        override suspend fun login(request: LoginRequest): Result<LoginDTO> =
-            Result.failure(UnsupportedOperationException("登录不属于改密用例"))
-
-        override suspend fun sendRegisterCode(request: SendCodeRequest): Result<Unit> =
-            Result.success(Unit)
-
-        override suspend fun register(request: RegisterRequest): Result<Unit> = Result.success(Unit)
-
-        override suspend fun logout(): Result<Unit> = Result.success(Unit)
-    }
-
-    private fun password(
-        modifyResult: Result<Unit> = Result.success(Unit),
-        sendForgotResult: Result<Unit> = Result.success(Unit),
-        resetResult: Result<Unit> = Result.success(Unit),
-    ): AccountPassword = object : AccountPassword {
-        override suspend fun modifyPwd(request: ModifyPwdRequest): Result<Unit> = modifyResult
-        override suspend fun sendForgotPasswordCode(request: SendCodeRequest): Result<Unit> =
-            sendForgotResult
-        override suspend fun resetPassword(request: ResetPasswordRequest): Result<Unit> =
-            resetResult
+        assertTrue(effects.isEmpty())
+        assertFalse(sessions.endSessionCalled)
     }
 }
 
-/** 只观测改密后的清会话出口 */
 private class RecordingSessionManager : UserSessionManager {
-    override val isLoggedIn: StateFlow<Boolean> = MutableStateFlow(true)
-    override val currentUser: StateFlow<UserSession?> = MutableStateFlow(null)
+    override var version = SessionVersion()
+        private set
+    override val currentUser = MutableStateFlow<SignedInUser?>(SignedInUser(7, "user", "", "", version))
+
+    fun loginAgain() {
+        version = SessionVersion()
+        currentUser.value = SignedInUser(7, "user", "", "", version)
+    }
+
     var endSessionCalled = false
         private set
 
-    override suspend fun saveSession(session: UserSession, refreshToken: String) = unsupported()
-    override suspend fun rotateCredentials(accessToken: String, refreshToken: String) = unsupported()
+    override suspend fun saveSession(session: UserSession, expected: SessionVersion): Boolean = unsupported()
     override fun clearSession(): Boolean = unsupported()
-    override suspend fun endSession() {
+    override suspend fun endSession(expected: SessionVersion): Boolean {
+        check(expected.sameSession(version))
         endSessionCalled = true
+        return true
     }
-
-    override fun getRefreshToken(): String? = unsupported()
 
     private fun unsupported(): Nothing =
         throw UnsupportedOperationException("RecordingSessionManager 不该被本组用例触达")

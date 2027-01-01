@@ -5,7 +5,7 @@ import com.ebook.book.importer.LocalImportCoordinator
 import com.ebook.book.importer.ParsingBook
 import com.ebook.common.repository.BookShelfEvent
 import com.ebook.common.repository.ShelfRepository
-import com.ebook.db.entity.BookShelfEntity
+import com.ebook.db.entity.BookShelfSummary
 import com.xrn1997.common.mvi.MviViewModel
 import com.xrn1997.common.mvi.NoEffect
 import com.xrn1997.common.mvi.UiIntent
@@ -20,7 +20,7 @@ import javax.inject.Inject
 
 /** 书架页 MVI 状态。 */
 data class BookShelfState(
-    val list: List<BookShelfEntity> = emptyList(),
+    val list: List<BookShelfSummary> = emptyList(),
     val parsingBooks: List<ParsingBook> = emptyList(),
     val initialLoadDone: Boolean = false,
     val refresh: RefreshSnapshot = RefreshSnapshot(hasMoreData = false),
@@ -105,7 +105,7 @@ class BookListViewModel @Inject constructor(
         viewModelScope.launch {
             var succeeded = false
             try {
-                val value = bookShelfRepository.getAllBooksWithDetails()
+                val value = bookShelfRepository.getShelfSummaries()
                 setState { copy(list = value) }
                 succeeded = true
             } catch (e: CancellationException) {

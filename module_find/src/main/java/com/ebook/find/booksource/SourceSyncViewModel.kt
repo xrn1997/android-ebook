@@ -1,17 +1,18 @@
 package com.ebook.find.booksource
 
 import androidx.lifecycle.viewModelScope
+import com.ebook.api.library.LibraryRevisions
 import com.ebook.api.library.LibrarySource
-import com.ebook.api.library.LibrarySync
 import com.ebook.api.utils.CoroutineAdapter
 import com.ebook.common.analyze.source.BookSourceItem
 import com.ebook.common.analyze.source.SourceCatalog
-import com.ebook.common.domain.UserSessionManager
+import com.ebook.common.domain.SessionReader
 import com.xrn1997.common.mvi.MviViewModel
 import com.xrn1997.common.mvi.UiEffect
 import com.xrn1997.common.mvi.UiIntent
 import com.xrn1997.common.mvi.UiState
 import dagger.hilt.android.lifecycle.HiltViewModel
+import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -21,7 +22,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import javax.inject.Inject
 
 data class SourceSyncState(
     val local: List<BookSourceItem> = emptyList(),
@@ -63,22 +63,24 @@ sealed interface SourceSyncEffect : UiEffect {
 
 @HiltViewModel
 class SourceSyncViewModel @Inject constructor(
-    private val sessions: UserSessionManager,
+    private val sessions: SessionReader,
     private val catalog: SourceCatalog,
-    private val api: LibrarySync,
+    private val api: LibraryRevisions,
     private val plan: SourceSyncPlan,
 ) : MviViewModel<SourceSyncState, SourceSyncIntent, SourceSyncEffect>(SourceSyncState()) {
-    private val owner = sessions.currentUser.value?.userId?.takeIf { it > 0 }
+    private val owner = sessions.currentUser.value?.takeIf { it.userId > 0 }
     private var work: Job? = null
 
     @Volatile
     private var closed = false
+    @Volatile
+    private var stopping = false
 
-    private fun stillOwner() = !closed && owner != null && sessions.currentUser.value?.userId == owner
+    private fun stillOwner() = !closed && owner != null && sessions.currentUser.value === owner
 
     override fun onFirstLoad() {
         viewModelScope.launch {
-            sessions.currentUser.first { owner == null || it?.userId != owner }
+            sessions.currentUser.first { owner == null || it !== owner }
             closed = true
             work?.cancel()
             setState { SourceSyncState() }
@@ -89,11 +91,16 @@ class SourceSyncViewModel @Inject constructor(
 
     override fun handleIntent(intent: SourceSyncIntent) {
         if (!stillOwner()) return
-        if (intent == SourceSyncIntent.StopBatch && currentState.batchDone != null) {
+        if (intent == SourceSyncIntent.StopBatch && currentState.batchDone != null && !stopping) {
             val batch = work ?: return
+            stopping = true
             setState { copy(batchDone = null) }
             viewModelScope.launch {
-                batch.cancelAndJoin()
+                try {
+                    batch.cancelAndJoin()
+                } finally {
+                    stopping = false
+                }
                 if (stillOwner()) {
                     sendEffect(SourceSyncEffect.Stopped)
                     handleIntent(SourceSyncIntent.Refresh)
@@ -129,7 +136,7 @@ class SourceSyncViewModel @Inject constructor(
 
     private fun runAction(block: suspend () -> Unit) {
         setState { copy(pending = null, busy = true) }
-        work = viewModelScope.launch {
+        work = viewModelScope.launch(checkNotNull(owner).session) {
             try {
                 block()
             } catch (e: CancellationException) {
@@ -153,7 +160,7 @@ class SourceSyncViewModel @Inject constructor(
                 is SourceChange.Missing -> {
                     setState { copy(batchDone = 0) }
                     val outcome = plan.uploadMissing(change, ::stillOwner) { done ->
-                        if (stillOwner()) setState { copy(batchDone = done) }
+                        if (stillOwner() && !stopping) setState { copy(batchDone = done) }
                     }
                     SourceSyncEffect.Batch(outcome)
                 }

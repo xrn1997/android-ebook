@@ -29,10 +29,11 @@ class LibraryNetwork @Inject constructor(
     serverAddressStore: ServerAddressStore,
     private val adapter: CoroutineAdapter,
     private val json: Json,
-) : LibrarySync {
+) : LibraryRevisions, LibraryCatalog, LibraryDocuments, LibraryProgress,
+    LibrarySharing, LibraryKeys, LibraryExport {
     private val service by lazy {
         val url = serverAddressStore.effective()?.baseUrl ?: throw ServerAddressNotConfiguredException()
-        retrofitBuilder.libraryRetrofit(url).create(LibraryService::class.java)
+        retrofitBuilder.getRetrofitObject(url).create(LibraryService::class.java)
     }
 
     private suspend fun <T : Any> request(what: String, send: suspend (LibraryService) -> RespDTO<T>): T {
@@ -47,19 +48,24 @@ class LibraryNetwork @Inject constructor(
 
     private suspend fun <T : Any> pages(
         what: String,
+        id: (T) -> Long,
         fetch: suspend (LibraryService, Long) -> RespDTO<LibraryPage<T>>,
     ): List<T> = buildList {
         var after = 0L
         while (true) {
             val page = request(what) { fetch(it, after) }
-            addAll(page.items)
+            for (item in page.items) {
+                val next = id(item)
+                if (next <= after) throw LibraryIntegrityException()
+                add(item)
+                after = next
+            }
             if (page.nextAfter == 0L) break
-            if (page.nextAfter <= after || page.items.isEmpty()) throw LibraryIntegrityException()
-            after = page.nextAfter
+            if (page.items.isEmpty() || page.nextAfter != after) throw LibraryIntegrityException()
         }
     }
 
-    override suspend fun sources(): List<LibrarySource> = pages("书源清单") { api, after -> api.sources(after) }
+    override suspend fun sources(): List<LibrarySource> = pages("书源清单", LibrarySource::id) { api, after -> api.sources(after) }
 
     override suspend fun source(id: Long): LibrarySource = loadSource(id, null)
 
@@ -89,7 +95,7 @@ class LibraryNetwork @Inject constructor(
         ) throw LibraryIntegrityException()
     }
 
-    override suspend fun books(): List<LibraryBook> = pages("书籍清单") { api, after -> api.books(after) }
+    override suspend fun books(): List<LibraryBook> = pages("书籍清单", LibraryBook::id) { api, after -> api.books(after) }
 
     override suspend fun book(bookId: Long): LibraryBook =
         request("书籍详情") { it.book(bookId) }.also {
@@ -141,7 +147,7 @@ class LibraryNetwork @Inject constructor(
             ?: throw LibraryIntegrityException()
 
     override suspend fun grants(bookId: Long): List<LibraryGrant> =
-        pages("授权清单") { api, after -> api.grants(bookId, after) }
+        pages("授权清单", LibraryGrant::userId) { api, after -> api.grants(bookId, after) }
 
     override suspend fun share(bookId: Long, userId: Long, enabled: Boolean) {
         val result = request("授权结果") { it.share(bookId, userId, Grant(enabled)) }
@@ -149,7 +155,7 @@ class LibraryNetwork @Inject constructor(
     }
 
     override suspend fun comments(bookId: Long): List<LibraryComment> =
-        pages("书籍评论") { api, after -> api.comments(bookId, after) }
+        pages("书籍评论", LibraryComment::id) { api, after -> api.comments(bookId, after) }
 
     override suspend fun comment(bookId: Long, content: String): LibraryComment =
         request("新评论") { it.comment(bookId, PostComment(content)) }
@@ -157,8 +163,13 @@ class LibraryNetwork @Inject constructor(
     override suspend fun deleteComment(bookId: Long, commentId: Long) =
         delete { it.deleteComment(bookId, commentId) }
 
-    override suspend fun keys(): List<LibraryKey> =
-        request("OPDS 凭据列表") { it.keys() }.map { it.copy(secret = null) }
+    override suspend fun keys(): List<LibraryKey> {
+        val seen = mutableSetOf<Long>()
+        return request("OPDS 凭据列表") { it.keys() }.map {
+            if (it.id <= 0 || !seen.add(it.id)) throw LibraryIntegrityException()
+            it.copy(secret = null)
+        }
+    }
 
     override suspend fun issueKey(name: String): LibraryKey =
         request("OPDS 凭据") { it.issueKey(IssueKey(name)) }
@@ -166,7 +177,7 @@ class LibraryNetwork @Inject constructor(
     override suspend fun revokeKey(id: Long) = delete { it.revokeKey(id) }
 
     override suspend fun archive(destination: File) {
-        destination.writeArchive(json) { temp ->
+        destination.writeArchive { temp ->
             stream("书库备份", { it.archive() }) { body ->
                 temp.outputStream().use { body.byteStream().copyCancellable(it) }
             }

@@ -2,14 +2,16 @@ package com.ebook.book.sync
 
 import android.app.Application
 import android.net.Uri
-import androidx.lifecycle.viewModelScope
 import androidx.test.core.app.ApplicationProvider
 import com.ebook.api.library.LibraryBook
+import com.ebook.api.library.LibraryCatalog
 import com.ebook.api.library.LibraryComment
+import com.ebook.api.library.LibraryDocuments
 import com.ebook.api.library.LibraryGrant
-import com.ebook.api.library.LibrarySync
+import com.ebook.api.library.LibrarySharing
 import com.ebook.api.library.MockLibrarySync
 import com.ebook.api.utils.CoroutineAdapter.ApiException
+import com.ebook.api.utils.MockAssets
 import com.ebook.api.utils.NetworkModule
 import com.ebook.book.importer.DuplicateResolution
 import com.ebook.book.importer.LocalBookImporter
@@ -17,30 +19,24 @@ import com.ebook.book.importer.LocalImportCoordinator
 import com.ebook.common.analyze.local.BookFormat
 import com.ebook.common.analyze.local.TxtSourceReader
 import com.ebook.common.analyze.source.FakeBookSourceManager
-import com.ebook.common.domain.DuplicateBookDetector
-import com.ebook.common.domain.UserSession
-import com.ebook.common.domain.UserSessionManager
+import com.ebook.common.domain.SessionReader
+import com.ebook.common.domain.SignedInUser
 import com.ebook.common.repository.BookRepository
 import com.ebook.common.repository.DirectTransactionRunner
 import com.ebook.common.repository.FakeDaos
 import com.ebook.common.store.BookStore
 import com.ebook.common.store.ChapterContentCache
+import com.ebook.common.testing.ViewModelRule
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -58,16 +54,10 @@ import org.robolectric.annotation.Config
 @Config(sdk = [34])
 class LibraryManagementTest {
     @get:Rule val tmp = TemporaryFolder()
-    private val dispatcher = StandardTestDispatcher()
-    private val me = UserSession(1, "owner", "", "", "")
-    private val sessions = object : UserSessionManager {
-        override val isLoggedIn = MutableStateFlow(true)
-        override val currentUser = MutableStateFlow<UserSession?>(me)
-        override suspend fun saveSession(session: UserSession, refreshToken: String): Unit = error("unused")
-        override suspend fun rotateCredentials(accessToken: String, refreshToken: String): Unit = error("unused")
-        override fun clearSession(): Boolean = error("unused")
-        override suspend fun endSession(): Unit = error("unused")
-        override fun getRefreshToken(): String? = error("unused")
+    @get:Rule(order = 1) val viewModels = ViewModelRule()
+    private val me = SignedInUser(1, "owner", "", "")
+    private val sessions = object : SessionReader {
+        override val currentUser = MutableStateFlow<SignedInUser?>(me)
     }
     private val owned = LibraryBook(1, "山海", "", "txt", "", 30L, "", "", true)
     private val guest = owned.copy(id = 2, owned = false)
@@ -82,16 +72,16 @@ class LibraryManagementTest {
     private var pauseReaders: CompletableDeferred<Unit>? = null
     private val daos = FakeDaos()
     private lateinit var importer: LocalBookImporter
+    private lateinit var scratch: File
     private val downloaded = "第一章 起\n来自服务器"
     private lateinit var vm: LibrarySyncViewModel
     private val state get() = vm.uiState.value
 
     @Before
     fun start() {
-        Dispatchers.setMain(dispatcher)
         val app = ApplicationProvider.getApplicationContext<Application>()
-        val backing = MockLibrarySync(app, NetworkModule.providesNetworkJson(), NetworkModule.providesTestAssetManager(app))
-        val api = object : LibrarySync by backing {
+        val backing = MockLibrarySync(app, MockAssets(app, NetworkModule.providesNetworkJson()))
+        val api = object : LibraryCatalog by backing, LibrarySharing, LibraryDocuments by backing {
             override suspend fun books() = books.toList()
             override suspend fun download(book: LibraryBook, destination: File) {
                 destination.writeText(downloaded)
@@ -131,28 +121,22 @@ class LibraryManagementTest {
             daos.shelf, daos.info, daos.chapter, daos.group, daos.download, emptyMap(),
             resolver, store, ChapterContentCache(), DirectTransactionRunner,
         )
+        scratch = tmp.newFolder()
         importer = LocalBookImporter(
-            store, tmp.newFolder(), mapOf(BookFormat.TXT to TxtSourceReader(store)),
-            daos.shelf, daos.info, daos.chapter, shelf,
+            store, scratch, mapOf(BookFormat.TXT to TxtSourceReader(store)),
+            daos.shelf, shelf,
         )
-        val coordinator = LocalImportCoordinator(
-            importer, DuplicateBookDetector(daos.shelf, daos.info, daos.group), shelf, shelf,
-        )
-        vm = LibrarySyncViewModel(sessions, api, LibraryFiles(app, api, importer, coordinator), shelf, resolver)
+        val coordinator = LocalImportCoordinator(importer, shelf)
+        vm = LibrarySyncViewModel(sessions, api, api, LibraryFiles(app, api, importer, coordinator), shelf, resolver)
+            .also(viewModels::track)
         vm.onPageAttached()
-        dispatcher.scheduler.advanceUntilIdle()
+        viewModels.dispatcher.scheduler.advanceUntilIdle()
         assertEquals(books, state.books)
-    }
-
-    @After
-    fun stop() {
-        if (::vm.isInitialized) vm.viewModelScope.cancel()
-        Dispatchers.resetMain()
     }
 
     private fun send(intent: LibraryIntent) {
         vm.dispatch(intent)
-        dispatcher.scheduler.advanceUntilIdle()
+        viewModels.dispatcher.scheduler.advanceUntilIdle()
     }
 
     @Test
@@ -171,7 +155,7 @@ class LibraryManagementTest {
     }
 
     @Test
-    fun `授权刷新失败不展示旧读者，保留草稿且可重试读取`() = runTest(dispatcher) {
+    fun `授权刷新失败不展示旧读者，保留草稿且可重试读取`() = runTest {
         send(LibraryIntent.Discuss(owned))
         send(LibraryIntent.Edit("草稿"))
         val target = requireNotNull(state.ownedBook)
@@ -191,7 +175,7 @@ class LibraryManagementTest {
     }
 
     @Test
-    fun `只有本次恢复弹出的处置框能确认覆盖，换号取消等待且不改旧书`() = runTest(dispatcher) {
+    fun `只有本次恢复弹出的处置框能确认覆盖，换号取消等待且不改旧书`() = runTest {
         val existing = tmp.newFile("书名 作者：作者.txt").apply { writeText("第一章 起\n旧正文") }
         val original = importer.import(existing).bookShelf
         val digest = MessageDigest.getInstance("SHA-256").digest(downloaded.toByteArray()).toHexString()
@@ -200,16 +184,16 @@ class LibraryManagementTest {
         send(LibraryIntent.Refresh)
         send(LibraryIntent.Restore(item))
         val first = requireNotNull(vm.uiState.first { it.duplicate != null || !it.busy }.duplicate)
-        send(LibraryIntent.Resolve(first.copy(), DuplicateResolution.OVERWRITE))
-        assertTrue(state.duplicate === first && state.busy)
         send(LibraryIntent.Resolve(first, DuplicateResolution.CANCEL))
         vm.uiState.first { !it.busy }
         assertNull(state.duplicate)
-        assertFalse(first.file.exists())
+        assertEquals(emptyList<String>(), scratch.list()?.toList())
 
         send(LibraryIntent.Restore(item))
         val second = requireNotNull(vm.uiState.first { it.duplicate != null || !it.busy }.duplicate)
-        sessions.currentUser.value = me.copy(userId = 3)
+        send(LibraryIntent.Resolve(first, DuplicateResolution.OVERWRITE))
+        assertTrue(state.duplicate === second && state.busy)
+        sessions.currentUser.value = SignedInUser(3, "other", "", "")
         advanceUntilIdle()
         send(LibraryIntent.Resolve(second, DuplicateResolution.OVERWRITE))
         assertNull(state.duplicate)
@@ -252,7 +236,7 @@ class LibraryManagementTest {
     }
 
     @Test
-    fun `删除成功后退出讨论并刷新书籍，重复回调不能再次删除`() = runTest(dispatcher) {
+    fun `删除成功后退出讨论并刷新书籍，重复回调不能再次删除`() = runTest {
         send(LibraryIntent.Discuss(owned))
         send(LibraryIntent.Edit("草稿"))
         val target = requireNotNull(state.ownedBook)
@@ -281,7 +265,7 @@ class LibraryManagementTest {
     }
 
     @Test
-    fun `讨论区内单次发评或删评失败保留已有评论和草稿`() = runTest(dispatcher) {
+    fun `讨论区内单次发评或删评失败保留已有评论和草稿`() = runTest {
         send(LibraryIntent.Discuss(owned))
         val initial = state.comments
         assertEquals(2, initial.size)
@@ -300,7 +284,17 @@ class LibraryManagementTest {
     }
 
     @Test
-    fun `换号后迟到的授权、旧确认与文件选择结果失效，同账号重登也不恢复`() = runTest(dispatcher) {
+    fun `同一个账号直接重新登录也要撤回旧的删除确认`() {
+        send(LibraryIntent.Discuss(owned))
+        val target = requireNotNull(state.ownedBook)
+        sessions.currentUser.value = SignedInUser(me.userId, me.username, "", "")
+        send(LibraryIntent.DeleteBook(target))
+        assertTrue(writes.isEmpty())
+        assertNull(state.discussion)
+    }
+
+    @Test
+    fun `换号后迟到的授权、旧确认与文件选择结果失效，同账号重登也不恢复`() = runTest {
         send(LibraryIntent.Discuss(owned))
         val target = requireNotNull(state.ownedBook)
         val gate = CompletableDeferred<Unit>()
@@ -308,7 +302,7 @@ class LibraryManagementTest {
         send(LibraryIntent.ManageAccess(target))
         assertEquals(1, grantRequests)
         assertTrue(state.busy)
-        sessions.currentUser.value = me.copy(userId = 3)
+        sessions.currentUser.value = SignedInUser(3, "other", "", "")
         advanceUntilIdle()
         gate.complete(Unit)
         advanceUntilIdle()

@@ -37,7 +37,7 @@ internal class ReaderTypesetter(
      * 按渲染引擎自身的断行结果，返回每一「渲染行」在原文中的**起始偏移**。
      *
      * 调用成本注意：本方法整章测量 O(章长)（非增量）。[ReaderPagination.paginate] 用
-     * [ChapterLayoutCache] 按（章节、内容长度、字号、宽度）缓存这份偏移，同章翻页只重排一次；
+     * [ChapterLayoutCache] 按（章节、正文、字号、宽度）缓存这份偏移，同章翻页只重排一次；
      * 缓存未命中时数千字章节在 Default 线程可接受，超长章（几十页）仍是可见的 O(章长) 开销。
      * 新的分页入口一律走 [ReaderPagination.paginate]，不要绕过缓存直接调本方法。
      *

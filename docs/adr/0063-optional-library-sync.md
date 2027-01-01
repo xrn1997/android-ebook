@@ -15,4 +15,4 @@ Status: accepted
 
 同步整份 Room 数据库需要客户端共享迁移链，还会把设备路径、会话和解析缓存带入其他设备。无提示双向覆盖可能在换机时用新设备的空表清空服务器，也可能把新脚本带入执行环境。显式上传与取回需要用户确认，对无法判定的冲突能保留两端数据。
 
-锚点：`LibrarySync`、`SourceSyncPlan`、`LibraryFiles`、`LibraryAccessViewModel`、[书库协议](../specs/library-sync-v1.md)。
+锚点：`LibraryRevisions`、`LibraryDocuments`、`LibrarySharing`、`LibraryArchive`、`SourceSyncPlan`、[书库协议](../specs/library-sync-v1.md)。

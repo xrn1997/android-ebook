@@ -55,7 +55,7 @@ Status: accepted
 3. **书源清单加载：Room 是唯一来源**
    `BookSourceManagerImpl` 启动时：
    - 清单里每一行都由用户导入（应用不随包携带任何书源），因此没有 assets 清单可读、也没有首启灌库：构造期不碰任何 IO，清单一律经挂起读或 Flow 从 Room 取。
-   - **Manager 不持有清单副本**：清单挂起面（`getAllSources`/`getFormatByUrl`/两个 Flow）每次都现查 Room，排序统一为 `weight ASC, addedAt ASC, url ASC`；`resolveSource` 的 parser 走 LRU，只在未命中时查库。理由：留一份内存镜像就要在 seeding、`addSource` 覆盖、`setEnabled`、`removeSource` 每一处之后同步它，漏一处就是一个「库里已改、界面仍是旧值」的静默漂移点，而 Room 的失效追踪已经给了 UI 跟随变化的能力（`observeSources`）。代价只是每次取清单多一次本地查询。
+   - **Manager 不持有清单副本**：规则导出和清单订阅现查 Room，排序统一为 `weight ASC, addedAt ASC, url ASC`。`resolveSource` 仅缓存已成功解析的条目。
    - **本接口没有任何同步读面**：默认源等不了 Room，而应用又不随包携带书源、「启动时就能同步给出的默认源」这种东西根本不存在，于是同步面整体下线（曾经的同步属性 `currentSource` 与它消费的冷启动清单都已删除）。别为「首帧不空白」重新修一条同步出口——它要么靠随包资产、要么靠第二份内存缓存，两条路都是在 Room 之外另造一处事实源，而清单与默认源的真值只有 Room 一处。
    - **挂起面直接查 Room，没有要先等的后台写任务**：清单的写入只剩用户导入/启用/删除这几条显式路径，不存在「批量灌库与用户操作抢同一个 URL」的 TOCTOU 窗口，seeding 句柄与配套的 `await()` 不变式一并消失。
    - SharedPreferences `KEY_CURRENT_SOURCE` 语义收敛为「书城/默认搜索书源」（阅读/下载不再依赖它）。理由：阅读/下载路径按 `tag` 找 parser 后不再需要「当前书源」概念，只留书城使用。
@@ -70,14 +70,17 @@ Status: accepted
 
    SourceCatalog    // 清单/默认源订阅、格式查询
      suspend fun getAllSources(): List<BookSourceRule>           // 只含原生行
-     suspend fun getFormatByUrl(url: String): SourceFormat?      // 只问一行的出身
+     suspend fun getDefinition(url: String): SourceDefinition?   // 按归属备份
      fun observeSources(): Flow<List<BookSourceItem>>            // 唯一带元数据的清单面，含脚本行
      fun observeDefaultSource(): Flow<SourceDefinition?>         // 默认源唯一出口（每次从 Room 现算）
 
    SourceAdmin      // 增删、启停、设默认
-     suspend fun addSource(rule: BookSourceRule): Result<Unit>          // REPLACE
-     suspend fun addScriptSource(rawJson: String): Result<Unit>         // REPLACE，format 落 script
-     suspend fun removeSource(url: String) / setEnabled(url, enabled) / setDefaultSource(url)
+     suspend fun previewImport(source: SourceDefinition): SourceImportTarget
+     suspend fun addSource(rule: BookSourceRule, condition: SourceImportCondition? = null): Result<Unit>
+     suspend fun addScriptSource(rawJson: String, condition: SourceImportCondition? = null): Result<Unit>
+     suspend fun removeSource(url: String): Result<Unit>
+     suspend fun setEnabled(url: String, enabled: Boolean): Result<Unit>
+     suspend fun setDefaultSource(url: String): Result<Unit>
 
    SourceCodec      // JSON 导入导出（纯函数）
      fun importFromJson(jsonStr: String): BookSourceRule? / fun exportToJson(rule): String
@@ -86,10 +89,10 @@ Status: accepted
 
    - **只有清单订阅面带元数据**：`observeSources` 发的是 `BookSourceItem`（规则 + `format` 出身位），规则类型化读面仍只发 `BookSourceRule`。判据是「谁消费」：解析链路只关心规则，面向用户的管理页才需要知道这一行出自哪种格式（脚本行的 `rule` 只是按实体列合成的展示空壳）。不把 `format` 塞进 `BookSourceRule`——规则要随社区 JSON 导入导出，带上一个只属于本机这一行的状态会让往返语义变脏；也不把 `BookSourceEntity` 直接递给 UI——那会让 Compose 依赖数据库行。元数据同样**不沿链路往下带**：书城顶部切换器取的是 `item.rule` 并当场滤掉禁用项，一旦 `format` 出管理页就开始长出第二个用途。
    - **`addSource` 是覆盖（REPLACE）语义**，不是「url 冲突拒绝」——社区书源 JSON 通常整包重发，拒绝策略会让已有书源永远无法更新，且与导入预览的「将覆盖」标记互斥。覆盖后若默认源正指向该 URL，下一次现算自然取到新规则，不需要额外的同步动作。
-   - **默认源的载体是格式中立的密封 `SourceDefinition`**，而不是 `BookSourceRule`：`Native` 装已解码的规则，`Script` 装原始 JSON 加实体列带来的展示信息（`name`/`url` 的生产填充点只有 `toDefinition` 一处，绝不从 `rule_json` 里解展示字段）。密封保证新增第三种格式时编译器逼出所有分支。现算与写路径收敛共用同一个 `defaultFromRows(rows)`（条目面、**不筛格式**：SP 命中且启用 → 否则第一条启用行），`observeDefaultSource()` 因此是唯一出口、不可能口径分裂。
+   - **默认源载体 `SourceDefinition`**：原生带规则，脚本带原始 JSON 和实体列中的名称、地址。`observeDefaultSource` 只从启用行中选择，优先已记住的 URL，失效时顺序回落。
    - **规则类型化读面挡下脚本行，条目面带出它们**：脚本的社区 JSON 硬解成 `BookSourceRule` 有两种结局、都不是「可用规则」（键名对不上解出空规则而静默零条目；同名不同形的键直接抛解码异常）。所以 `getAllSources` 只含原生行，而 `observeSources()` 必须继续带出脚本行（管理页要看得见、能禁用、能删），`searchAcross` 的候选集也取自条目面的全部启用行（脚本源参与聚合搜索）。两侧口径本就不同，不去「统一」。
    - **本接口没有任何同步读面**：`requireParser()` / `currentParser` 已删除，且**不得重新引入**；随后 `currentSource` 也一并删除（它的存在前提是「启动时能同步给出一个默认源」，而那要求随包资产或第二份内存缓存，如今两条都没有）。成稿时处方是「标 `@Deprecated` 保留一版、让未改造完的调用点仍可运行」，这一站没有走——调用点在同一条分支里一次迁完，没有要保护的中间态；反过来留一个「按全局默认源去解析任何一本书」的口子，其失败形态是「不闪退、拉回不相干的内容」，比崩溃难查，留着比删掉危险。
-   - **默认源的 parser 与其它源同构**：它进同一份 LRU（`resolveSource` 不再有默认源快路径），覆盖规则时一次 `evictParser` 即失效——「必须把定义连同 parser 整对换掉」这套口令只属于已拆除的内存快照时代。
+   - 默认源和其他源的解析器共用 LRU。`SourceParserCache.write` 将同址修改与失效放在一起，避免提交后取消留下旧规则。
    - **`setDefaultSource(url)` 有一个不在名字里的副作用**：目标源处于禁用态时顺带把它启用。否则「默认源永不为禁用态」的回落规则会在下一次读清单时把它换掉，用户看到的现象是「点了没换」；因此 UI 侧不必走「先启用、再设默认」两步。反向同理：禁用当前默认源时自动回落到下一条启用源；当前没有任何可用默认源时，启用任意一条源都会把它提升为默认源。
 
 5. **业务解析路径一律跟书走，不跟全局配置走**
@@ -118,7 +121,7 @@ Status: accepted
    - 页面「该说什么」的唯一判据是 `sourceState`：首帧 `Unknown`（默认源由 Room 现算，那一刻还没有结论 → **整片留空**，不画引导语也不画半截切换器），落定后是 `Ready` / `NoSource`（一条源都没启用 → 去启用或导入，不发任何请求）/ `BrokenSource`（源还在但这条解析不出来 → 换一个源或重导这条源）。后两档复用同一处引导区、各说一句话；**把后者并进前者是有害的误报**——用户会被指去启用**正是坏掉的那条源**。零源档另有「去导入书源」按钮，路由到同模块的书源管理页（`KeyCode.Find.BOOK_SOURCE_PATH`），集成态与独立态同一落点（[ADR-0051](0051-book-source-management-lives-in-module-find.md)）。
    - **只有一条启用源时，顶部胶囊不是一颗「点了没反应」的按钮**：源名照常显示，但不画下拉箭头，`clickable` 传 `enabled = false`（收不到点击也不给涟漪，视觉与行为一致），而 `Role.Button` 保留——无障碍据此仍把它读成一颗禁用的按钮，而不是一段碰巧不能按的文字。这条形态刻意做「减法」，顺手给它补个箭头就等于把它退回成诱导点击。要找更多源是书源管理页的事，那里有入口。
    - 仓库（`module_find` 的 `BookSourceRepository`）的分类/书库方法**一律以 `sourceUrl` 为入参、不自己读全局默认源**——顶部切换器要浏览的恰恰可能不是默认源，仓库自己去读全局值等于把切换器的一半语义吞掉。
-   - 书库缓存按源分区：key 生成唯一收在 `libraryCacheKey(sourceUrl)`，读写两侧都过它。理由是「各拼一次字符串只要有一点差别，结果就是写完永远读不到」——表现为每次进书城都在重拉网络，功能上却看不出任何毛病。载体是 `cacheDir/library_cache/` 下的文件缓存（文件名取该 key 的 MD5），缓存策略（TTL 过期、进页 stale-while-revalidate、下拉强刷）住在仓库层，解析器只负责「逐分类抓首页 + 拼装」、不碰缓存。
+   - 书库缓存按源分区。文件名由 `LibraryDiskCache` 统一派生，刷新策略见 [ADR-0030](0030-library-cache-repository-ownership.md)。
 
 8. **阅读中换源：按书名+作者跨源匹配，章序号映射进度**
    - 阅读器菜单/目录页新增「换源」入口（`ReadBookActivity`）。
@@ -129,9 +132,9 @@ Status: accepted
    - 换源流程（`BookRepository.switchSource(oldShelf, newBook)`，事务）：
      ```
      1. 本地书（tag == loc_book）直接 Result.failure：本地书没有「源」可换
-     2. 事务之外按新条目的 tag 取 parser，拉 BookInfo + ChapterList（取不到源 → BookSourceNotFoundException）
+     2. 事务外按目标 tag 取详情和目录。目录为空时拒绝替换，保留原书、进度和下载任务
      3. 章序号映射：
-          durChapter     = min(旧 durChapter, 新章节总数 - 1)   // 越界回落到末章；新目录为空取 0
+          durChapter     = 旧章节位置限制在新目录范围内
           durChapterPage = DUR_PAGE_INDEX_BEGIN                 // 页级不跨源（不同书源分页规则不同）
           finalDate      = 保留（阅读时间不变）
           matchName/matchAuthor = 保留旧值（评论桶不因换源而漂移）
@@ -140,11 +143,10 @@ Status: accepted
      5. 提交成功后才发 BookShelfEvent.Removed(旧) + BookShelfEvent.Added(新)
      ```
    - 章序号映射是有损转换：不同书源章节划分可能不一致（分章/合章/番外顺序），极端情况会偏 1-3 章。已接受此代价——比「从第一章重开」体验好，比「全文匹配定位」实现成本低。
-   - **旧源名下的行一律删净、只有盘上章文件与内存缓存不删**（刻意不走 `removeFromShelf`）。目录与正文都不是可独立存在的缓存：`book_content` 表已随 v3→v4 迁移删除，正文住在 `filesDir/books/<noteUrl>/cNNNNN.txt`、目录住在 `chapter_list` 里按 `note_url` 归属的行，两者都是**书架条目的附属物**——「条目删了而行留着」造出的不是缓存而是**没有任何清理路径的孤儿行**（`getAllBooksWithDetails` 只清「有书架行却缺 `book_info`」那一个方向，`@Relation` 也不会去捞没有书架行的章节）。
-   - 代价与保留的实效：切回旧源要重拉一次目录（一次 HTTP，不是整本正文），而已读章节的正文命中盘上文件——reader 判的是 `BookStore.hasChapter(location, index)`，同一站点的章序稳定，重抓的目录 index 与既有文件名对得上。**这份「秒开」只在同一次进程内成立**：旧目录此刻正是启动对账（`BookStore.reconcile`，`liveBookIds` 取自 `book_shelf`）眼里的无主目录，下一次启动会回收它，而这本来就是那套目录既有的回收器。为保住跨启动的缓存而给 `book_shelf` 加一列「隐藏条目」已否掉：要走 schema 迁移 + 全链路查询都带过滤条件，换来的只是省一次目录请求。
-   - 换源同时把旧 `noteUrl` 名下的在队下载任务一并删掉：服务按书架逐本取任务，旧 noteUrl 已不在架上，那些行从此谁也取不到，却仍撑着下载管理页一个 `totalChapters = 0` 的分组与不归零的角标。**不迁移**：任务里的章节地址属于旧站，换个归属重跑就是拿旧 URL 打新站。
+   - 换源后清旧行并失效内存和在途取文。章文件暂留到启动对账，切回时只有来源、章节引用和实际序号匹配的缓存可以复用。旧版无归属文件只供仍在架的原书使用。
+   - 换源同时把旧 `noteUrl` 的下载任务和按书暂停标记一并删掉：服务按书架逐本取任务，旧 noteUrl 已不在架上，那些行从此谁也取不到，却仍撑着下载管理页一个 `totalChapters = 0` 的分组与不归零的角标。**不迁移**：任务里的章节地址属于旧站，换个归属重跑就是拿旧 URL 打新站。
    - 仓库侧两条守卫：换源目标与当前条目 `noteUrl` 相同时直接判失败，否则「先插新、后删旧」会把刚写进去的那行删掉，这本书就从书架上消失了；目标那条 `noteUrl` **本就是书架上另一个条目**时同样判失败（`BookAlreadyOnShelfException`）——放行不是「白换一次源」而是丢数据：`book_shelf` 主键是自然键 `note_url`，REPLACE 会抹掉那本书自己的阅读进度并把两本并成一册，而 `chapter_list` 按 `content_ref` 为主键、两个站的同一章互不覆盖，那一册里会混着两份目录。面板为这一档单出一句话（动作是「去读那一本」，不是「另选一本」）。
-   - 换源失败的提示出口在面板、不在弹层自己的 ViewModel：`SourceSwitchViewModel` 是弹层用 `hiltViewModel()` 起的第二个 ViewModel，与宿主 `BookReadViewModel` 分开，没有 Activity 侧收集它的副作用通道。失败一律经状态与 `Result` 交出去，由面板内联渲染一句。
+   - `SourceSwitchViewModel` 管理候选。切换由 `BookReadViewModel` 绑定当前书执行，失败在面板展示。旧面板的选择不作用于新书。
 
 9. **书源设置页（`module_find`）**
    - `BookSourceManageActivity`，路由 `/ebook/find/book_source`（`KeyCode.Find.BOOK_SOURCE_PATH`）；页面与书城同模块，模块独立运行也直接可达（[ADR-0051](0051-book-source-management-lives-in-module-find.md)）。
@@ -156,7 +158,7 @@ Status: accepted
      1. 读文件 → 自适应单条或数组：**按首字符分派**（`[` 走 `JSONArray` 逐元素、`{` 走单条），实现在 `BookSourceViewModel.splitJsonObjects`。刻意不写成「先按数组解、抛了再退单条」——包里混进一个坏元素时那条退路会把整包再当单条解一遍，用户于是看到第二条莫名其妙的错误；切条目用 Android 自带的 `org.json`，规则解码仍只有 `importFromJson` 一处。
      2. **先按 JSON 顶层键判别出身**（判别约定只有一处实现），原生行走结构校验、脚本行走 `addScriptSource` 落原文；Manager 对脚本内容**不做格式校验**，校验与警示归导入 UI；
      3. 原生路径的结构校验：`name` 非空、`url` 合法 http(s)、`searchUrl` 或 `ruleFind.url` 至少一个非空、`ruleSearch.list` 与 `ruleContent.content` 均非空（否则书源无法完成核心链路）；
-     4. 预览弹层：展示待导入书源清单（名称 / URL / 校验结果），已存在的 URL 按 `getFormatByUrl` 标出出身并标「将覆盖」；
+     4. 预览弹层展示名称、URL 和校验结果，按 `previewImport` 返回的版本标出出身及覆盖关系；
      5. 用户确认 → 逐条落 Room，冲突策略 REPLACE；
      6. Toast 反馈「导入成功 X 条 / 覆盖 Y 条 / 失败 Z 条（校验未通过）」。
      预览判「解不解得开」与落库判「存不存得下」共用同一个解码器实例，否则会长出两个接受集、出现「预览说能导、落库说解不出」这种两边各按自己那份配置说话的故障。
@@ -195,9 +197,9 @@ Status: accepted
 ## 下游影响
 
 - **`lib_ebook_db`**：新增 `BookSourceEntity` + `BookSourceDao`；`AppDatabase` version 4→5，`DatabaseModule` 加 `MIGRATION_4_5`，Room 生成的 `5.json` schema 提交入库。`format` 列再走 v5→v6；`is_user_imported` 列与其中的内置行随 v6→v7 一并删除。
-- **`lib_book_common`**：`BookSourceManager` 接口重写（本接口现已无任何同步读面——`requireParser` / `currentParser` 与后来的同步属性 `currentSource` 都已删除）；`BookSourceManagerImpl` 以 Room 为唯一事实源（没有 assets 冷启动快照、也没有默认源内存快照，默认源每次从行现算）；`BookLocation` 加 `sourceUrl`；`BookRepository` 新增 `switchSource`；书库缓存分两处收口——key 的**形态**唯一由 `com.ebook.common.event` 的顶层函数 `libraryCacheKey(sourceUrl)` 决定，读写落在独立的 `LibraryDiskCache` 类（落盘文件名取该 key 的 MD5），刻意不同类：挪进缓存类等于把「谁都能自己拼一份」的旧格局换个地方长回来。
+- **`lib_book_common`** 的 `BookSourceManagerImpl` 从 Room 读取书源和默认项。`BookLocation` 携带 `sourceUrl`，`BookRepository.switchSource` 负责换源。
 - **`lib_book_source`**：解析器一族与 `AggregateSearchEvent`、`BookSourceNotFoundException` 住在这里（Manager 侧只留编排与持久化）。
-- **`lib_ebook_api`**：多书源落地本身无改动；该模块原有的书库缓存工具类 `ACache` 已删除（缓存整体换到 `lib_book_common` 的文件缓存，策略上收 `module_find` 的 `BookSourceRepository`）。
+- **`lib_ebook_api`** 已删除旧缓存工具 `ACache`。书城缓存随唯一使用方归入 `module_find`。
 - **`module_find`**：`SearchViewModel` 从单书源分页改为聚合搜索（消费 `searchAcross`；轮次与游标收在 `module_find` 的 `AggregationSession`）；`LibraryViewModel` 加 `currentSource` / `sources` / `sourceState` 与切换源的方法；搜索/书城 UI 加书源标签与顶部切换器；书源管理页、ViewModel、校验器与导入/导出/覆盖确认等字符串资源住在 `booksource` 包。
 - **`module_book`**：`BookDetailViewModel` 按 `tag` 找 parser，`JsoupSourceReader` 按 `BookLocation.sourceUrl` 找 parser（`BookReadViewModel` / `DownloadService` 经它取正文，不直调）；`ReadBookActivity` 挂「换源」入口与 `SourceSwitchSheet`（面板 + `SourceSwitchViewModel`）。
 - **`module_me`**：`SettingActivity` 保留只读书源数入口，经 TheRouter 跳 `module_find` 的书源管理页；本模块不再持有管理页、ViewModel 或书源面字符串。

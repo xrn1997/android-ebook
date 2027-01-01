@@ -8,22 +8,7 @@ import com.ebook.source.analyze.AggregateSearchEvent
 import com.ebook.source.analyze.BookParser
 import kotlinx.coroutines.flow.Flow
 
-/**
- * [SourceResolver] 的内存假件，锁「按 `tag` 找 parser」这条契约。
- *
- * 本模块的用例只经取源面触达书源（`BookRepository` / `BookShelfManager` / `JsoupSourceReader`
- * 都只注入 [SourceResolver]），故只实现这一面；清单/管理/编解码那三面由真实现的
- * `BookSourceManagerImplTest` 锁，不在这里重做。同一面内测试不调的方法仍一律 `error(...)`：
- * 假件把未实现成员静默返回空值，会让「其实没走到那条路径」的断言假绿，宁可炸在测试里。
- *
- * `resolveSource` **照抄真实现的三档短路**（`loc_book` → Local、空白/库中无行 → Missing、
- * 有 parser → Found）；`Broken` 与 `Missing` 在 `parserOrThrow` 走同一异常通道，其「原生坏行」
- * 分支由 `BookSourceManagerImplTest` 锁真实现。否则用它测出来的「本地书不会被报成书源失效」是假命题——真实现返回 Local
- * 而假件返回了缓存值，被测代码的分支就白测了。module_find 另有一份同名假件：它按测试实际调用的
- * 清单/管理/编解码三面重做了一份，改动接口时两处都要跟。
- *
- * @param parsersBySourceUrl 可被 [resolveSource] 取到的 parser，键为书源 URL
- */
+/** 用书源 URL 选择解析器，区分本地书与缺失书源。 */
 class FakeBookSourceManager(
     parsersBySourceUrl: Map<String, BookParser> = emptyMap(),
 ) : SourceResolver {

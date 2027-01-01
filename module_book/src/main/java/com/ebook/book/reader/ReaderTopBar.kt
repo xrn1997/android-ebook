@@ -48,7 +48,7 @@ import com.ebook.common.ui.CommonUiTokens
  * 标题居中并把书名作为副标题常驻：阅读器顶栏的标题是"当前章节"，读者更关心
  * "我在读哪本书的哪一章"，两级信息同屏可省去返回详情页确认的成本。
  * 标题单行省略（原 AutofitTextView 的自缩放在 Compose 无等价物，以省略号替代，
- * 章节名场景可接受）；"更多"仅非本地书显示下载入口时可见。
+ * 章节名场景可接受）；"更多"按钮始终可见（本地书仅含评论，网络书含下载、刷新、换源与评论）。
  *
  * 下载入口只有一个：下发任务统一带强制刷新标记，勾中已缓存章节即等价"刷新缓存"，
  * 故不再单列"强制刷新缓存"菜单项（该能力本就与下载共用同一条流水线）。
@@ -95,7 +95,7 @@ fun ReaderTopBar(
                 IconButton(onClick = onBack) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = stringResource(com.ebook.common.R.string.back),
+                        contentDescription = stringResource(R.string.back),
                         tint = MaterialTheme.colorScheme.onSurface
                     )
                 }
@@ -131,7 +131,7 @@ fun ReaderTopBar(
                             tint = MaterialTheme.colorScheme.onSurface
                         )
                     }
-                    // 更多菜单：本地书仅显示评论入口；网络书显示下载 + 刷新 + 评论
+                    // 更多菜单：本地书仅显示评论入口；网络书显示下载 + 刷新 + 换源 + 评论
                     DropdownMenu(
                         expanded = moreExpanded,
                         onDismissRequest = { moreExpanded = false },
@@ -142,7 +142,7 @@ fun ReaderTopBar(
                         if (!isLocalBook) {
                             ReaderMenuItem(
                                 icon = Icons.Outlined.Download,
-                                text = stringResource(com.ebook.common.R.string.download),
+                                text = stringResource(R.string.download),
                             ) {
                                 moreExpanded = false
                                 onDownload()

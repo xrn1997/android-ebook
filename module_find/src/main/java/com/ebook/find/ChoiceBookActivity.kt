@@ -9,9 +9,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import com.ebook.common.event.FROM_SEARCH
 import com.ebook.common.event.KeyCode
+import com.ebook.common.event.openBookDetail
 import com.ebook.common.ui.CommonUiTokens
+import com.ebook.common.ui.pageFooter
 import com.ebook.common.util.reportFailure
 import com.ebook.find.mvvm.viewmodel.ChoiceBookEffect
 import com.ebook.find.mvvm.viewmodel.ChoiceBookIntent
@@ -19,22 +20,12 @@ import com.ebook.find.mvvm.viewmodel.ChoiceBookState
 import com.ebook.find.mvvm.viewmodel.ChoiceBookViewModel
 import com.ebook.find.view.SearchBookItem
 import com.ebook.find.view.findNoticeText
-import com.therouter.TheRouter
 import com.therouter.router.Route
 import com.xrn1997.common.mvi.compose.BaseMviComposeActivity
 import com.xrn1997.common.ui.RefreshableList
-import com.xrn1997.common.ui.loadMoreFooterItem
 import dagger.hilt.android.AndroidEntryPoint
 
-/**
- * 分类书籍列表页（Compose 基类，经 [KeyCode.Find.CHOICE_PATH] 路由进入）。
- *
- * - 外壳：lib_common MVI Compose 基类统一提供 Toolbar/副作用/加载与空态覆盖层
- * - 参数：路由 withString 的 url/title 最终落到 intent.extras。url 由
- *   [ChoiceBookViewModel] 经 SavedStateHandle 读取（见 VM KDoc），title 在
- *   [onCreate] 直接读 extras 设工具栏标题（纯 View 状态，留在 View 层）
- *   （不用 TheRouter @Autowired 注入：其生成代码对 String 产生"No cast needed"新警告）
- */
+/** 分类页沿用进入时的书源，标题从路由参数读取。 */
 @AndroidEntryPoint
 @Route(path = KeyCode.Find.CHOICE_PATH)
 class ChoiceBookActivity : BaseMviComposeActivity<
@@ -50,8 +41,13 @@ class ChoiceBookActivity : BaseMviComposeActivity<
         super.onCreate(savedInstanceState)
     }
 
+    override fun onOverlayRetry() {
+        viewModel.dispatch(ChoiceBookIntent.Refresh)
+    }
+
     override suspend fun handleEffect(effect: ChoiceBookEffect) {
         when (effect) {
+            is ChoiceBookEffect.ReportError -> reportFailure(TAG, effect.error) { showToast(it) }
             is ChoiceBookEffect.ShowNotice -> {
                 val text = findNoticeText(this, effect.notice)
                 reportFailure(TAG, effect.notice.cause, text) { showToast(it) }
@@ -86,23 +82,16 @@ class ChoiceBookActivity : BaseMviComposeActivity<
                 items(state.list, key = { it.noteUrl }) { searchBook ->
                     SearchBookItem(
                         searchBook = searchBook,
-                        // 本页整段会话锁定导航参数带进来的那一个源（见 ChoiceBookViewModel.sourceUrl），
-                        // 每条 origin 都是同一个名字，摆在条目里只是重复噪声
+                        onShelf = searchBook.noteUrl in state.shelfUrls,
                         showOrigin = false,
-                        onItemClick = {
-                            TheRouter.build(KeyCode.Book.DETAIL_PATH)
-                                .withInt("from", FROM_SEARCH)
-                                .withObject("data", searchBook)
-                                .navigation(this@ChoiceBookActivity)
-                        },
+                        onItemClick = { searchBook.openBookDetail(this@ChoiceBookActivity) },
                         onAddShelf = { viewModel.dispatch(ChoiceBookIntent.AddBookToShelf(searchBook)) }
                     )
                 }
-                // 触底加载反馈：加载中 / 失败重试 / 没有更多
-                loadMoreFooterItem(
-                    isLoadingMore = state.refresh.isLoadingMore,
-                    loadMoreFailed = state.refresh.loadMoreFailed,
-                    hasMoreData = state.refresh.hasMoreData,
+                if (state.list.isNotEmpty()) pageFooter(
+                    listState = listState,
+                    refresh = state.refresh,
+                    onLoadMore = { viewModel.dispatch(ChoiceBookIntent.LoadMore) },
                     onRetry = { viewModel.dispatch(ChoiceBookIntent.RetryLoadMore) },
                 )
             }

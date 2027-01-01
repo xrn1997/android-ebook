@@ -1,29 +1,19 @@
 package com.ebook.me.mvvm.viewmodel
 
 import androidx.lifecycle.viewModelScope
+import com.ebook.common.domain.SessionReader
 import com.ebook.common.domain.ThemeMode
 import com.ebook.common.domain.ThemeModeManager
-import com.ebook.common.domain.UserSessionManager
-import com.ebook.common.repository.ProfileRepository
 import com.ebook.common.repository.ShelfRepository
 import com.xrn1997.common.mvi.MviViewModel
 import com.xrn1997.common.mvi.NoEffect
 import com.xrn1997.common.mvi.NoIntent
 import com.xrn1997.common.mvi.UiState
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.launch
 import javax.inject.Inject
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 
-/**
- * 我的页 UI 状态（单一数据源）。
- *
- * 把头像/昵称的回退规则从 Composable 收敛到 ViewModel：
- * - 昵称以 [ProfileRepository]（登录/改昵称链路写入）为主，[com.ebook.common.domain.UserSession] 兜底，
- *   覆盖老数据只存在 user_session SP 文件、未同步到 spUtils 的迁移场景
- * - 头像同理；为空时 UI 回退默认头像
- */
 data class MeUiState(
     /** 是否已登录 */
     val isLoggedIn: Boolean = false,
@@ -62,8 +52,7 @@ data class MePageState(
  */
 @HiltViewModel
 class MePageViewModel @Inject constructor(
-    profileRepository: ProfileRepository,
-    userSessionManager: UserSessionManager,
+    userSessionManager: SessionReader,
     bookShelfRepository: ShelfRepository,
     themeModeManager: ThemeModeManager,
 ) : MviViewModel<MePageState, NoIntent, NoEffect>(
@@ -72,34 +61,27 @@ class MePageViewModel @Inject constructor(
 
     init {
         viewModelScope.launch {
-            combine(
-                userSessionManager.isLoggedIn,
-                userSessionManager.currentUser,
-                profileRepository.nickname,
-                profileRepository.pictureUrl,
-            ) { isLoggedIn, user, nickname, pictureUrl ->
-                MeUiState(
-                    isLoggedIn = isLoggedIn,
-                    nickname = nickname.ifEmpty { user?.nickname.orEmpty() },
-                    username = user?.username.orEmpty(),
-                    avatarUrl = pictureUrl.ifEmpty { user?.avatar.orEmpty() },
-                    userId = if (isLoggedIn) user?.userId ?: 0L else 0L,
-                )
-            }.collect { me ->
-                setState { copy(meState = me) }
+            userSessionManager.currentUser.collectLatest { user ->
+                if (user == null) {
+                    setState { copy(meState = MeUiState()) }
+                    return@collectLatest
+                }
+                user.profile.collect { profile ->
+                    val me = MeUiState(
+                        isLoggedIn = true,
+                        nickname = profile.nickname,
+                        username = user.username,
+                        avatarUrl = profile.avatar,
+                        userId = user.userId,
+                    )
+                    setState { copy(meState = me) }
+                }
             }
         }
         viewModelScope.launch {
-            bookShelfRepository.observeBookShelf()
-                .map { books ->
-                    ReadingStats(
-                        shelfCount = books.size,
-                        recentBookName = books.firstOrNull()?.bookInfo?.name,
-                    )
-                }
-                .collect { stats ->
-                    setState { copy(readingStats = stats) }
-                }
+            bookShelfRepository.observeShelfStats().collect { stats ->
+                setState { copy(readingStats = ReadingStats(stats.shelfCount, stats.recentBookName)) }
+            }
         }
         viewModelScope.launch {
             themeModeManager.themeMode.collect { mode ->

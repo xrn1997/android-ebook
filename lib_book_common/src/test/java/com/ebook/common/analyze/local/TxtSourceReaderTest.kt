@@ -6,24 +6,19 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
+import java.nio.charset.Charset
 
-/**
- * [TxtSourceReader] 的往返测试：源文件 → 切分落盘 → 再读回。
- *
- * 这里锁的是**整条链**而不只是切分：章文件必须能被 `readChapter` 原样读回，
- * 且 `content_ref` 与 `BookStore.chapterRef` 严格一致（不一致会导致索引指向不存在的文件，
- * 症状是"导入成功但翻开是空白页"）。
- */
 class TxtSourceReaderTest {
 
     @get:Rule val tmp = TemporaryFolder()
 
-    private lateinit var booksRoot: File
     private lateinit var store: BookStore
     private lateinit var reader: TxtSourceReader
 
@@ -32,30 +27,25 @@ class TxtSourceReaderTest {
 
     @Before
     fun setUp() {
-        booksRoot = tmp.newFolder("books")
-        store = BookStore(booksRoot)
+        store = BookStore(tmp.newFolder("books"))
         reader = TxtSourceReader(store)
     }
 
     @Test
-    fun `buildChapters 落盘章文件且 contentRef 与 BookStore 的 chapterRef 一致`() = runTest {
-        val source = txt("第一章 起\n正文甲\n\n第二章 承\n正文乙")
+    fun `首行 BOM 不多切一章，标题与正文按顺序读回`() = runTest {
+        val source = txt("\uFEFF第一章 起\n正文甲\n\n第二章 承\n正文乙")
 
-        val entries = reader.buildChapters(BookSourceFile(source, "UTF-8"), sink(bookId)).toList()
+        val entries = reader.buildChapters(BookSourceFile(source, reader.probeCharset(source)), sink()).toList()
 
         assertEquals(listOf(0, 1), entries.map { it.index })
         assertEquals(listOf("第一章 起", "第二章 承"), entries.map { it.title })
-        assertEquals(
-            listOf(store.chapterRef(bookId, 0), store.chapterRef(bookId, 1)),
-            entries.map { it.contentRef }
-        )
-        assertEquals(listOf("正文甲"), store.readParagraphs(location, 0))
+        assertEquals(listOf("正文甲", "正文乙"), entries.map { reader.readChapter(it, location).paragraphs.single() })
     }
 
     @Test
     fun `readChapter 返回无缩进段落与带缩进 displayText`() = runTest {
         val source = txt("第一章 起\n正文甲 保留空格\n正文乙")
-        val entry = reader.buildChapters(BookSourceFile(source, "UTF-8"), sink(bookId)).toList().single()
+        val entry = reader.buildChapters(BookSourceFile(source, "UTF-8"), sink()).toList().single()
 
         val content = reader.readChapter(entry, location)
 
@@ -76,7 +66,7 @@ class TxtSourceReaderTest {
         // spec §4 §8：章文件是"切分后、清洗前"的原文切片，清洗只在读取管线做一次。
         // 一旦这里改回清洗，行内空格与缩进信息就永久丢失（旧实现的不可逆损毁）
         val source = txt("第一章 起\n　　正文  双空格  \n\n　　第二段")
-        val entry = reader.buildChapters(BookSourceFile(source, "UTF-8"), sink(bookId)).toList().single()
+        val entry = reader.buildChapters(BookSourceFile(source, "UTF-8"), sink()).toList().single()
 
         val stored = store.readParagraphs(location, entry.index)
         assertEquals(listOf("　　正文  双空格  ", "　　第二段"), stored)
@@ -84,18 +74,27 @@ class TxtSourceReaderTest {
     }
 
     @Test
-    fun `readMetadataOf 从文件名解析出书名与作者`() {
-        val source = File(booksRoot, "《星辰变》作者：我吃西红柿.txt").apply { writeText("第一章 x\n正文") }
-
-        val meta = TxtSourceReader.readMetadataOf(source)
-
-        assertEquals("星辰变", meta.title)
-        assertEquals("我吃西红柿", meta.author)
+    fun `旧 GBK 原件经过探测和切章后中文保持原样`() = runTest {
+        val paragraph = "风起云涌的年代，正文需要足够长才能被探测算法判定出编码特征。"
+        val source = tmp.newFile("旧书.txt").apply {
+            writeText("第一章 起\n$paragraph", Charset.forName("GBK"))
+        }
+        val input = BookSourceFile(source, reader.probeCharset(source))
+        val entry = reader.buildChapters(input, sink()).toList().single()
+        assertEquals(listOf(paragraph), reader.readChapter(entry, location).paragraphs)
     }
 
-    private fun sink(bookId: String) = object : ChapterSink {
+    @Test
+    fun `不支持的历史编码在写入前报错并指出编码名`() = runTest {
+        val input = BookSourceFile(txt("第一章\n正文"), "no-such-charset")
+        val failure = runCatching { reader.buildChapters(input, sink()).toList() }.exceptionOrNull()
+        assertTrue(failure is IOException && failure.message.orEmpty().contains(input.charset))
+        assertFalse(store.chapterFile(location, 0).exists())
+    }
+
+    private fun sink() = object : ChapterSink {
         override suspend fun write(index: Int, paragraphs: List<String>): String {
-            store.writeChapter(BookLocation(bookId, BookFormat.TXT, BookShelfEntity.LOCAL_TAG), index, paragraphs)
+            store.writeChapter(location, index, paragraphs)
             return store.chapterRef(bookId, index)
         }
     }

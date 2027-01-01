@@ -17,38 +17,32 @@
 package com.xrn1997.convention
 
 import com.android.build.api.dsl.CommonExtension
+import com.android.build.api.variant.AndroidComponentsExtension
+import com.android.build.api.variant.HasHostTestsBuilder
+import com.android.build.api.variant.HostTestBuilder
 import org.gradle.api.Project
 import org.gradle.api.provider.Provider
 import org.gradle.kotlin.dsl.configure
 import org.gradle.kotlin.dsl.dependencies
 import org.jetbrains.kotlin.compose.compiler.gradle.ComposeCompilerGradlePluginExtension
 
-/**
- * Configure Compose-specific options
- */
-internal fun Project.configureAndroidCompose(
-    commonExtension: CommonExtension,
-) {
-    commonExtension.apply {
-        buildFeatures.apply {
-            compose = true
-        }
+internal fun Project.configureAndroidCompose(android: CommonExtension) {
+    android.buildFeatures.compose = true
+    // Preview 按变体从单测组件读取资源，Release 也需要该组件。
+    android.testOptions.unitTests.isIncludeAndroidResources = true
+    extensions.getByType(AndroidComponentsExtension::class.java).beforeVariants { variant ->
+        val tests = (variant as? HasHostTestsBuilder)?.hostTests
+        val unitTest = tests?.get(HostTestBuilder.UNIT_TEST_TYPE)
+            ?: error("$path 的 ${variant.name} 缺少 Compose Preview 所需的单测组件")
+        unitTest.enable = true
+    }
 
-        dependencies {
-            val bom = libs.findLibrary("androidx-compose-bom").get()
-            "implementation"(platform(bom))
-            // 与 disableUnnecessaryAndroidTests 保持一致：无 androidTest 源码目录时该变体被禁用，
-            // 注入会被 AGP 忽略并告警 "androidTestImplementation dependencies are ignored..."
-            if (projectDir.resolve("src/androidTest").exists()) {
-                "androidTestImplementation"(platform(bom))
-            }
-            "implementation"(libs.findLibrary("androidx-compose-ui-tooling-preview").get())
-            "debugImplementation"(libs.findLibrary("androidx-compose-ui-tooling").get())
-        }
-
-        // 不在此设 testOptions.unitTests.isIncludeAndroidResources 的默认值：全量开启会拖慢所有模块
-        // 的配置阶段。需要读合并资源/assets 的模块自行开启（如 module_book 取 R.string.*、
-        // module_me 装版本号），各自的理由写在自己的 build 文件里
+    dependencies {
+        val bom = libs.findLibrary("androidx-compose-bom").get()
+        "implementation"(platform(bom))
+        if (hasDeviceTests) "androidTestImplementation"(platform(bom))
+        "implementation"(libs.findLibrary("androidx-compose-ui-tooling-preview").get())
+        "debugImplementation"(libs.findLibrary("androidx-compose-ui-tooling").get())
     }
 
     extensions.configure<ComposeCompilerGradlePluginExtension> {
@@ -67,9 +61,5 @@ internal fun Project.configureAndroidCompose(
         project.providers.gradleProperty("enableComposeCompilerReports").onlyIfTrue()
             .relativeToRootProject("compose-reports")
             .let(reportsDestination::set)
-
-        @Suppress("UnstableApiUsage")
-        stabilityConfigurationFiles
-            .add(isolated.rootProject.projectDirectory.file("compose_compiler_config.conf"))
     }
 }

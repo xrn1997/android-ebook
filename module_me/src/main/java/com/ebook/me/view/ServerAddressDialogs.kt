@@ -11,28 +11,22 @@ import com.ebook.common.R as CommonR
 import com.ebook.me.R
 import kotlin.system.exitProcess
 
-/**
- * 服务器地址页的两个对话框：清除配置二次确认 与 不可取消的重启提示。
- *
- * 编辑表单不在这里——它是 [ServerAddressScreen] 的页面本体：地址与明文警告是要看的内容，
- * 不该收在弹层里（用户点进设置行就是为了看/改地址）。保存/清除配置的结果由页面处置，
- * 本文件不持有任何业务状态。
- */
-
-/** 清除配置二次确认：清自定义地址 + 退出登录 + 强制重启，不能像普通按钮一样一点即走。 */
 @Composable
-fun ServerAddressResetConfirmDialog(
+internal fun ServerAddressConfirmDialog(
+    title: String,
+    message: String,
+    action: String,
     isBusy: Boolean,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     AlertDialog(
         onDismissRequest = { if (!isBusy) onDismiss() },
-        title = { Text(stringResource(R.string.setting_server_address_reset_confirm_title)) },
-        text = { Text(stringResource(R.string.setting_server_address_reset_confirm_message)) },
+        title = { Text(title) },
+        text = { Text(message) },
         confirmButton = {
             TextButton(onClick = onConfirm, enabled = !isBusy) {
-                Text(stringResource(R.string.setting_server_address_reset_confirm_action))
+                Text(action)
             }
         },
         dismissButton = {

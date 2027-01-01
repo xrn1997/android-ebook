@@ -26,9 +26,11 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.tooling.preview.PreviewParameter
 import androidx.compose.ui.tooling.preview.PreviewParameterProvider
 import androidx.compose.ui.unit.dp
+import com.ebook.api.service.user.missingPayloadAs
 import com.ebook.common.R as CommonR
 import com.ebook.common.event.KeyCode
 import com.ebook.common.ui.preview.AppPreview
+import com.ebook.common.util.reportFailure
 import com.ebook.me.R
 import com.ebook.me.mvvm.viewmodel.ModifyEffect
 import com.ebook.me.mvvm.viewmodel.ModifyIntent
@@ -71,7 +73,10 @@ class ModifyNicknameActivity :
 
     override suspend fun handleEffect(effect: ModifyEffect) {
         when (effect) {
-            is ModifyEffect.ShowToast -> showToast(effect.text)
+            is ModifyEffect.Submitted -> effect.result
+                .missingPayloadAs(getString(R.string.modify_nickname_failed))
+                .onSuccess { showToast(getString(R.string.modify_nickname_success)) }
+                .onFailure { error -> reportFailure("ModifyNickname", error) { showToast(it) } }
             ModifyEffect.Finish -> finish()
         }
     }

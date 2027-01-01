@@ -24,6 +24,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ebook.book.R
+import com.ebook.common.R as CommonR
 import com.ebook.common.ui.CommonUiTokens
 
 /**
@@ -89,7 +90,7 @@ internal fun BoxScope.ReaderPaperState(
                 )
                 Spacer(modifier = Modifier.height(14.dp))
                 Text(
-                    text = stringResource(R.string.reader_load_failed),
+                    text = stringResource(R.string.library_progress_unavailable_title),
                     color = textColor.copy(alpha = 0.8f),
                     fontSize = 16.sp,
                 )
@@ -109,7 +110,7 @@ internal fun BoxScope.ReaderPaperState(
                         .padding(horizontal = 22.dp, vertical = 10.dp),
                 ) {
                     Text(
-                        text = stringResource(R.string.retry),
+                        text = stringResource(CommonR.string.retry),
                         color = textColor.copy(alpha = 0.85f),
                         fontSize = 14.sp,
                     )

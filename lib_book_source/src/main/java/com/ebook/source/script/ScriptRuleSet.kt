@@ -140,7 +140,7 @@ internal data class ScriptRuleSet(
             val root = try {
                 ScriptJson.parseToJsonElement(rawJson)
             } catch (e: Exception) {
-                throw ScriptRuleParseException("脚本书源 JSON 无法解析：${e.message}", e)
+                throw ScriptRuleParseException("脚本书源 JSON 无法解析", e)
             }
             val obj = root as? JsonObject
                 ?: throw ScriptRuleParseException(

@@ -1,7 +1,13 @@
 package com.ebook.di
 
 import com.ebook.api.library.LibraryNetwork
-import com.ebook.api.library.LibrarySync
+import com.ebook.api.library.LibraryCatalog
+import com.ebook.api.library.LibraryDocuments
+import com.ebook.api.library.LibraryExport
+import com.ebook.api.library.LibraryKeys
+import com.ebook.api.library.LibraryProgress
+import com.ebook.api.library.LibraryRevisions
+import com.ebook.api.library.LibrarySharing
 import com.ebook.api.service.user.AccountPassword
 import com.ebook.api.service.user.AccountProfile
 import com.ebook.api.service.user.AccountSignIn
@@ -55,7 +61,25 @@ internal interface NetworkModule {
     fun bindComment(impl: CommentNetwork): CommentDataSource
 
     @Binds
-    fun bindLibrary(impl: LibraryNetwork): LibrarySync
+    fun bindLibraryRevisions(impl: LibraryNetwork): LibraryRevisions
+
+    @Binds
+    fun bindLibraryCatalog(impl: LibraryNetwork): LibraryCatalog
+
+    @Binds
+    fun bindLibraryDocuments(impl: LibraryNetwork): LibraryDocuments
+
+    @Binds
+    fun bindLibraryProgress(impl: LibraryNetwork): LibraryProgress
+
+    @Binds
+    fun bindLibrarySharing(impl: LibraryNetwork): LibrarySharing
+
+    @Binds
+    fun bindLibraryKeys(impl: LibraryNetwork): LibraryKeys
+
+    @Binds
+    fun bindLibraryExport(impl: LibraryNetwork): LibraryExport
 
     @Binds
     fun bindRelease(impl: ReleaseNetwork): ReleaseDataSource

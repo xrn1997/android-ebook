@@ -12,6 +12,7 @@ import androidx.compose.ui.test.performScrollTo
 import com.ebook.api.library.LibraryBook
 import com.ebook.api.library.LibraryPosition
 import com.ebook.book.R
+import com.ebook.common.R as CommonR
 import com.ebook.common.ui.preview.AppPreview
 import com.ebook.db.entity.BookShelfEntity
 import com.ebook.db.entity.ChapterListEntity
@@ -52,7 +53,7 @@ class LibraryProgressRenderTest {
         rule.setContent { AppPreview { LibraryProgressScreen(ProgressState(review)) { actions.add(it) } } }
         node(R.string.library_progress_upload).performScrollTo().performClick()
         rule.onNodeWithText(rule.activity.getString(R.string.library_progress_replace, 4)).assertIsDisplayed()
-        node(android.R.string.cancel).performClick()
+        node(CommonR.string.cancel).performClick()
         rule.runOnIdle { assertTrue(actions.isEmpty()) }
         node(R.string.library_progress_upload).performScrollTo().performClick()
         node(R.string.library_progress_confirm).performClick()

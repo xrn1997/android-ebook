@@ -4,12 +4,14 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import com.ebook.api.library.LibraryBook
 import com.ebook.api.library.LibraryPosition
-import com.ebook.api.library.LibrarySync
+import com.ebook.api.library.LibraryProgress
 import com.ebook.api.utils.CoroutineAdapter
-import com.ebook.book.reader.ReaderResume
-import com.ebook.common.domain.UserSessionManager
+import com.ebook.book.reader.BookReadIntent
+import com.ebook.book.reader.ReaderPosition
+import com.ebook.common.domain.SessionReader
 import com.ebook.common.repository.ShelfRepository
 import com.ebook.db.entity.BookShelfEntity
+import com.ebook.db.event.DBCode
 import com.xrn1997.common.mvi.MviViewModel
 import com.xrn1997.common.mvi.UiEffect
 import com.xrn1997.common.mvi.UiIntent
@@ -21,8 +23,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -30,13 +30,14 @@ internal data class ProgressReview(
     val book: LibraryBook,
     val remote: LibraryPosition?,
     val localUrl: String?,
+    val localEntryId: String?,
     val localDate: Long?,
     val localPage: Int?,
     val local: ChapterPosition?,
     val target: ProgressTarget?,
     val targetRef: String?,
+    val saved: ChapterPosition?,
 ) {
-    val saved = remote?.let { ChapterPosition.parse(book, it.locator) }
     val unsupported = remote != null && saved == null
     val canUpload = local != null && !unsupported && local != saved
     val canVerify = localUrl == null && book.format in setOf("txt", "epub")
@@ -47,9 +48,9 @@ internal data class ProgressReview(
             val location = remote?.let { ChapterPosition.parse(book, it.locator) }
             val target = if (shelf != null) location?.resolve(shelf) else null
             return ProgressReview(
-                book, remote, shelf?.noteUrl, shelf?.finalDate, shelf?.durChapterPage,
+                book, remote, shelf?.noteUrl, shelf?.entryId, shelf?.finalDate, shelf?.durChapterPage,
                 shelf?.let(ChapterPosition::local), target,
-                target?.let { shelf?.chapterList?.getOrNull(it.chapter)?.contentRef },
+                target?.let { shelf?.chapterList?.get(it.chapter)?.contentRef }, location,
             )
         }
     }
@@ -72,31 +73,32 @@ internal sealed interface ProgressIntent : UiIntent {
 
 internal sealed interface ProgressEffect : UiEffect {
     data object Close : ProgressEffect
-    data class Read(val resume: ReaderResume) : ProgressEffect
+    data class Read(val entry: BookReadIntent.OpenFromStore) : ProgressEffect
     data class Failure(val cause: Throwable) : ProgressEffect
 }
 
 @HiltViewModel
 internal class LibraryProgressViewModel @Inject constructor(
     savedState: SavedStateHandle,
-    private val sessions: UserSessionManager,
-    private val api: LibrarySync,
+    private val sessions: SessionReader,
+    private val api: LibraryProgress,
     private val shelves: ShelfRepository,
     private val files: dagger.Lazy<LibraryFiles>,
 ) : MviViewModel<ProgressState, ProgressIntent, ProgressEffect>(ProgressState()) {
+    private val owner = sessions.currentUser.value
     private val expectedUser = savedState.get<Long>("reader_id") ?: 0L
     private val bookId = savedState.get<Long>("book_id") ?: 0L
     private var work: Job? = null
     private var closed = false
 
     internal fun active(): Boolean = !closed && expectedUser > 0 && bookId > 0 &&
-        sessions.currentUser.value?.userId == expectedUser
+        owner?.userId == expectedUser && sessions.currentUser.value === owner
 
     override fun onFirstLoad() {
         viewModelScope.launch {
-            sessions.currentUser.map { it?.userId }.distinctUntilChanged().collect { user ->
+            sessions.currentUser.collect {
                 if (closed) return@collect
-                if (user != expectedUser || !active()) {
+                if (!active()) {
                     closed = true
                     work?.cancel()
                     setState { ProgressState() }
@@ -111,7 +113,7 @@ internal class LibraryProgressViewModel @Inject constructor(
         val confirm = intent as? ProgressIntent.Confirm
         if (confirm != null && confirm.baseline != currentState.review) return
         setState { copy(busy = true, notice = null) }
-        work = viewModelScope.launch {
+        work = viewModelScope.launch(checkNotNull(owner).session) {
             try {
                 val book = api.book(bookId)
                 ensureReader()
@@ -157,8 +159,9 @@ internal class LibraryProgressViewModel @Inject constructor(
                 ensureReader()
                 show(ProgressReview.compare(review.book, saved, row), ProgressNotice.UPLOADED)
             }
-            ProgressAction.READ -> if (row != null && review.target != null) {
-                sendEffect(ProgressEffect.Read(review.target.resume(row)))
+            ProgressAction.READ -> if (row != null && review.target != null && review.targetRef != null) {
+                val position = ReaderPosition(review.targetRef, DBCode.BookContentView.DUR_PAGE_INDEX_BEGIN, review.target.anchor)
+                sendEffect(ProgressEffect.Read(BookReadIntent.OpenFromStore(row.noteUrl, row.entryId, position)))
             }
             ProgressAction.VERIFY -> if (review.canVerify) {
                 val matched = files.get().verifyOriginal(review.book)
@@ -179,7 +182,7 @@ internal class LibraryProgressViewModel @Inject constructor(
 
     private suspend fun shelfFor(book: LibraryBook): BookShelfEntity? = withContext(Dispatchers.IO) {
         val url = if (book.format == "network") book.url else {
-            shelves.getAllBooks().singleOrNull(book::matches)?.noteUrl ?: return@withContext null
+            shelves.findOriginalUrl(book.format.uppercase(), book.sha256) ?: return@withContext null
         }
         shelves.getBookWithDetails(url)?.takeIf(book::matches)
     }

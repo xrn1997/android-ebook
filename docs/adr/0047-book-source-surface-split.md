@@ -27,7 +27,7 @@ Status: accepted
 ## 下游影响
 
 - 生产注入点全部改注入窄面：取源/搜索/分类路径注入 `SourceResolver`，书城注入 `SourceCatalog` + `SourceAdmin`，设置页注入 `SourceCatalog`，书源管理页另加 `SourceAdmin`/`SourceCodec`；方法体与页面行为不变。
-- 具名与内联测试替身只实现各自实际调用的面；装饰器式替身（`SourceBindingTest` 的匿名委托、`ReadingProgressFlowTest` 的 `Proxy`）随之收窄到 `SourceResolver`。
+- 测试替身只实现调用方依赖的面。阅读与详情用例共用实现 `SourceResolver` 的 `FakeBookSourceManager`。
 - `BookSourceManagerImplTest` 仍以聚合类型测试实现本身；原先直接调用被删方法的用例改用 `getAllSources()` / `observeSources()` 断言，锁住的语义（实体列覆盖、禁用不切断归属、脚本行不进规则面）不变。
 - Hilt 原有的聚合绑定由四个窄面绑定取代：四者共享同一个 `@Singleton` 实现，parser 缓存与默认源仍只有一份。
 - `docs/architecture.md`、ADR-0016/0029 与相关 KDoc 的方法名同步改指四面；聚合类型只作为测试入口存在，生产代码不注入它。

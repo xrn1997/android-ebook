@@ -1,41 +1,29 @@
-import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import com.android.build.api.artifact.SingleArtifact
+import groovy.json.JsonSlurper
+import java.util.zip.ZipFile
+import com.xrn1997.convention.useMockNetwork
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
 
 plugins {
     alias(libs.plugins.xrn1997.android.application)
-    alias(libs.plugins.ksp)
     id("therouter")
     alias(libs.plugins.xrn1997.hilt)
 }
 
-/**
- * 应用版本名——**发版时唯一要改的一处**。定档判据（用户视角三问）见 docs/versioning-practice.md 与 CONTRIBUTING.md，
- * 规范依据与各段边界见 `docs/versioning-practice.md`。
- */
+// 发版只改这一处。版本判据见 docs/versioning-practice.md。
 val APP_VERSION_NAME = "1.4.0"
 
-/**
- * 由 [APP_VERSION_NAME] 反解 `versionCode`：`MAJOR*1_000_000 + MINOR*1_000 + PATCH`（各段上限 999）。
- *
- * 为什么不让两处各写一遍：`versionCode` 必须严格递增，改了版本名却忘改 code（或反之）会造出
- * 「装了旧版就再也装不上新版」的静默故障，构建期没有任何提示。算式、为什么是三位进制而不是两位
- * （两位进制下 `1.100.0` 与 `2.0.0` 会算出同一个 code）见 `docs/versioning-practice.md` §10.3。
- *
- * 预发布后缀（`1.4.0-rc.1`）**不参与计算**：rc 与同号正式版共用同一个 code。本仓发行物走 GitHub
- * Release 分发，同 code 覆盖安装是允许的；若哪天需要区分，得另占一位。
- */
 fun versionCodeOf(versionName: String): Int {
-    val segments = versionName.substringBefore('-').split('.')
-    require(segments.size == 3) {
-        "versionName 必须是三段式 MAJOR.MINOR.PATCH，当前为「$versionName」"
+    val parts = versionName.substringBefore('-').split('.')
+    require(parts.size == 3) { "版本号需要三段数字：$versionName" }
+    val (major, minor, patch) = parts.map { part ->
+        part.toIntOrNull()?.takeIf { it >= 0 && it.toString() == part }
+            ?: error("版本号含非法数字段：$versionName")
     }
-    val numbers = segments.map { segment ->
-        segment.toIntOrNull() ?: error("versionName 的每一段都必须是数字，当前为「$versionName」")
-    }
-    val (major, minor, patch) = numbers
-    require(major in 0..2100) { "MAJOR 超出 0..2100：$major" }
-    require(minor in 0..999) { "MINOR 超出 0..999：$minor" }
-    require(patch in 0..999) { "PATCH 超出 0..999：$patch" }
-    return major * 1_000_000 + minor * 1_000 + patch
+    require(minor <= 999 && patch <= 999) { "MINOR 和 PATCH 不能超过 999：$versionName" }
+    val code = major * 1_000_000L + minor * 1_000L + patch
+    require(code in 1..2_100_000_000L) { "versionCode 超出范围：$code" }
+    return code.toInt()
 }
 
 android {
@@ -44,7 +32,6 @@ android {
         applicationId = "com.ebook"
         versionName = APP_VERSION_NAME
         versionCode = versionCodeOf(APP_VERSION_NAME)
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     flavorDimensions += "network"
     productFlavors {
@@ -56,25 +43,8 @@ android {
             applicationIdSuffix = ".mock"
         }
     }
-    buildTypes {
-        release {
-            // 集成态 R8 执行者；崩溃排查依赖 build/outputs/mapping/ 的 mapping.txt（见 ADR-0024）
-            isMinifyEnabled = true
-            proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro"
-            )
-        }
-    }
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
-    }
-}
-kotlin {
-    compilerOptions {
-        jvmTarget = JvmTarget.fromTarget("17")
-    }
+    sourceSets.getByName("mock").useMockNetwork(project)
+    buildTypes.getByName("release").proguardFile("proguard-rules.pro")
 }
 val isModule = project.findProperty("isModule").toString().toBoolean()
 dependencies {
@@ -88,9 +58,49 @@ dependencies {
         implementation(project(":module_book"))
         implementation(project(":module_login"))
     }
+}
 
+val releaseApks = objects.directoryProperty()
+androidComponents.onVariants(androidComponents.selector().withName("realRelease")) {
+    releaseApks.set(it.artifacts.get(SingleArtifact.APK))
+}
 
-    testImplementation(libs.junit)
-    androidTestImplementation(libs.androidx.test.ext.junit)
-    androidTestImplementation(libs.androidx.test.espresso.core)
+// 联调允许验证混淆，正式验收只接受指定坐标和真实数据源。
+tasks.register("verifyRelease") {
+    group = "verification"
+    description = "验证正式 common 依赖并构建真实发布包与阅读模块设备测试包"
+    if (isModule || providers.gradleProperty("localCommon").orNull.toBoolean()) {
+        doLast { error("请使用 isModule=false 并关闭 localCommon 后验证正式发布") }
+        return@register
+    }
+
+    val common = libs.common.get()
+    val expected = "${common.module}:${common.version}"
+    val published = configurations.named("realReleaseRuntimeClasspath").map { runtime ->
+        runtime.incoming.resolutionResult.allComponents.any {
+            val id = it.id
+            id is ModuleComponentIdentifier && id.moduleIdentifier == common.module && id.version == common.version
+        }
+    }
+    dependsOn("assembleRealRelease", ":module_book:assembleDebugAndroidTest")
+    val mockAssets = rootProject.file("lib_ebook_api/src/mock/assets")
+    inputs.property("publishedCommon", published)
+    inputs.dir(releaseApks)
+    inputs.dir(mockAssets)
+    doLast {
+        check(published.get()) { "正式运行时未解析到发布依赖 $expected" }
+        val samples = mockAssets.walkTopDown().filter { it.isFile }
+            .map { "assets/" + it.relativeTo(mockAssets).invariantSeparatorsPath }.toSet()
+        val apks = releaseApks.get().asFileTree.matching { include("**/*.apk") }.files
+        check(apks.isNotEmpty()) { "找不到真实发布包" }
+        for (apk in apks) ZipFile(apk).use { zip ->
+            check(samples.none { zip.getEntry(it) != null }) { "${apk.name} 含 mock 资产" }
+            val routes = checkNotNull(zip.getEntry("assets/therouter/routeMap.json")) { "缺少路由表" }
+            val entries = zip.getInputStream(routes).use { JsonSlurper().parse(it) as List<*> }
+            val paths = entries.map { (it as Map<*, *>)["path"] as String }
+            check(paths.isNotEmpty() && paths.none(String::isBlank) && paths.distinct().size == paths.size) {
+                "路由表为空或路径冲突"
+            }
+        }
+    }
 }

@@ -1,8 +1,15 @@
 package com.ebook.common.store
 
-import com.ebook.common.analyze.local.BookLocation
 import com.ebook.common.analyze.local.BookFormat
+import com.ebook.common.analyze.local.BookLocation
+import com.ebook.common.analyze.local.ChapterContent
 import com.ebook.db.entity.BookShelfEntity
+import com.ebook.db.entity.ChapterAddress
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -12,14 +19,8 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.util.Locale
 
-/**
- * [BookStore] 单测（spec §4）。用 [TemporaryFolder] 冒充 `filesDir/books`，
- * 因此不需要 Robolectric 或设备。
- *
- * 重点锁三件容易做错的事：章文件往返**无损**（不掺入表现层字符）、`.tmp` 改名是唯一
- * 提交点、对账只删"DB 里已不存在的书"而绝不误删在册书。
- */
 class BookStoreTest {
 
     @get:Rule val tmp = TemporaryFolder()
@@ -43,20 +44,124 @@ class BookStoreTest {
     }
 
     @Test
+    fun `系统语言不改变新章路径 旧路径冲突时按目录中保存的引用读取`() {
+        val previous = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.forLanguageTag("ar-EG"))
+            assertEquals("books/$bookId/c00012.txt", store.chapterRef(bookId, 12))
+            val dir = store.bookDir(location).apply { mkdirs() }
+            File(dir, "c٠٠٠١٢.txt").writeText("原版")
+            File(dir, "c۰۰۰۱۳.txt").writeText("下一章")
+            store.writeChapter(location, 12, listOf("另一版"))
+            Locale.setDefault(Locale.US)
+            assertEquals(listOf("原版"), store.readParagraphs(location, 12, "books/$bookId/c٠٠٠١٢.txt"))
+            assertEquals(listOf("另一版"), store.readParagraphs(location, 12))
+            assertEquals(listOf("下一章"), store.readParagraphs(location, 13))
+        } finally {
+            Locale.setDefault(previous)
+        }
+    }
+
+    @Test
+    fun `旧快照之后提交的书不会被对账当作孤儿删除`() = runTest {
+        val snapshot = CompletableDeferred<Unit>()
+        val imported = CompletableDeferred<Unit>()
+        var live = emptySet<String>()
+        val cleanup = launch {
+            store.reconcile {
+                val seen = live
+                if (snapshot.complete(Unit)) imported.await()
+                seen
+            }
+        }
+        snapshot.await()
+        store.changeLibrary {
+            store.writeChapter(location, 0, listOf("正文"))
+            live = setOf(bookId)
+        }
+        imported.complete(Unit)
+        cleanup.join()
+        assertEquals(listOf("正文"), store.readParagraphs(location, 0))
+    }
+
+    @Test
     fun `章文件往返无损且不掺入渲染层缩进`() {
         val paragraphs = listOf("第一段 保留空格", "第二段")
         store.writeChapter(location, 0, paragraphs)
 
         assertEquals(paragraphs, store.readParagraphs(location, 0))
-        // 存储层不清洗也不加工：文件里不得出现渲染层缩进
-        val raw = File(root, "$bookId/c00000.txt").readText(Charsets.UTF_8)
-        assertFalse("章文件不得含全角缩进", raw.contains("\u3000\u3000"))
+        assertEquals("第一段 保留空格\n第二段", File(root, "$bookId/c00000.txt").readText())
     }
 
     @Test
-    fun `段落间以单个换行符分隔落盘`() {
-        store.writeChapter(location, 7, listOf("甲", "乙"))
-        assertEquals("甲\n乙", File(root, "$bookId/c00007.txt").readText(Charsets.UTF_8))
+    fun `后台重下和阅读器刷新失败都不影响并发离线阅读`() = runTest {
+        val book = BookLocation("book", BookFormat.NETWORK, "source")
+        store.loadNetworkChapter(book, 0, "ref", false) { listOf("离线正文") }
+        for (background in listOf(true, false)) {
+            val cache = ChapterContentCache()
+            val gate = CompletableDeferred<Unit>()
+            suspend fun read(force: Boolean): ChapterContent? {
+                val text = store.loadNetworkChapter(book, 0, "ref", force) {
+                    check(force)
+                    gate.await()
+                    if (background) throw java.io.IOException("断网")
+                    emptyList()
+                }
+                return text.takeIf { it.isNotEmpty() }?.let { ChapterContent("章", it) }
+            }
+            val refresh = launch(start = CoroutineStart.UNDISPATCHED) {
+                if (background) {
+                    assertTrue(runCatching { read(true) }.exceptionOrNull() is java.io.IOException)
+                } else {
+                    assertEquals(null, cache.getOrLoad("ref", true) { read(true) })
+                }
+            }
+            val reading = async(start = CoroutineStart.UNDISPATCHED) { cache.getOrLoad("ref") { read(false) } }
+            gate.complete(Unit)
+            refresh.join()
+            assertEquals(listOf("离线正文"), reading.await()?.paragraphs)
+        }
+    }
+
+    @Test
+    fun `强刷和删书都能阻止旧网络请求迟到写回`() = runTest {
+        val book = BookLocation("书", BookFormat.NETWORK, "源")
+        val slow = CompletableDeferred<List<String>>()
+        val old = async(start = CoroutineStart.UNDISPATCHED) {
+            store.loadNetworkChapter(book, 0, "first", false) { slow.await() }
+        }
+        store.loadNetworkChapter(book, 0, "first", true) { listOf("新") }
+        slow.complete(listOf("旧"))
+        old.await()
+        assertEquals(listOf("新"), store.readParagraphs(book, 0, "first"))
+
+        val loading = CompletableDeferred<List<String>>()
+        val next = async(start = CoroutineStart.UNDISPATCHED) {
+            store.loadNetworkChapter(book, 1, "second", false) { loading.await() }
+        }
+        val waiting = async(start = CoroutineStart.UNDISPATCHED) {
+            store.loadNetworkChapter(book, 1, "second", false) { listOf("重试") }
+        }
+        store.deleteBook(book)
+        next.cancel()
+        waiting.join()
+        assertFalse(store.hasChapter(book, 1, "second"))
+        assertFalse(store.bookDir(book).exists())
+    }
+
+    @Test
+    fun `整书缓存统计只认当前来源的非空正文，兼容旧章号但不串章`() = runTest {
+        val book = BookLocation("https://book.test", BookFormat.NETWORK, "source")
+        val chapters = listOf(1, 3, 4, 5, 6).map { ChapterAddress(it, "ref$it") }
+        File(store.bookDir(book).apply { mkdirs() }, "c٠٠٠٠١.txt").writeText("旧版缓存")
+        store.loadNetworkChapter(book, 3, "ref3", false) { listOf("正文") }
+        store.loadNetworkChapter(book, 4, "other", false) { listOf("另一章") }
+        store.loadNetworkChapter(book.copy(sourceUrl = "other"), 5, "ref5", false) { listOf("另一源") }
+        store.chapterFile(book, 6, "ref6").createNewFile()
+
+        assertEquals(setOf(1, 3), store.cachedChapterIndices(book, chapters.asSequence()))
+        store.startNetworkEntry(book.bookId)
+        assertEquals(setOf(3), store.cachedChapterIndices(book, chapters.asSequence()))
     }
 
     @Test
@@ -88,23 +193,12 @@ class BookStoreTest {
     }
 
     @Test
-    fun `deleteChapter 只失效该章不牵连其余章`() {
-        store.writeChapter(location, 0, listOf("甲"))
-        store.writeChapter(location, 1, listOf("乙"))
-
-        store.deleteChapter(location, 0)
-
-        assertFalse("被刷新的那章缓存必须失效", store.hasChapter(location, 0))
-        assertTrue("强刷一章不得牵连其余已缓存章节", store.hasChapter(location, 1))
-    }
-
-    @Test
-    fun `reconcile 只回收不在册目录与半成品残留不误删在册书`() {
+    fun `reconcile 只回收不在册目录与半成品残留不误删在册书`() = runTest {
         File(root, "$bookId/c00000.txt").apply { parentFile?.mkdirs(); writeText("在册") }
         File(root, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/c00000.txt").apply { parentFile?.mkdirs(); writeText("孤儿") }
         File(root, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.txt").writeText("半成品")
 
-        store.reconcile(setOf(bookId))
+        store.reconcile { setOf(bookId) }
 
         assertTrue(File(root, bookId).exists())
         assertFalse(File(root, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").exists())
@@ -112,7 +206,7 @@ class BookStoreTest {
     }
 
     @Test
-    fun `reconcile 不误删在册网络书的章缓存`() {
+    fun `reconcile 不误删在册网络书的章缓存`() = runTest {
         // 网络书的 bookId 就是 noteUrl，含路径分隔符，落盘后是嵌套目录（真机形态
         // `books/https:/www.bqquge.com/30/c00000.txt`），而 reconcile 只拿 booksRoot 的
         // **第一层目录名**与在册 bookId 全串比对——首段（`www.bqquge.com`）永远不等于
@@ -125,7 +219,7 @@ class BookStoreTest {
         store.writeChapter(network, 0, listOf("甲"))
         assertTrue("前置：网络书章文件已落盘", store.hasChapter(network, 0))
 
-        store.reconcile(setOf(noteUrl))
+        store.reconcile { setOf(noteUrl) }
 
         assertTrue("在册网络书的章缓存不得被对账回收", store.hasChapter(network, 0))
     }

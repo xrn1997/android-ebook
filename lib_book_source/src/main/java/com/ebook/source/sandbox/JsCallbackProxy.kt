@@ -1,5 +1,6 @@
 package com.ebook.source.sandbox
 
+import com.ebook.api.service.source.readResponse
 import com.ebook.source.script.AccessorKind
 import com.ebook.source.script.EvalContext
 import com.ebook.source.script.JsApiRejectedException
@@ -14,11 +15,9 @@ import com.ebook.source.script.ScriptUrlOptions
 import com.ebook.source.script.jsonText
 import com.ebook.source.script.toTextList
 import com.xrn1997.common.util.Logger
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -29,7 +28,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.net.URLEncoder
 import java.util.Locale
-import kotlin.time.Duration.Companion.milliseconds
+import kotlin.coroutines.EmptyCoroutineContext
 
 private const val TAG = "JsCallbackProxy"
 
@@ -40,68 +39,9 @@ private const val FORM_CONTENT_TYPE = "application/x-www-form-urlencoded; charse
 private val BODY_REQUIRED_METHODS = setOf("POST", "PUT", "PATCH")
 
 /**
- * 长连接的客户端与「本次任务的代理」之间唯一的换挡处。
- *
- * 存在的理由是一条类型冲突：`JsSandboxClient` 的 `hostHandler` 在构造时定死（它是一条 binder
- * 连接上的策略，连接活多久它活多久），而回调代理的状态必须是任务级的。两者不能是同一个对象，
- * 又不能按线程找（回调跑在 binder 线程池线程上，与发起 `execute` 的协程线程不同），
- * 所以「现在该交给谁」只能显式挂着。
- *
- * public 而非 internal：`lib_book_common` 的 Hilt 模块要先造它、再把它塞进 `JsSandboxClient`
- * 的 `hostHandler`，而依赖方的 test source set 不是 friend module，internal 类型出不去。
- * 本类只搬运，不含策略——所有拒绝与判定在 [HostHandler] 的实现里。
- *
- * 「同一时刻只有一个任务在飞」由 `JsSandboxClient` 的串行锁保证，这里就不必 CAS。
- * 将来谁放开那把锁的并发，这里必须换成按调用身份分发的表——出错的症状不是变慢，
- * 是**两个源的脚本互相看到对方的变量与当前页面**。
- */
-class HostCallbackRouter : HostHandler {
-
-    @Volatile
-    private var current: HostHandler? = null
-
-    override fun handle(api: String, argsJson: String): HostReply =
-        current?.handle(api, argsJson)
-            ?: HostReply(false, null, "主进程没有正在进行的脚本任务，$api 无处受理")
-
-    /** 在 [proxy] 任职期间执行 [block]（通常就是一次 `client.execute`），回块的结果 */
-    fun <T> withProxy(proxy: HostHandler, block: () -> T): T {
-        check(current == null) { "上一次任务的代理还没收尾：回调里再发起执行不受支持" }
-        current = proxy
-        return try {
-            block()
-        } finally {
-            current = null
-        }
-    }
-}
-
-/**
- * 主进程侧受理 host 回调的代理：脚本能对外界做的所有事都收在这一个类里。
- *
- * **[HostHandler] 的契约是「不得抛出」**：调用栈的另一头是 `:js` 进程里 `.so` 的 JNI 帧，异常
- * 穿出去最坏是带走整个执行器进程（Task 6 的客户端外面还兜了一层，两层都要在——少任何一层，
- * 症状都只是「这一源解不开、沙箱进程没」）。所以本类的失败一律是 `ok=false` 加一句可诊断的话。
- *
- * **实例作用域 = 单次解析任务**（一本书的一轮求值）：外呼计数、回调深度、当前页面基准都活在这里。
- * 做成源级复用，症状是「读完第一本书之后所有书的外呼配额已被用光」；做成进程级单例更糟——
- * `java.put` / `@put:` 的作用域会静默从任务级变成全局级，而规格 §5.2 定的就是任务级。
- *
- * **嵌套求值的 JS 闸门在调用方身上**：[evaluateNested] 必须收到一个**关掉 JS** 的求值器
- * （Task 10 装配时给）。沙箱只有一个 runtime 且此刻正攥在外层 `execute` 手上，嵌套再要一次 JS
- * 就是双向死锁；这条要求编译期传不出来，所以 `limits.maxCallbackDepth` 是它的绊线（正常恒为 1）。
- *
- * 可变字段一律 `@Volatile`：初值写在调用 `execute` 的线程上（构造时），之后的读写发生在受理回调的
- * binder 线程，而 binder 线程池**不保证连续两次回调落在同一条线程**。跨过这条边界的是 binder
- * 事务而不是本进程的 monitor，JMM 的 happens-before 不在我们手里。不加原子性是因为
- * 「同一时刻只有一帧在飞」已经排除了并发读-改-写，而那个前提只来自客户端的 `inFlight` 锁。
- *
- * 可见性：`internal` 够用。装配点（Task 10 的 `SandboxModule`）确实落在 `lib_book_common`，
- * 但跨过模块边界的只有 public 的 [HostCallbackRouter] 与 `JsSandboxHost`；本类的实例由同模块的
- * `SandboxScriptJs` 造出并直接交给转子（`JsSandboxHost.bridgeFor` 是 internal 成员，签名上出现
- * internal 类型合法），因此 `JsCallbackProxy`、`HeadStatusProbe`、`SourceNetworkExit`、
- * `SandboxScriptJs`、`JsNetworkGuard`、`SourceHostAllowlist` 一律留在 internal——
- * 上浮面越小，将来改回调协议时被牵住的调用点越少。
+ * 一次解析任务独享的回调代理。外呼配额和变量不会跨书源复用。
+ * 回调可能落在不同 Binder 线程上，串行执行保证单写，跨线程读取依赖 volatile。
+ * 求值规则时不得再次调用 JS，外层执行仍占有唯一的 runtime。
  */
 internal class JsCallbackProxy(
     /** 源级复用件：无状态，只答「这个 URL / 这个地址能不能碰」 */
@@ -133,6 +73,7 @@ internal class JsCallbackProxy(
      * 静默空值会让脚本以为「这一站没有会话」而去重登一遍，症状是无限循环登录。
      */
     private val cookies: SourceCookieJar? = null,
+    private val task: Job? = null,
 ) : HostHandler {
 
     @Volatile
@@ -159,22 +100,22 @@ internal class JsCallbackProxy(
         if (capability.target == JsApiTarget.COMPUTE) {
             return refuse("「$api」是执行器进程内的纯计算能力，不经主进程")
         }
-        // runBlocking：handle 是同步的（HostHandler 契约）而传输层是 suspend。
-        // 阻塞的是受理回调的 binder 线程（onTransact 落进来的那一条，不是主线程），
-        // IO 在 Dispatchers.IO 上——前提同样是「永不在主线程调沙箱」（Task 6 的主线程守卫）。
-        return runCatching { runBlocking { dispatch(capability, argsOf(capability, argsJson)) } }
-            .getOrElse { failure ->
-                if (failure is JsApiRejectedException) {
-                    // 自己写的拒绝话术已经说过人话，原样回，不再套一层类型名
-                    refuse(failure.message ?: "能力调用被主进程拒绝")
-                } else {
-                    refuse(
-                        failure.message?.takeIf { it.isNotBlank() }
-                            ?.let { "${failure.javaClass.simpleName}：${it.take(120)}" }
-                            ?: "主进程代理失败（${failure.javaClass.simpleName}）",
-                    )
-                }
+        // Binder 回调不继承调用方协程。显式继承取消信号，普通失败留在回调内交给 JS 处理。
+        return runCatching {
+            runBlocking(task ?: EmptyCoroutineContext) {
+                runCatching { dispatch(capability, argsOf(capability, argsJson)) }
+            }.getOrThrow()
+        }.getOrElse { failure ->
+            if (failure is JsApiRejectedException) {
+                refuse(failure.message ?: "能力调用被主进程拒绝")
+            } else {
+                refuse(
+                    failure.message?.takeIf { it.isNotBlank() }
+                        ?.let { "${failure.javaClass.simpleName}：${it.take(120)}" }
+                        ?: "主进程代理失败（${failure.javaClass.simpleName}）",
+                )
             }
+        }
     }
 
     /**
@@ -283,21 +224,12 @@ internal class JsCallbackProxy(
         return HostReply(true, JsonPrimitive(code), null)
     }
 
-    /**
-     * 一次外呼的等待。`withTimeout` 兜的是**没配 timeoutMs 的请求**：`ScriptTransport` 至今不响应
-     * 协程取消（阻塞的 `Call.execute()` 没接 `call.cancel()`，取消后仍会跑满整轮重试；该缺口登记在
-     * `docs/test-coverage-todo.md`），阻塞中的 OkHttp 调用不会被这里打断，真正的上限是
-     * 客户端自己的 connect/read 超时。这条 await 保证的是**受理回调的 binder 线程不被无限期占住**
-     * ——否则同一帧后续回调会一直排在这条线程上，后面排队的源跟着一起等。
-     */
-    private suspend fun <T> await(api: String, host: String, block: suspend () -> T): T =
-        try {
-            withTimeout(limits.wallClockMs.milliseconds) { block() }
-        } catch (_: TimeoutCancellationException) {
-            throw JsApiRejectedException(
+    /** 回调的等待预算覆盖整轮重试，超时会连带取消正在取体或探测的 Call。 */
+    private suspend fun <T : Any> await(api: String, host: String, block: suspend () -> T): T =
+        withTimeoutOrNull(limits.wallClockMs) { block() }
+            ?: throw JsApiRejectedException(
                 "「$api $host」在 ${limits.wallClockMs}ms 内没回结果（超时按请求失败处置）",
             )
-        }
 
     private fun requestOf(url: String, options: ScriptUrlOptions) = ScriptRequest(
         url = url,
@@ -307,6 +239,7 @@ internal class JsCallbackProxy(
         charset = options.charset,
         timeoutMs = options.timeoutMs,
         retry = options.retry,
+        limitBytes = limits.maxHostReplyBytes,
     )
 
     /**
@@ -474,8 +407,8 @@ internal class JsCallbackProxy(
  */
 internal class HeadStatusProbe(private val client: OkHttpClient) {
 
-    suspend fun status(url: String): Int = withContext(Dispatchers.IO) {
+    suspend fun status(url: String): Int {
         val request = Request.Builder().url(url).method("HEAD", null).build()
-        client.newCall(request).execute().use { response -> response.code }
+        return client.newCall(request).readResponse { it.code }
     }
 }

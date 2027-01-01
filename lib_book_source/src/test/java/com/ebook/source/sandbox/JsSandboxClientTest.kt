@@ -1,6 +1,9 @@
 package com.ebook.source.sandbox
 
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit.SECONDS
+import okhttp3.OkHttpClient
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -10,12 +13,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/**
- * 客户端的四种「不体面」路径都在这张表里：断连重放、拒绝重放、重入自锁、主线程阻塞。
- *
- * 真通道在 JVM 上不可用，因此全部用例用 [FakeChannel] 顶替——被测的是策略不是传输，
- * 这正是把 [JsChannel] 定成零 Android 依赖的理由。
- */
 class JsSandboxClientTest {
 
     /** 记录每一帧；行为由构造它的 lambda 脚本化（可以回调 handler、可以抛死、可以回指定帧） */
@@ -39,7 +36,6 @@ class JsSandboxClientTest {
     private fun clientWith(
         vararg behaviours: (String, (String) -> String) -> String,
         limits: JsLimits = JsLimits(),
-        handler: HostHandler = HostHandler { _, _ -> HostReply(ok = true, data = null, error = null) },
         isMainThread: () -> Boolean = { false },
     ): Pair<JsSandboxClient, MutableList<FakeChannel>> {
         val opened = mutableListOf<FakeChannel>()
@@ -50,13 +46,15 @@ class JsSandboxClientTest {
             },
             limits = limits,
             clock = { 5_000L },
-            hostHandler = handler,
             isMainThread = isMainThread,
         )
         return client to opened
     }
 
     private fun inv() = JsInvocation(JsMode.SEGMENT, "result", mapOf("result" to "正文"))
+
+    private fun JsSandboxClient.execute(invocation: JsInvocation) =
+        execute(invocation) { _, _ -> HostReply(false, null, "未提供回调") }
 
     private fun okFrame(text: String) = JsProtocol.encodeOutcome(JsOutcome(JsStatus.OK, stringJson(text)))
 
@@ -86,22 +84,33 @@ class JsSandboxClientTest {
     }
 
     @Test
-    fun `并发执行时同一时刻只有一帧在飞`() {
-        // 断言的是不变量（峰值并发恒为 1），不是任何时序：正确实现下这条永远不会假失败，
-        // 所以不需要 sleep 或闩来「猜」另一个线程跑到哪儿了。
-        val inFlightNow = AtomicInteger()
-        val peak = AtomicInteger()
-        val (client, opened) = clientWith({ _, _ ->
-            peak.accumulateAndGet(inFlightNow.incrementAndGet()) { a, b -> maxOf(a, b) }
-            val frame = okFrame("x")
-            inFlightNow.decrementAndGet()
-            frame
-        })
-        val threads = (1..4).map { Thread { repeat(20) { client.execute(inv()) } } }
-        threads.forEach(Thread::start)
-        threads.forEach(Thread::join)
-        assertEquals("多源并行解析时沙箱是串行点（ADR-0028 偏差 6），一帧在飞的前提才有意义", 1, peak.get())
-        assertEquals("排队不能把请求弄丢：4 线程 × 20 次必须一落地全投出去", 80, opened.sumOf { it.frames.size })
+    fun `并发书源排队执行且回调只交给各自任务`() {
+        val entered = CountDownLatch(1)
+        val queued = CountDownLatch(1)
+        val (client, _) = clientWith(
+            { _, relay ->
+                entered.countDown()
+                check(queued.await(5, SECONDS))
+                val reply = relay(JsProtocol.encodeHostCall("getVar", """["key"]"""))
+                okFrame(JsProtocol.decodeHostReply(reply).data!!.jsonPrimitive.content)
+            },
+            isMainThread = {
+                if (entered.count == 0L) queued.countDown()
+                false
+            },
+        )
+        val host = JsSandboxHost(client, OkHttpClient())
+        fun read(value: String) = host.call(HostHandler { _, _ -> HostReply(true, stringJson(value), null) }, inv())
+        val worker = Executors.newSingleThreadExecutor()
+        try {
+            val first = worker.submit<JsOutcome> { read("甲") }
+            assertTrue(entered.await(5, SECONDS))
+            assertEquals("乙", read("乙").text)
+            assertEquals("甲", first.get(5, SECONDS).text)
+        } finally {
+            queued.countDown()
+            worker.shutdownNow()
+        }
     }
 
     @Test
@@ -151,10 +160,13 @@ class JsSandboxClientTest {
         var relayed = 0
         val (client, opened) = clientWith({ _, relay ->
             relay(JsProtocol.encodeHostCall("ajax", """{"url":"https://a"}"""))
-            relayed++
             throw ChannelDeadException("回调之后断连")
         })
-        assertEquals(JsStatus.UNAVAILABLE, client.execute(inv()).status)
+        val outcome = client.execute(inv()) { _, _ ->
+            relayed++
+            HostReply(true, null, null)
+        }
+        assertEquals(JsStatus.UNAVAILABLE, outcome.status)
         assertEquals(1, relayed)
         assertEquals("已经替脚本发过一次网络请求，重放就是同一页请求两次", 1, opened.size)
     }
@@ -178,12 +190,12 @@ class JsSandboxClientTest {
                 relayedBack = relay(JsProtocol.encodeHostCall("ajax", """{"url":"https://a"}"""))
                 okFrame("done")
             },
-            handler = HostHandler { api, args ->
-                seen += api to args
-                HostReply(ok = true, data = stringJson("<html>正文</html>"), error = null)
-            },
         )
-        assertEquals(JsStatus.OK, client.execute(inv()).status)
+        val outcome = client.execute(inv()) { api, args ->
+            seen += api to args
+            HostReply(ok = true, data = stringJson("<html>正文</html>"), error = null)
+        }
+        assertEquals(JsStatus.OK, outcome.status)
         assertEquals("ajax", seen.single().first)
         assertTrue(seen.single().second.contains("https://a"))
         val reply = JsProtocol.decodeHostReply(relayedBack)
@@ -199,34 +211,26 @@ class JsSandboxClientTest {
                 relayedBack = relay(JsProtocol.encodeHostCall("ajax", "{}"))
                 okFrame("done")
             },
-            handler = HostHandler { _, _ -> throw IllegalStateException("代理内部炸了") },
         )
-        assertEquals("脚本自身成功与否由它自己决定，主进程代理坏了不算脚本失败", JsStatus.OK, client.execute(inv()).status)
+        val outcome = client.execute(inv()) { _, _ -> error("sensitive") }
+        assertEquals(JsStatus.OK, outcome.status)
         val reply = JsProtocol.decodeHostReply(relayedBack)
         assertFalse(reply.ok)
-        assertTrue(reply.error!!.contains("代理内部炸了"))
+        assertFalse(reply.error.orEmpty().contains("sensitive"))
     }
 
     @Test
     fun `host 回调里再发起 execute 立刻失败，不去等一把永远还不来的锁`() {
-        val opened = mutableListOf<FakeChannel>()
         var nested: JsOutcome? = null
-        lateinit var client: JsSandboxClient
-        client = JsSandboxClient(
-            openChannel = {
-                FakeChannel { _, relay ->
-                    relay(JsProtocol.encodeHostCall("evaluateRule", "{}"))
-                    okFrame("外层完成")
-                }.also { opened += it }
-            },
-            limits = JsLimits(),
-            clock = { 5_000L },
-            hostHandler = HostHandler { _, _ ->
-                nested = client.execute(inv())
-                HostReply(ok = false, data = null, error = "嵌套脚本不支持")
-            },
-        )
-        assertEquals(JsStatus.OK, client.execute(inv()).status)
+        val (client, opened) = clientWith({ _, relay ->
+            relay(JsProtocol.encodeHostCall("evaluateRule", "{}"))
+            okFrame("外层完成")
+        })
+        val outer = client.execute(inv()) { _, _ ->
+            nested = client.execute(inv())
+            HostReply(ok = false, data = null, error = "嵌套脚本不支持")
+        }
+        assertEquals(JsStatus.OK, outer.status)
         assertEquals(JsStatus.UNAVAILABLE, nested?.status)
         assertTrue(nested!!.error!!.contains("嵌套"))
         assertEquals("嵌套请求不该再去开一条通道", 1, opened.size)

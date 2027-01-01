@@ -2,44 +2,104 @@ package com.ebook.api.service.source
 
 import com.ebook.api.entity.BookSourceRule
 import com.ebook.api.intercepter.EncodingInterceptor
-import java.nio.charset.Charset
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
+import okhttp3.ResponseBody
+import okhttp3.ResponseBody.Companion.asResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import okio.ForwardingSource
+import okio.buffer
+import retrofit2.HttpException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.charset.Charset
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
-/**
- * 原生书源取文的 JVM 回归：非 UTF-8 站点必须按 `rule.charset` 显式字节解码（GET 与 POST 两条分支
- * 同一条口径），且带路径的源地址不能被 Retrofit 的 baseUrl 尾斜杠校验挡下。
- *
- * 客户端顺序与生产一致：先 `EncodingInterceptor("UTF-8")` 强改 Content-Type，
- * 再由假拦截器返回原始字节。若取文层走 `body.string()`，GBK 字节会先按 UTF-8 解坏，
- * 后补的 ISO-8859-1 回解救不回来（docs/architecture.md §6.3）。
- */
 class BookSourceNetworkTest {
 
-    /** 假客户端实际发出的请求，用于锁「解析用的地址」与「请求用的地址」同源 */
-    private val sent = mutableListOf<okhttp3.Request>()
+    private val sent = mutableListOf<Call>()
 
-    private fun clientReturning(body: ByteArray, contentType: String = "text/html"): OkHttpClient =
+    private fun clientReturning(body: ByteArray): OkHttpClient =
+        clientReturning(body.toResponseBody("text/html".toMediaTypeOrNull()))
+
+    private fun clientReturning(body: ResponseBody, code: Int = 200): OkHttpClient =
         OkHttpClient.Builder()
             .addInterceptor(EncodingInterceptor("UTF-8"))
             .addInterceptor { chain ->
-                sent += chain.request()
+                sent += chain.call()
                 Response.Builder()
                     .request(chain.request())
                     .protocol(Protocol.HTTP_1_1)
-                    .code(200)
+                    .code(code)
                     .message("OK")
-                    .body(body.toResponseBody(contentType.toMediaTypeOrNull()))
+                    .body(body)
                     .build()
             }
             .build()
+
+    @Test(timeout = 10_000)
+    fun `收到响应头后取消取文会中断仍在读取的请求`() = runBlocking {
+        val reading = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val stream = object : ForwardingSource(Buffer()) {
+            override fun read(sink: Buffer, byteCount: Long): Long {
+                reading.complete(Unit)
+                check(release.await(5, TimeUnit.SECONDS))
+                return -1
+            }
+        }
+        val rule = BookSourceRule(url = "https://fixture.invalid/")
+        val network = BookSourceNetwork(rule, clientReturning(stream.buffer().asResponseBody()))
+        val job = launch(Dispatchers.IO) { network.getPage("chapter") }
+        try {
+            reading.await()
+            job.cancel()
+            assertTrue(sent.single().isCanceled())
+        } finally {
+            release.countDown()
+        }
+    }
+
+    @Test
+    fun `目录可容纳超过普通页面上限的响应`() = runTest {
+        val rule = BookSourceRule(url = "https://fixture.invalid/")
+        val content = ByteArray(MAX_SOURCE_PAGE_BYTES + 1)
+        val network = BookSourceNetwork(rule, clientReturning(content))
+        val failure = runCatching { network.getPage("book") }.exceptionOrNull()
+        assertTrue(failure is SourceResponseTooLargeException)
+        assertEquals(1, sent.size)
+        val toc = BookSourceNetwork(rule, clientReturning(content)).getTocPage("toc")
+        assertEquals(content.size, toc.length)
+    }
+
+    @Test
+    fun `错误响应保留状态码并在缓冲错误体前关闭`() = runTest {
+        val bytes = Buffer().writeUtf8("unneeded")
+        var closed = false
+        val source = object : ForwardingSource(bytes) {
+            override fun close() {
+                closed = true
+                super.close()
+            }
+        }
+        val client = clientReturning(source.buffer().asResponseBody(), code = 503)
+        val rule = BookSourceRule(url = "https://fixture.invalid/")
+        val failure = runCatching { BookSourceNetwork(rule, client).getPage("book") }.exceptionOrNull()
+        assertTrue(failure is HttpException && failure.code() == 503)
+        assertTrue(closed)
+        assertEquals("unneeded", bytes.readUtf8())
+    }
 
     @Test
     fun `非 UTF-8 书源按 rule charset 显式字节解码`() = runTest {
@@ -52,43 +112,38 @@ class BookSourceNetworkTest {
         assertEquals("GBK 原始字节必须在第一次解码时就按 rule.charset 解，不能先走 UTF-8", expected, actual)
     }
 
-    /**
-     * POST 分支走的是另一个 Retrofit 方法（`postPage`），返回类型同为 `ResponseBody`；
-     * 只在 GET 上锁字节解码会漏掉这条——它的 charset 还额外进了请求体的 mediaType。
-     */
     @Test
-    fun `POST 分支同样按 rule charset 显式字节解码`() = runTest {
+    fun `POST 请求和响应都使用书源字符集并保留自定义请求头`() = runTest {
         val expected = "搜索结果 中文正文"
         val rule = BookSourceRule(
             url = "https://gbk.example/",
             charset = "gbk",
             method = "POST",
-            body = "q=test",
+            headers = mapOf("User-Agent" to "reader"),
+            body = "q=中文",
         )
         val network = BookSourceNetwork(rule, clientReturning(expected.toByteArray(Charset.forName("GBK"))))
 
         val actual = network.getPage("https://gbk.example/search")
 
         assertEquals("POST 分支也必须拿原始字节按 rule.charset 解", expected, actual)
-        val request = sent.single()
-        assertEquals("rule.method 为 POST 时必须走 postPage", "POST", request.method)
+        val request = sent.single().request()
+        assertEquals("POST", request.method)
+        assertEquals("reader", request.header("User-Agent"))
         val body = requireNotNull(request.body) { "POST 请求必须带上规则里配的请求体" }
-        assertEquals("表单体逐字送出", 6L, body.contentLength())
-        assertTrue(
-            "mediaType 要带上 rule.charset（buildRequestBody 的口径）",
-            body.contentType()?.toString().orEmpty().contains("charset=gbk"),
-        )
+        val gbk = Charset.forName("GBK")
+        assertEquals(gbk, body.contentType()?.charset())
+        assertEquals(rule.body, Buffer().also(body::writeTo).readString(gbk))
     }
 
     @Test
-    fun `带路径且无尾斜杠的源地址也能创建服务`() = runTest {
+    fun `源根带路径且无尾斜杠时相对链接仍保留路径`() = runTest {
         val html = "<html>ok</html>"
         val rule = BookSourceRule(url = "https://path.example/books", charset = "utf-8")
         val network = BookSourceNetwork(rule, clientReturning(html.toByteArray()))
 
-        val actual = network.getPage("https://path.example/books/1")
-
-        assertEquals("baseUrl 只做 Retrofit 校验，带路径的源地址不能因此炸在构造期", html, actual)
+        network.getPage("1")
+        assertEquals("https://path.example/books/1", sent.single().request().url.toString())
     }
 
     /**
@@ -110,7 +165,7 @@ class BookSourceNetworkTest {
 
         network.getPage("https://root.example/books/list/1")
 
-        assertEquals("解析基准与实际请求必须是同一个地址", "https://root.example/books/list/1", sent.single().url.toString())
+        assertEquals("解析基准与实际请求必须是同一个地址", "https://root.example/books/list/1", sent.single().request().url.toString())
     }
 
     /**

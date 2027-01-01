@@ -21,10 +21,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -43,23 +42,7 @@ import com.therouter.router.Route
 import com.xrn1997.common.mvi.compose.BaseMviComposeActivity
 import dagger.hilt.android.AndroidEntryPoint
 
-/**
- * 修键面板（spec §9.3）：编辑主匹配名/匹配作者，查看当前主键与已关联键列表。
- *
- * 入口：书籍详情页正文底部「编辑匹配信息」（仅已在书架的条目有）。路由参数携带 `noteUrl`。
- *
- * 编辑的是**匹配**名与匹配作者，不是书架显示名（§9.3 把两者分开存的理由：不分开就会出现
- * 「为了对上评论去改用户看到的书名」）。用户在这里修正的正是 `comment_key` 的两个输入项，
- * 保存后系统重算键、切主键并迁移本人评论；书架上的书名一个字都不动。
- * 这个主键同时也是**导入判重的比对对象**（`DuplicateBookDetector.findMatchesFor`）——
- * 在这里改过匹配名，下一次导入同作品时检测就跟着走。
- *
- * UI 结构：
- * - 匹配名/匹配作者输入框（初始值由 loadState 填充，回落至当前书名/作者）
- * - 当前主键只读展示（monospace 字体，便于比对哈希）
- * - 已关联的其他键列表（合并历史），每项右侧有「移除」按钮（拆分操作）
- * - 底部「保存并迁移评论」按钮
- */
+/** 校准评论聚合与导入判重使用的名称和作者，书架显示名保持原样。 */
 @AndroidEntryPoint
 @Route(path = KeyCode.Book.EDIT_BOOK_META_PATH)
 class EditBookMetaActivity : BaseMviComposeActivity<
@@ -73,8 +56,7 @@ class EditBookMetaActivity : BaseMviComposeActivity<
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         toolbarTitle.value = getString(R.string.edit_book_meta_title)
-        val noteUrl = intent.extras?.getString(RouteArgs.NOTE_URL) ?: ""
-        viewModel.dispatch(EditBookMetaIntent.Init(noteUrl))
+        viewModel.dispatch(EditBookMetaIntent.Init(intent.getStringExtra(RouteArgs.ENTRY_ID).orEmpty()))
     }
 
     override suspend fun handleEffect(effect: EditBookMetaEffect) {
@@ -99,18 +81,8 @@ class EditBookMetaActivity : BaseMviComposeActivity<
 
     @Composable
     override fun PageContent(state: EditBookMetaState) {
-        var matchName by remember { mutableStateOf("") }
-        var matchAuthor by remember { mutableStateOf("") }
-
-        // loadState 完成后填充输入框初始值（只在输入框还是空时填充，避免覆盖用户已编辑的内容）
-        LaunchedEffect(state) {
-            if (state.matchName.isNotEmpty() && matchName.isEmpty()) {
-                matchName = state.matchName
-            }
-            if (state.matchAuthor.isNotEmpty() && matchAuthor.isEmpty()) {
-                matchAuthor = state.matchAuthor
-            }
-        }
+        var matchName by rememberSaveable(state.primaryKey) { mutableStateOf(state.matchName) }
+        var matchAuthor by rememberSaveable(state.primaryKey) { mutableStateOf(state.matchAuthor) }
 
         EditBookMetaScreen(
             state = state,
@@ -174,12 +146,14 @@ private fun EditBookMetaScreen(
             style = MaterialTheme.typography.titleMedium,
         )
         OutlinedTextField(
+            enabled = !state.busy,
             value = matchName,
             onValueChange = onMatchNameChange,
             label = { Text(stringResource(R.string.edit_book_meta_match_name)) },
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
+            enabled = !state.busy,
             value = matchAuthor,
             onValueChange = onMatchAuthorChange,
             label = { Text(stringResource(R.string.edit_book_meta_match_author)) },
@@ -224,7 +198,7 @@ private fun EditBookMetaScreen(
                         fontFamily = FontFamily.Monospace,
                         modifier = Modifier.weight(1f),
                     )
-                    TextButton(onClick = { onRemoveKey(key) }) {
+                    TextButton(onClick = { onRemoveKey(key) }, enabled = !state.busy) {
                         Text(
                             text = stringResource(R.string.edit_book_meta_remove),
                             color = MaterialTheme.colorScheme.error,
@@ -239,6 +213,7 @@ private fun EditBookMetaScreen(
         // 保存按钮：重算键 + 迁移评论
         Button(
             onClick = onSave,
+            enabled = !state.busy && matchName.isNotBlank(),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text(stringResource(R.string.edit_book_meta_save))
@@ -295,7 +270,7 @@ private fun EditBookMetaScreenLoadedPreview() {
 }
 
 /**
- * 预览：修键面板的**空态**——`loadState` 还没回答（或这本书从没算过键）。
+ * 预览：修键面板的**空态**——匹配信息尚在加载。
  *
  * `associatedKeys` 为空时「已关联的其他键」整段不该渲染：把标题写成恒显示，页面上就会留下一句
  * 小标题下面空无一物，看起来像加载失败（而这一页的加载失败只发一条轻提示，没有覆盖层可看）。

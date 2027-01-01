@@ -18,7 +18,7 @@ Status: accepted
 
 2. **DAO 与删除路径去掉保护条件**：`deleteUserImported(url)` 改名 `deleteByUrl(url)`，语句里的 `AND is_user_imported = 1` 删除；返回 0 的唯一成因变成「这行本就不存在」；零调用方的 `getCount()`（首启灌库的判据）一并删除，不留零调用方 DAO 技术债。管理页去掉「内置」标记位与置灰的删除项，任何一条源都可删。**禁用不切断归属**这条既有语义不变：删掉源才会让绑它的书显示「书源已失效」。
 
-3. **默认源每次从 Room 现算，SP 只记「用户上次主动选了哪个」**。候选是**全部启用行、不筛格式**（脚本行同样有资格当默认源），选择规则为「SP 命中且启用 → 否则第一条启用行」，收在实现类唯一一处 `defaultFromRows(rows)`；`observeDefaultSource()` 是默认源对外的唯一出口。`currentSource` 同步属性删除、内存快照删除、`resolveSource` 的默认源快路径删除——默认源的 parser 此后与其它源同构，一样进 LRU、一样由写路径的 `evictParser` 失效，于是「覆盖当前默认源」只需一次缓存失效，不再需要「连定义带 parser 一起换」这套口令。`defaultUrlFlow` 降格为**本次会话的重推信号**（`setDefaultSource` 对一条已启用的源只写 SP、不写库，没有它订阅面看不到这次切换），它与 SP 的写入必须成对完成。理由：默认源的真值只有 Room 一处，任何内存镜像都要求在 seeding、导入覆盖、启用/禁用、删除每一处之后同步，漏一处就是「库里已改、解析仍用旧值」且全程零报错。
+3. **默认源从 Room 的启用行现算**。`defaultFromRows` 优先采用仍启用的用户选择，否则取第一条启用行。偏好文件只记上次有效选择，`defaultUrlFlow` 让仅修改偏好的操作也能重算。解析器由 `SourceParserCache.write` 统一失效，避免多维护一套默认源快照。
 
 4. **首帧没有同步初值，页面因此新增一个「还没有结论」档**。`LibrarySourceState` 增加 `Unknown`：书城页面组合的那一刻订阅还没回来，该档**整片留空**——既不画引导语，也不画半截切换器；Room 答复后才落进「有源 / 一条源都没有 / 源在但解析不出来」。理由是首帧的 null 与「没有源」是两件事：拿 `NoSource` 兜底，会让有源用户的每次冷启动都先闪一帧「请先导入书源」的误导文案与导入按钮。承接首装：书城零源空态新增「去导入书源」按钮，跳到同模块的书源管理页；页面与书城同住 `module_find`，集成态与独立态都直接可达，不再需要占位宿主（[ADR-0051](0051-book-source-management-lives-in-module-find.md)）。
 
@@ -42,7 +42,7 @@ Status: accepted
 
 ## 下游影响
 
-- **`lib_ebook_db`**：`AppDatabase` version 6 → 7；`DatabaseModule` 追加 `MIGRATION_6_7`；`BookSourceEntity` 删 `isUserImported`；`BookSourceDao` 的 `deleteUserImported` → `deleteByUrl`、删 `getCount`；提交 Room 生成的 `7.json` schema；新增用裸 `SQLiteConnection` 驱动迁移的 `BookSourceMigration6To7Test`（测试依赖引入 `androidx.sqlite:sqlite-bundled-jvm`，即随包驱动的 JVM 变体）。
+- **`lib_ebook_db`**：`AppDatabase` version 6 → 7；`DatabaseModule` 追加 `MIGRATION_6_7`；`BookSourceEntity` 删 `isUserImported`；`BookSourceDao` 的 `deleteUserImported` → `deleteByUrl`、删 `getCount`；提交 Room 生成的 `7.json` schema；`BookSourceMigration6To7Test` 验证升级只清理内置源，保留用户导入的书源及设置。
 - **`lib_book_common`**：删 assets `default_sources.json`；`BookSourceManager` 删同步属性 `currentSource` 并重写相关 KDoc（接口顶部现在明写「本接口不再有同步读面」）；`BookSourceManagerImpl` 删冷启动清单、seeding、默认源快照与默认源 parser 快路径；`BookSourceItem` 的存在理由改写为「承载管理面专属的出身位」；具名测试替身 `FakeBookSourceManager`（两份）与各处内联实现同步去掉被删成员。
 - **`module_find`**：`LibraryViewModel` 的 `sourceState` 增加 `Unknown` 档、`currentSource` 初值只能为 null；书城零源空态新增「去导入书源」按钮，路由到本模块的书源管理页；`ChoiceBookViewModel` 的归属源改经导航参数传入。
 - **`module_me`**：书源管理页（当时仍在本模块）去掉「内置」标记与置灰删除项；导入落库不再写 `isUserImported`。该页面随后整体迁到 `module_find`（[ADR-0051](0051-book-source-management-lives-in-module-find.md)）。

@@ -2,15 +2,16 @@ package com.ebook.book.sync
 
 import android.app.Application
 import android.net.Uri
-import android.provider.OpenableColumns
 import com.ebook.api.library.LIBRARY_MAX_FILE_BYTES
 import com.ebook.api.library.LibraryBook
-import com.ebook.api.library.LibrarySync
+import com.ebook.api.library.LibraryDocuments
 import com.ebook.book.importer.DuplicateResolution
 import com.ebook.book.importer.ImportDuplicateState
 import com.ebook.book.importer.LocalBookImporter
 import com.ebook.book.importer.LocalImportCoordinator
 import com.ebook.book.importer.RestoreOutcome
+import com.ebook.book.importer.UnsupportedDocument
+import com.ebook.book.importer.documentName
 import com.ebook.common.analyze.local.EpubSizeLimitException
 import com.ebook.common.domain.FileNameMetadata
 import com.ebook.common.domain.ParsedBookMeta
@@ -25,24 +26,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
-internal class UnsupportedDocument : IOException()
 internal class InvalidDocumentSize : IOException()
-
-/** 文档提供方和服务端给出的名字只用于显示与本地判重，不能指定路径或覆盖扩展名。 */
-internal fun documentName(title: String, format: String): String {
-    if (format !in setOf("txt", "epub", "pdf")) throw UnsupportedDocument()
-    val base = title.replace(Regex("""[\\/:*?"<>|\p{Cntrl}]"""), "_").trim(' ', '.').ifEmpty { "book" }
-    // 文件系统通常限制单段 255 字节。按码点截断，给后缀留空间。
-    var end = 0
-    var bytes = 0
-    while (end < base.length) {
-        val next = base.offsetByCodePoints(end, 1)
-        bytes += base.substring(end, next).toByteArray().size
-        if (bytes > 245) break
-        end = next
-    }
-    return base.substring(0, end) + "." + format
-}
 
 /** 不信任提供方报告的长度，最多额外读取一个字节，用以识别超限输入。 */
 internal suspend fun copyDocument(input: InputStream, output: OutputStream, limit: Long = LIBRARY_MAX_FILE_BYTES) {
@@ -72,7 +56,7 @@ internal suspend fun uploadMetadata(original: File, parse: suspend (File) -> Par
 
 class LibraryFiles @Inject constructor(
     private val application: Application,
-    private val api: LibrarySync,
+    private val api: LibraryDocuments,
     private val importer: LocalBookImporter,
     private val coordinator: LocalImportCoordinator,
 ) {
@@ -81,16 +65,13 @@ class LibraryFiles @Inject constructor(
     /** 只上传用户选中的原件。本地书架保存的是切章结果，无法还原上传前字节。 */
     suspend fun upload(uri: Uri): LibraryBook = withScratch { dir ->
         if (uri.scheme != "content") throw UnsupportedDocument()
-        val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: throw UnsupportedDocument()
-        val format = name.substringAfterLast('.', "").lowercase()
-        val original = File(dir, documentName(name.substringBeforeLast('.'), format))
+        val original = File(dir, resolver.documentName(uri))
         resolver.openInputStream(uri)?.use { input ->
             original.outputStream().use { copyDocument(input, it) }
         } ?: throw IOException()
         val meta = uploadMetadata(original, importer::parseMetadata)
         currentCoroutineContext().ensureActive()
-        api.upload(original, meta.title, meta.author, format)
+        api.upload(original, meta.title, meta.author, original.extension)
     }
 
     internal suspend fun restore(

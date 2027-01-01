@@ -10,7 +10,7 @@ import retrofit2.http.Url
  * 使用动态 [Url]（而非相对路径 + 固定 baseUrl），因为 GitHub 与 Gitcode 两源的
  * 完整端点是绝对地址（`https://api.github.com/repos/.../releases/latest` 与
  * `https://api.gitcode.com/api/v5/repos/.../releases/latest`），路径结构不同，
- * 无法收敛到单一 baseUrl。这与书源动态 URL 的既有模式（BookSourceService）一致。
+ * 无法收敛到单一 baseUrl。
  */
 interface ReleaseService {
 

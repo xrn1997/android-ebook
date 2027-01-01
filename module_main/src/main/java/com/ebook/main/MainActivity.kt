@@ -29,10 +29,6 @@ import androidx.navigation.compose.rememberNavController
 import com.ebook.common.provider.IBookProvider
 import com.ebook.common.provider.IFindProvider
 import com.ebook.common.provider.IMeProvider
-import androidx.lifecycle.lifecycleScope
-import com.ebook.api.auth.SessionEvent
-import com.ebook.api.auth.SessionEventBus
-import com.ebook.common.domain.UserSessionManager
 import com.ebook.common.event.KeyCode
 import com.ebook.common.ui.preview.AppPreview
 import com.therouter.TheRouter
@@ -40,9 +36,7 @@ import com.therouter.router.Route
 import com.xrn1997.common.mvi.compose.BaseComposeActivity
 import com.xrn1997.common.util.ToastUtil
 import dagger.hilt.android.AndroidEntryPoint
-import javax.inject.Inject
 import kotlin.system.exitProcess
-import kotlinx.coroutines.launch
 
 /**
  * 主界面（三个 Tab 的宿主容器）。
@@ -51,36 +45,11 @@ import kotlinx.coroutines.launch
  * （见 [enableFitsSystemWindows]）——三个 Tab 的顶栏要画到状态栏后面才有沉浸式观感，
  * 本页不启用 Toolbar（Tab 页各自渲染自己的顶栏），
  * [PageContent] 直接组合 [MainScreen]（系统栏 insets 由本页与各 Tab 页面自行避让）。
- *
- * 会话过期处置：本页是登录后最长驻留的宿主，故由它订阅 [SessionEventBus] 的
- * [SessionEvent.SessionExpired] 事件（规格中的统一收口处置：清会话 + 提示 + 立即跳登录页）；
- * SplashActivity 启动后即结束，不适合承担长时订阅。
  */
 @AndroidEntryPoint
 @Route(path = KeyCode.Main.MAIN_PATH)
 class MainActivity : BaseComposeActivity() {
     private var exitTime: Long = 0
-
-    @Inject
-    lateinit var sessionEventBus: SessionEventBus
-
-    @Inject
-    lateinit var userSessionManager: UserSessionManager
-
-    override fun onCreate(savedInstanceState: android.os.Bundle?) {
-        super.onCreate(savedInstanceState)
-        // 会话「救不回来」（refresh 失败）的统一处置：事件由网络层收口发射，此处幂等执行
-        lifecycleScope.launch {
-            sessionEventBus.events.collect { event ->
-                if (event is SessionEvent.SessionExpired) {
-                    // 清会话走挂起出口：IO 派发、NonCancellable 段与失败日志都收在接口里（ADR-0056）
-                    userSessionManager.endSession()
-                    ToastUtil.showShort(this@MainActivity, getString(R.string.session_expired))
-                    TheRouter.build(KeyCode.Login.LOGIN_PATH).navigation()
-                }
-            }
-        }
-    }
 
     override fun enableToolbar(): Boolean = false
 

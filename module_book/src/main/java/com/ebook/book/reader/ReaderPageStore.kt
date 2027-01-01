@@ -46,11 +46,7 @@ internal class ReaderPageStore(
 
     fun ensureLoad(key: ReaderPageKey) {
         if (jobs.containsKey(key)) return
-        // 已就绪的页不重抓：job 完成即从 [jobs] 注销，只看 jobs 去重会让前端重算把仍是
-        // Loaded 的来路页打回 Loading 再抓一遍（快速回翻时刚读过的那页会闪一下转圈，
-        // 白跑一次 DB/网络 + 整章重排）。翻页只改窗口、不改排版，Loaded 的正文不会失效；
-        // 真正的换装点（字号/跳章/换翻页方式）走 [clear]，那里已清空 [pages]，不受本短路影响；
-        // [reload] 只挂在错误态重试按钮上（Error 不是 Loaded），也不会被挡。
+        // 重组和回翻复用已加载页，正文改变时由控制器显式失效。
         if (pages[key] is ReaderPageUi.Loaded) return
         pages[key] = ReaderPageUi.Loading
         jobs[key] = scope.launch {
@@ -70,10 +66,18 @@ internal class ReaderPageStore(
         }
     }
 
-    /** 加载失败重试（只挂在错误态的重试按钮上，Error 不是 Loaded 故不被 ensureLoad 短路挡下） */
     fun reload(key: ReaderPageKey) {
-        jobs.remove(key)?.cancel()
+        discard(key)
         ensureLoad(key)
+    }
+
+    fun invalidateChapter(chapterIndex: Int) {
+        pages.keys.filter { it.chapterIndex == chapterIndex }.forEach(::discard)
+    }
+
+    private fun discard(key: ReaderPageKey) {
+        pages.remove(key)
+        jobs.remove(key)?.cancel()
     }
 
     /** 跳转/换装点：取消全部在途任务并清空状态 */
@@ -90,9 +94,6 @@ internal class ReaderPageStore(
      * 三个键；滚屏模式保留锚点章 ±2 章的全部块——半径单位是**章**而不是块，理由见类 KDoc。
      */
     fun retain(keep: Set<ReaderPageKey>) {
-        pages.keys.toList().filter { it !in keep }.forEach {
-            pages.remove(it)
-            jobs.remove(it)?.cancel()
-        }
+        pages.keys.filter { it !in keep }.forEach(::discard)
     }
 }

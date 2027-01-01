@@ -17,7 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -58,8 +58,8 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import com.ebook.api.entity.BookSourceRule
 import com.ebook.api.entity.SourceDefinition
-import com.ebook.common.event.FROM_SEARCH
 import com.ebook.common.event.KeyCode
+import com.ebook.common.event.openBookDetail
 import com.ebook.common.ui.BookCover
 import com.ebook.common.ui.CommonUiTokens
 import com.ebook.common.ui.EmptyState
@@ -73,30 +73,32 @@ import com.ebook.common.ui.preview.sampleScriptSource
 import com.ebook.common.ui.preview.sampleSearchBook
 import com.ebook.common.ui.preview.sampleSearchBooks
 import com.ebook.db.entity.LibraryKindBookListEntity
+import com.ebook.common.util.reportFailure
 import com.ebook.db.entity.SearchBookEntity
 import com.ebook.find.R
 import com.ebook.find.entity.BookType
 import com.ebook.find.mvvm.viewmodel.LibraryIntent
 import com.ebook.find.mvvm.viewmodel.LibrarySourceState
 import com.ebook.find.mvvm.viewmodel.LibraryViewModel
+import com.xrn1997.common.mvi.compose.CollectSideEffect
+import com.xrn1997.common.util.ToastUtil
 import com.therouter.TheRouter
 import com.xrn1997.common.ui.RefreshableList
 
-/**
- * 书城页（Compose）：替代原 MainFindFragment（ViewBinding + RefreshView 壳）。
- *
- * - 刷新容器：lib_common 的 [RefreshableList]（Material3 PullToRefreshBox），由 [LibraryViewModel.uiState] 的 `refresh` 快照驱动
- * - 工具栏：[TopAppBar]（colorSurface 语义色），由本页自己的标题栏承载
- * - 书源（ADR-0016 P3-c）：顶部一颗切换胶囊 + 无可用书源时的引导态。
- *   页面**不主动触发首屏刷新**：书库与分类都由 `LibraryViewModel` 订阅默认源驱动
- */
+/** 默认源的订阅负责首次加载与切换，页面只发出用户操作。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BookstorePage(viewModel: LibraryViewModel = hiltViewModel()) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val writeFailed = stringResource(R.string.book_source_write_failed)
+    CollectSideEffect(viewModel.uiEffect) { effect ->
+        reportFailure("BookstorePage", effect.cause, writeFailed) {
+            ToastUtil.showShort(context, it)
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // 原 toolbarView：书城标题 + colorSurface 背景
         TopAppBar(
             title = { Text(stringResource(R.string.bookstore_title)) },
             colors = TopAppBarDefaults.topAppBarColors(
@@ -302,10 +304,7 @@ private fun LibraryContent(
             ) {
                 bookTypes.forEach { bookType ->
                     BookTypeChip(bookType) {
-                        // 跳分类选书页（url/title/source_url 经 TheRouter withString 落到 intent extras，
-                        // ChoiceBookActivity 直接读 extras：均经 SavedStateHandle，不用 @Autowired）。
-                        // source_url 是「这些分类 url 属于哪个源」——分类页整段会话要锁住它，
-                        // 否则它只能自己去猜一个源，多书源下会拿别人的规则解析这个分类 url
+                        // 分类地址只能用当前书源的规则解析。
                         TheRouter.build(KeyCode.Find.CHOICE_PATH)
                             .withString("url", bookType.url)
                             .withString("title", bookType.bookType)
@@ -335,16 +334,8 @@ private fun LibraryContent(
                 )
             }
         }
-        // 分类书籍列表（对齐原 lkbv_kindbooklist）
-        //
-        // **key 必须含位置**：`kindName` 不是唯一标识——规格 §8.1 明许「缺 `名称::` 的条目标题为空」
-        // （`ExploreUrlFormat` 的 KDoc 同口径），两个以上空标题即撞 key；而书源是用户导入的，
-        // 这条路径不能假设它不会发生。真实事故（2026-09-10，`番茄（发现）`）里一条 `<js>` 形态的
-        // `exploreUrl` 切出 105 条空标题条目，`LazyColumn` 直接抛
-        // `IllegalArgumentException: Key "" was already used` 崩在主线程上。
-        // 列表在换源/刷新时整份替换，位置标识的代价（重组合丢失跨帧同一性）在这里不成立；
-        // 与阅读器目录同一取法（`ReaderPanels` 的 `itemsIndexed(chapters, key = { index, _ -> index })`）。
-        itemsIndexed(kindBooks, key = { index, _ -> index }) { _, kind ->
+        // 分类名可能为空，同一分类也可能出现重复地址，两层列表都按位置标识。
+        items(kindBooks) { kind ->
             KindBookSection(kind, sourceUrl)
         }
     }
@@ -517,43 +508,21 @@ private fun KindBookSection(kind: LibraryKindBookListEntity, sourceUrl: String) 
         LazyRow(
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // **key 取位置，不能取 `noteUrl`**：同一分类行里可以出现两条 `noteUrl` 相同的书——
-            // 解析器只挡空 url（`JsoupBookParser.parseSearchBookWithRule` 与 `ScriptBookParser`
-            // 的发现页条目都是「空则丢弃」），而书城这条链路不像分类选书页那样按 `noteUrl` 去重，
-            // 拿它作 key 会抛 `Key ... was already used` 崩在主线程。
-            // 本卡无每项状态、列表在换源/刷新时整份替换，位置参与 key 的代价在这里不成立
-            // （与上方 kindBooks 同一取法）。也不在页面上 `distinctBy` 收：那等于把重复条目
-            // 可能代表的书整条吞掉，而 key 换成位置就已经不需要靠去重保唯一。
-            itemsIndexed(kind.books, key = { index, _ -> index }) { _, searchBook ->
+            items(kind.books) { searchBook ->
                 LibraryBookCard(searchBook)
             }
         }
     }
 }
 
-/**
- * 横向书籍卡片：封面（共享 [BookCover]，外包 Card 提供轻阴影）+ 书名 + 作者。
- *
- * 封面 **101×123 是刻意不等比的**（2026-09-19 定）：按三行条目那套 3:4 的系数，101 宽的高应是
- * ≈135（见 [com.ebook.common.ui.BookItemLayout.coverWidth] 的说明），但书城首屏那一行不为封面的
- * 比例再涨 12dp。[BookCover] 自身不含固有比例、只按 `ContentScale.Crop` 把图裁满框，于是这个框
- * 上下各啃掉约 6dp——把书名与作者印在封面底边的那批站点会缺那一条。**这是权衡掉的代价，
- * 不是漏改**：窄 9dp（92×123，不裁不涨）与高 12dp（101×135，不裁）两个替代方案都在同一轮被否。
- *
- * 作者为空时不渲染：否则仍占一行行高，同一条横向列表里卡片底部参差
- * （与 [com.ebook.find.view.SearchBookItem] 的「空字段不占位」同一口径）。
- */
+/** 固定首屏高度，封面居中裁切。 */
 @Composable
 private fun LibraryBookCard(searchBook: SearchBookEntity) {
+    val context = LocalContext.current
     Column(
         modifier = Modifier
             .width(101.dp)
-            .clickable {
-                TheRouter.build(KeyCode.Book.DETAIL_PATH)
-                    .withInt("from", FROM_SEARCH)
-                    .withObject("data", searchBook)
-                    .navigation()
-            }
+            .clickable { searchBook.openBookDetail(context) }
     ) {
         Card(
             modifier = Modifier

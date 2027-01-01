@@ -23,9 +23,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
@@ -48,127 +45,42 @@ import com.ebook.common.ui.preview.sampleSearchBook
 import com.ebook.db.entity.BookShelfEntity
 import com.ebook.db.entity.SearchBookEntity
 
-/**
- * 一条候选 + 它与当前书的匹配度标签档。
- *
- * 为什么把标签算好再交下去：`matchScore` 是 [SourceSwitchViewModel] 的 internal 判据，
- * 让面板的长相直接依赖 ViewModel 就等于把这屏锁死在「有 VM」的形态上（`@Preview` 不经 Hilt）。
- * 折成一份不可变的行数据后，根组件只看「这一行标哪一档」，而分数→档位的映射仍在
- * [matchBadgeOf] 那一处，与排序依据同源（VM 只交回排好序的候选、不落存分数）。
- */
-internal data class SourceSwitchCandidate(
-    val book: SearchBookEntity,
-    val badge: MatchBadge,
-)
-
-/**
- * 阅读中换源的候选弹层（ADR-0016 决策 8，P3-d）的**壳层**。
- *
- * 形态对齐阅读器既有面板的弹层惯例（`ModalBottomSheet` + 半屏限高列表 + `navigationBarsPadding`）：
- * 五个面板已是同一套 chrome，另立一套会让「从菜单里滑出来的东西」有两种脾气。
- * **不额外套 MaterialTheme**——本弹层是阅读页组合的后代，自然解析到基类 `AppTheme` 装配点那份
- * colorScheme，与其余 chrome 同随外观主题深浅色（docs/architecture.md「主题与阅读器两层口径」：全局主题由基类/页面装配点提供）。
- *
- * 留在这一层的三件事都带 ViewModel 或本地状态，搬进根组件就再也预览不了：
- * - 四个状态流的收集
- * - 打开即搜一轮（[LaunchedEffect]，以 noteUrl 作 key）
- * - 换源闸门 `pendingUrl` 与面板内联的失败提示 `failureHint`（异步结果回来时才清/置）
- *
- * @param viewModel 候选与换源的 ViewModel（`hiltViewModel()` 在宿主处取得后传入，本组件不自己拿：
- *   与下载中心的 [com.ebook.book.download.BookChapterSelectPage] 一样保持「纯展示 + 回调」的形态，方便宿主决定用哪个作用域的 VM）
- * @param oldShelf 阅读器当前正在读的条目：书名/作者用作搜索词，`tag` 用于排除所属源
- * @param onDismiss 关闭弹层
- * @param onSwitched 换源成功：把 [SourceSwitchOutcome] 交给宿主，由它把阅读器整体切到新条目。
- *   失败不会走到这里，也不会关弹层——失败时用户手上的处置就是「另选一本」
- */
+/** 候选搜索归面板，提交和结果归发起换源的阅读会话。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SourceSwitchSheet(
     viewModel: SourceSwitchViewModel,
     oldShelf: BookShelfEntity,
+    pendingUrl: String?,
+    failure: Throwable?,
     onDismiss: () -> Unit,
-    onSwitched: (SourceSwitchOutcome) -> Unit,
+    onSwitch: (SearchBookEntity) -> Unit,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
 
     val bookName = oldShelf.bookInfo?.name.orEmpty()
     val bookAuthor = oldShelf.bookInfo?.author.orEmpty()
 
-    // 打开即搜一轮（只搜第 1 页）。以 noteUrl 作 key：面板每次从关闭到打开都是一次新组合，
-    // LaunchedEffect 必然重跑；SearchCandidates 自己在开头清零候选与进度，
-    // 所以「换完一本再打开面板」看到的不会是上一轮的残留。
-    LaunchedEffect(oldShelf.noteUrl) {
-        viewModel.dispatch(
-            SourceSwitchIntent.SearchCandidates(bookName, bookAuthor, oldShelf.tag)
-        )
+    LaunchedEffect(oldShelf.noteUrl, oldShelf.tag, bookName, bookAuthor) {
+        viewModel.dispatch(SourceSwitchIntent.SearchCandidates(bookName, bookAuthor, oldShelf.tag))
     }
-
-    // 提交中的候选 noteUrl：既是「一次只允许一笔换源」的闸门，也是那一行的加载指示依据。
-    // 换源要抓详情 + 抓目录 + 写事务，是条秒级长操作；没有反馈的等待会让用户去点第二行，
-    // 两笔事务交错就可能出现「后点的先完成、界面切到不是用户最后选的那本」。
-    var pendingUrl by remember { mutableStateOf<String?>(null) }
-
-    // 面板内联是这条链路**唯一**的提示出口
-    var failureHint by remember { mutableStateOf<SwitchFailureHint?>(null) }
-    // 候选那一轮的整流出问题由 VM 持有（面板重开就随新一轮清零），点候选的失败由本地状态持有
-    val shownHint = failureHint ?: state.searchFailure?.let { SwitchFailureHint.SearchFailed }
+    val shownHint = failure?.let(::switchFailureHintOf)
+        ?: state.searchFailure?.let { SwitchFailureHint.SearchFailed }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         SourceSwitchSheetContent(
             bookName = bookName,
-            candidates = state.candidates.map {
-                SourceSwitchCandidate(
-                    book = it,
-                    badge = matchBadgeOf(viewModel.matchScore(it, bookName, bookAuthor)),
-                )
-            },
+            candidates = state.candidates,
             progress = state.progress,
             isSearching = state.isSearching,
             failureHint = shownHint,
             pendingUrl = pendingUrl,
-            onSwitch = { book ->
-                // 闸门与 pendingUrl 同处一层：闸门判的就是「这一层手上有没有正在跑的换源」
-                if (pendingUrl != null) return@SourceSwitchSheetContent
-                pendingUrl = book.noteUrl
-                failureHint = null
-                viewModel.dispatch(
-                    SourceSwitchIntent.SwitchSource(oldShelf, book) { result ->
-                        result.fold(
-                            onSuccess = { outcome ->
-                                pendingUrl = null
-                                onSwitched(outcome)
-                            },
-                            // 失败只留一句面板内提示 + 保留弹层：
-                            // 仓库在解析阶段失败时一行库都没动，书架仍是原样
-                            onFailure = { e ->
-                                pendingUrl = null
-                                failureHint = switchFailureHintOf(e)
-                            },
-                        )
-                    }
-                )
-            },
+            onSwitch = onSwitch,
         )
     }
 }
 
-/**
- * 换源面板的**无状态根**：弹层里那一栏内容（docs/architecture.md「无状态根与预览」）。
- *
- * 只吃不可变状态与回调，于是这些形态第一次可以预览、也能被 JVM 渲染用例组合出来。
- * **弹层壳不在这一层**：`ModalBottomSheet` 是独立窗口，设计期拍不出可靠的一张图，
- * 进出场与遮罩仍由 [SourceSwitchSheet] 持有，这一层只画 sheet 的 body。
- *
- * 三态必须都有可见反馈，不许白屏：搜索中且无候选 → 加载行；搜索结束且无候选 → 空态文案；
- * 有候选 → 列表。书源进度只在「本轮还有源没结束」时占一行，结束即收起（分母含失败的源，
- * 所以不会永远差一格，判据见 `SourceSwitchViewModel.finishRound`）。
- *
- * @param candidates 候选行，匹配度标签档已由壳层按 [matchBadgeOf] 折好
- * @param failureHint 要说在列表上方的失败档；null 表示这一轮没有失败。
- *   它是「本地提示优先于整轮失败」两者折完之后的**唯一**结论（口径见 [SourceSwitchSheet]），
- *   根组件不再自己判谁盖谁——两处各判一次就会长出两套优先级。
- * @param pendingUrl 正在换源的那一条候选的 noteUrl；非空时整列表置灰不可点（见 [SourceSwitchSheet]）
- */
+/** 失败时保留候选，提交期间禁用重复选择。 */
 @Composable
 internal fun SourceSwitchSheetContent(
     bookName: String,
@@ -282,15 +194,6 @@ private fun SourceProgressRow(progress: CandidateProgress) {
     }
 }
 
-/**
- * 候选列表。
- *
- * `key = noteUrl`：本仓列表分页已经踩过一次——重复条目会让 Compose 直接抛异常。VM 侧已按
- * `noteUrl` 全局去重（与这里同口径），但把 key 写上才是「同一本书出现两次立刻暴露」的保险。
- *
- * 匹配度标签来自 [SourceSwitchCandidate.badge]（壳层按 `matchScore` 现折，见该类说明）：
- * 档位仍是每次现算、不落存中间量，只是把「算」这一步从长相里挪了出去。
- */
 @Composable
 private fun CandidateList(
     candidates: List<SourceSwitchCandidate>,
@@ -312,7 +215,7 @@ private fun CandidateList(
             ) {
                 CandidateRow(
                     book = row.book,
-                    badge = row.badge,
+                    match = row.match,
                     isApplying = pendingUrl == row.book.noteUrl,
                 )
             }
@@ -329,13 +232,13 @@ private fun CandidateList(
 @Composable
 private fun CandidateRow(
     book: SearchBookEntity,
-    badge: MatchBadge,
+    match: CandidateMatch,
     isApplying: Boolean,
 ) {
-    val badgeLabel = when (badge) {
-        MatchBadge.Exact -> stringResource(R.string.source_switch_badge_exact)
-        MatchBadge.Partial -> stringResource(R.string.source_switch_badge_partial)
-        MatchBadge.AuthorOnly -> stringResource(R.string.source_switch_badge_author)
+    val badgeLabel = when (match) {
+        CandidateMatch.Exact -> stringResource(R.string.source_switch_badge_exact)
+        CandidateMatch.SameTitle, CandidateMatch.RelatedTitle -> stringResource(R.string.source_switch_badge_partial)
+        CandidateMatch.AuthorOnly -> stringResource(R.string.source_switch_badge_author)
     }
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -353,12 +256,12 @@ private fun CandidateRow(
                 shape = CommonUiTokens.pillShape,
                 // 只有「完全匹配」提亮到主色容器：其余两档是「可能不是同一本」的备选，
                 // 都给高亮等于告诉用户这三条同样可靠
-                containerColor = if (badge == MatchBadge.Exact) {
+                containerColor = if (match == CandidateMatch.Exact) {
                     MaterialTheme.colorScheme.primaryContainer
                 } else {
                     MaterialTheme.colorScheme.surfaceVariant
                 },
-                contentColor = if (badge == MatchBadge.Exact) {
+                contentColor = if (match == CandidateMatch.Exact) {
                     MaterialTheme.colorScheme.onPrimaryContainer
                 } else {
                     MaterialTheme.colorScheme.onSurfaceVariant
@@ -546,12 +449,6 @@ private fun SourceSwitchSheetUnknownBookPreview() {
     AppPreview { PreviewSourceSwitchSheet(bookName = "") }
 }
 
-/**
- * 面板 body 的预览装配点：默认喂「三档匹配度的候选」，各档按需覆盖。
- *
- * 与 [com.ebook.book.importer.ImportBookActivity] 的 `PreviewImportBookScreen` 同一口径：预览函数只声明
- * 「哪一档被改了」，回调一律 no-op（这些回调背后是换源事务，设计期既没有 VM 也没有库）。
- */
 @Composable
 private fun PreviewSourceSwitchSheet(
     bookName: String = "山海拾遗",
@@ -572,18 +469,11 @@ private fun PreviewSourceSwitchSheet(
     )
 }
 
-/**
- * 候选行样例：三档匹配度各一条，第二条作者为空、第三条书名与源名都长到该被省略。
- *
- * 书名走 [com.ebook.common.ui.preview.sampleSearchBook]（ebook 域的共享条目形状），
- * 而 [SourceSwitchCandidate] 是本页自己的行数据（实体 + 已折好的档位），故就地组装。
- * `internal` 的理由与 [com.ebook.book.previewDownloadGroups] 同：预览与渲染冒烟测试吃同一份样例。
- */
-internal fun previewSwitchCandidates(): List<SourceSwitchCandidate> = listOf(
-    SourceSwitchCandidate(book = sampleSearchBook(index = 1), badge = MatchBadge.Exact),
+private fun previewSwitchCandidates(): List<SourceSwitchCandidate> = listOf(
+    SourceSwitchCandidate(book = sampleSearchBook(index = 1), match = CandidateMatch.Exact),
     SourceSwitchCandidate(
         book = sampleSearchBook(index = 2, author = ""),
-        badge = MatchBadge.Partial,
+        match = CandidateMatch.SameTitle,
     ),
     SourceSwitchCandidate(
         book = sampleSearchBook(
@@ -591,7 +481,7 @@ internal fun previewSwitchCandidates(): List<SourceSwitchCandidate> = listOf(
             name = "一部书名长得该被省略掉后半段的示例作品",
             origin = "一家站名同样长到会与作者抢同一行的样例书源",
         ),
-        badge = MatchBadge.AuthorOnly,
+        match = CandidateMatch.AuthorOnly,
     ),
 )
 

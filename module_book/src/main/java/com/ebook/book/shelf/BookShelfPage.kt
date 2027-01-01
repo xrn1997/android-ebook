@@ -45,12 +45,11 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ebook.book.importer.ImportBookActivity
-import com.ebook.book.reader.ReadBookActivity
-import com.ebook.book.reader.BookReadViewModel.Companion.OPEN_FROM_APP
+import com.ebook.book.reader.BookReadIntent
+import com.ebook.book.reader.openReader
 import com.ebook.book.download.DownloadManageViewModel
-import com.ebook.book.manager.BitIntentDataManager
-import com.ebook.common.event.FROM_BOOKSHELF
 import com.ebook.common.event.KeyCode
+import com.ebook.common.event.detailRoute
 import com.ebook.book.importer.ParsingBook
 import com.ebook.common.ui.BookItemFrame
 import com.ebook.common.ui.BookItemLayout
@@ -61,7 +60,7 @@ import com.ebook.common.ui.bookItemLineCount
 import com.ebook.common.ui.preview.AppPreview
 import com.ebook.common.ui.preview.sampleShelfBook
 import com.ebook.common.ui.preview.sampleShelfBooks
-import com.ebook.db.entity.BookShelfEntity
+import com.ebook.db.entity.BookShelfSummary
 import com.therouter.TheRouter
 import com.xrn1997.common.ui.RefreshableList
 import com.ebook.book.R
@@ -151,19 +150,8 @@ fun BookShelfPage(
                     parsingBooks = state.parsingBooks,
                     initialLoadDone = state.initialLoadDone,
                     onGoBookstore = onGoBookstore,
-                    onItemClick = { bookShelf ->
-                        val intent = Intent(context, ReadBookActivity::class.java)
-                        intent.putExtra("from", OPEN_FROM_APP)
-                        intent.putExtra("data_key", BitIntentDataManager.putData(bookShelf.copy()))
-                        context.startActivity(intent)
-                    },
-                    onItemLongClick = { bookShelf ->
-                        val key = BitIntentDataManager.putData(bookShelf.copy())
-                        TheRouter.build(KeyCode.Book.DETAIL_PATH)
-                            .withInt("from", FROM_BOOKSHELF)
-                            .withString("data_key", key)
-                            .navigation()
-                    }
+                    onItemClick = { context.openReader(BookReadIntent.OpenFromStore(it.noteUrl, it.entryId, fromShelf = true)) },
+                    onItemLongClick = { it.detailRoute().navigation(context) },
                 )
             }
         } // Column
@@ -181,12 +169,12 @@ fun BookShelfPage(
 @Composable
 internal fun BookShelfBody(
     listState: LazyListState,
-    books: List<BookShelfEntity>,
+    books: List<BookShelfSummary>,
     parsingBooks: List<ParsingBook>,
     initialLoadDone: Boolean,
     onGoBookstore: (() -> Unit)?,
-    onItemClick: (BookShelfEntity) -> Unit,
-    onItemLongClick: (BookShelfEntity) -> Unit,
+    onItemClick: (BookShelfSummary) -> Unit,
+    onItemLongClick: (BookShelfSummary) -> Unit,
 ) {
     // 书目与"解析中"占位都为空即是真空态。二者分开判：只剩占位行时该显示的是
     // 那几行"解析中"，不是空态文案（导入落库的那几秒正是用户唯一在看的反馈）。
@@ -288,10 +276,10 @@ internal fun DownloadQueueAction(remaining: Int, onClick: () -> Unit) {
 @Composable
 fun BookShelfList(
     listState: LazyListState,
-    books: List<BookShelfEntity>,
+    books: List<BookShelfSummary>,
     parsing: List<ParsingBook> = emptyList(),
-    onItemClick: (BookShelfEntity) -> Unit,
-    onItemLongClick: (BookShelfEntity) -> Unit,
+    onItemClick: (BookShelfSummary) -> Unit,
+    onItemLongClick: (BookShelfSummary) -> Unit,
 ) {
     LazyColumn(
         state = listState,
@@ -433,17 +421,13 @@ private fun ParsingShelfItem(title: String) {
  */
 @Composable
 fun BookShelfItem(
-    bookShelf: BookShelfEntity,
+    bookShelf: BookShelfSummary,
     onItemClick: () -> Unit,
     onItemLongClick: () -> Unit,
 ) {
     val typography = MaterialTheme.typography
-    // 读 bookShelf.chapterList（书架查询时由 getAllBooksWithDetails() 回填；本地书由
-    // LocalBookImporter 回填），不用 bookInfo.chapterList——它是 @Ignore 不入库、书架流不填充，
-    // 会导致"读至："后为空。与 ReadBookActivity.kt 取章节列表的约定一致。
-    val chapters = bookShelf.chapterList
-    val readToChapter = chapters.getOrNull(bookShelf.durChapter)?.durChapterName.orEmpty()
-    val author = bookShelf.bookInfo?.author ?: ""
+    val readToChapter = bookShelf.readTo.orEmpty()
+    val author = bookShelf.author.orEmpty()
     val maxLines = bookItemLineCount(
         columnHeight = BookItemLayout.columnHeight,
         nameStyle = typography.titleSmall,
@@ -463,15 +447,15 @@ fun BookShelfItem(
             )
         }
     }
-    val coverUrl = bookShelf.bookInfo?.coverUrl ?: ""
+    val coverUrl = bookShelf.coverUrl.orEmpty()
     val coverDescription = stringResource(R.string.cover)
-    val title = bookShelf.bookInfo?.name ?: ""
-    val bottomRight = if (chapters.isNotEmpty()) {
-        stringResource(R.string.chapter_count_format, chapters.size)
+    val title = bookShelf.name.orEmpty()
+    val bottomRight = if (bookShelf.chapterCount > 0) {
+        stringResource(R.string.chapter_count_format, bookShelf.chapterCount)
     } else {
         ""
     }
-    if (shelfInfoRows(readToChapter, author, chapters.size) >= 3) {
+    if (shelfInfoRows(readToChapter, author, bookShelf.chapterCount) >= 3) {
         ShelfItemFull(
             coverUrl = coverUrl,
             coverDescription = coverDescription,
@@ -508,7 +492,12 @@ private fun BookShelfListPreview() {
     AppPreview {
         BookShelfList(
             listState = rememberLazyListState(),
-            books = sampleShelfBooks(3) + sampleShelfBook(index = 4, durChapter = 0),
+            books = (sampleShelfBooks(3) + sampleShelfBook(index = 4, durChapter = 0)).map { book ->
+                BookShelfSummary(
+                    book.noteUrl, book.entryId, book.bookInfo?.name, book.bookInfo?.author, book.bookInfo?.coverUrl,
+                    book.durChapter, book.chapterList.size, book.chapterList.getOrNull(book.durChapter)?.durChapterName,
+                )
+            },
             parsing = listOf(ParsingBook(id = "parsing-1", title = "雾都手记")),
             onItemClick = {},
             onItemLongClick = {},

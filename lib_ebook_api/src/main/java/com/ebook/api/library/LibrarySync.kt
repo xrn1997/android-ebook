@@ -5,6 +5,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 
+internal const val MAX_LOCATOR_BYTES = 16 * 1024
 const val LIBRARY_MAX_RULE_BYTES = 1024 * 1024
 const val LIBRARY_MAX_FILE_BYTES = 128L * 1024 * 1024
 
@@ -70,12 +71,12 @@ data class LibraryKey(
     override fun toString(): String = "LibraryKey(id=$id, createdAt=$createdAt)"
 }
 
-/**
- * 用户主动发起的 ebook-server 同步。清单方法取齐各页，失败抛出给上层统一上报。
- * 书源版本及书籍权限由服务端裁定，客户端只传递用户明确选择的版本和授权对象。
- */
-interface LibrarySync {
+/** 清单返回全部分页结果。修订与网络书上传都要确认远端已有的书源。 */
+interface LibrarySourceIndex {
     suspend fun sources(): List<LibrarySource>
+}
+
+interface LibraryRevisions : LibrarySourceIndex {
     suspend fun source(id: Long): LibrarySource
     suspend fun sourceRevision(id: Long, revision: Long): LibrarySource
 
@@ -91,33 +92,48 @@ interface LibrarySync {
         baseRevision: Long,
         baseSourceId: Long = 0L,
     ): LibrarySource
+}
 
+interface LibraryCatalog : LibrarySourceIndex {
     suspend fun books(): List<LibraryBook>
-    suspend fun book(bookId: Long): LibraryBook
     suspend fun deleteBook(bookId: Long)
+    suspend fun saveLink(title: String, author: String, sourceTag: String, url: String): LibraryBook
+}
+
+interface LibraryDocuments {
     suspend fun upload(file: File, title: String, author: String, format: String): LibraryBook
 
     /** 校验长度及摘要后才替换 [destination]，失败清理本次临时文件。 */
     suspend fun download(book: LibraryBook, destination: File)
-    suspend fun saveLink(title: String, author: String, sourceTag: String, url: String): LibraryBook
+}
+
+interface LibraryProgress {
+    suspend fun book(bookId: Long): LibraryBook
 
     /** 有权读取但尚未保存位置时返回 null。撤权或书籍已删除仍抛服务端错误。 */
     suspend fun position(bookId: Long): LibraryPosition?
 
     /** 新建时传 0，更新时提交用户确认的基线。版本冲突交由调用方处理。 */
     suspend fun savePosition(bookId: Long, baseRevision: Long, locator: JsonObject): LibraryPosition
+}
 
+interface LibrarySharing {
     suspend fun grants(bookId: Long): List<LibraryGrant>
     suspend fun share(bookId: Long, userId: Long, enabled: Boolean)
     suspend fun comments(bookId: Long): List<LibraryComment>
     suspend fun comment(bookId: Long, content: String): LibraryComment
     suspend fun deleteComment(bookId: Long, commentId: Long)
+}
+
+interface LibraryKeys {
     suspend fun keys(): List<LibraryKey>
 
     /** 服务端返回了凭据却漏发密码时也保留编号，供用户立即撤销。 */
     suspend fun issueKey(name: String): LibraryKey
     suspend fun revokeKey(id: Long)
+}
 
-    /** 导出本账号的独立 ZIP，校验中央目录和清单版本后才替换 [destination]。 */
+fun interface LibraryExport {
+    /** 导出本账号的独立 ZIP，验证清单与全部原件后才替换 [destination]。 */
     suspend fun archive(destination: File)
 }

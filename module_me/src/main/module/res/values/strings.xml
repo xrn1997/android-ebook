@@ -1,0 +1,11 @@
+<resources>
+    <string name="me_test_login_title">模拟登录</string>
+    <string name="me_test_login_success">登录成功（模拟）</string>
+    <string name="me_test_logout_success">已退出登录（模拟）</string>
+    <string name="me_test_user_nickname">测试用户</string>
+    <string name="me_test_user_account">账号：user_test01</string>
+    <string name="me_test_mode_hint">独立运行模式：module_login 未集成，此处使用模拟账号写入本地会话，用于调试我的页各登录态功能。</string>
+    <string name="me_test_avatar_desc">模拟用户头像</string>
+    <string name="me_test_login_button">一键登录（模拟）</string>
+    <string name="me_test_reset_login">重置为未登录态</string>
+</resources>

@@ -17,7 +17,7 @@ Status: accepted
 3. **登录**：`POST /api/auth/login {email, password}`，返回双 token + user——登录是签发会话的唯一主动路径。
 4. **找回密码纯邮箱**：`forgot-password/send-code {email}` → `forgot-password/reset {email, code, new_password}`；验证码正确性一律由服务端在重置时校验，客户端不做本地假码校验——旧「本地生成验证码弹窗」已删除，服务端校验是单一事实源。
 5. **密码管理双模式**：已登录改密（编辑资料页入口 → 改密页 LOGGED_IN 模式，旧密码服务端校验）；忘记密码（登录页入口 → 验证身份页 → 改密页 RESET 模式）——两条路径的用户身份确认方式不同，已登录凭旧密码、未登录凭邮箱验证码。
-6. **序列化边界翻译用逐字段 `@SerialName`**：服务端载荷为蛇形（`refresh_token`/`old_password`/`uid`/`avatar` 等），Kotlin 属性保持驼峰；拒绝在 Json 配置上开全局 `NamingStrategy.SnakeCase`——该 Json 实例的管辖范围内还有不可控载荷（三方书源等），全局规则是隐性风险；逐字段标注让每个 DTO 的线上键显式可查。`User` 实体属性名（`id`/`image`）不动（UI/Parcelable 层广泛使用），仅边界翻译。
+6. 各字段通过 `@SerialName` 标记线上键，保留 Kotlin 属性名。全局命名策略还会影响共用 JSON 配置的第三方书源。
 
 ## 被拒方案
 

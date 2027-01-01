@@ -35,7 +35,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import com.ebook.api.library.LibraryBook
 import com.ebook.api.library.LibraryComment
+import com.ebook.book.MAX_COMMENT_LENGTH
 import com.ebook.book.R
+import com.ebook.book.validComment
 import com.ebook.common.R as CommonR
 import com.ebook.common.ui.CommonItemCard
 import com.ebook.common.ui.CommonUiTokens
@@ -125,7 +127,7 @@ internal fun LibraryDiscussion(
                 modifier = Modifier.weight(1f),
                 maxLines = 3,
                 isError = state.draft.isNotBlank() && !state.draft.trim().validComment(),
-                placeholder = { Text(stringResource(R.string.library_draft)) },
+                placeholder = { Text(stringResource(R.string.library_draft, MAX_COMMENT_LENGTH)) },
             )
             Button(onClick = { send(LibraryIntent.Post) }, enabled = ready && state.draft.trim().validComment()) {
                 Text(stringResource(R.string.send))
@@ -216,7 +218,7 @@ private fun AccessPanel(
             access.failed -> {
                 Text(stringResource(R.string.library_access_failure))
                 TextButton(onClick = { send(LibraryIntent.ManageAccess(owner)) }) {
-                    Text(stringResource(R.string.retry))
+                    Text(stringResource(CommonR.string.retry))
                 }
             }
             adding -> Column(

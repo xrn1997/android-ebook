@@ -26,40 +26,19 @@ import com.ebook.common.ui.CommonCard
 import com.ebook.common.ui.CommonUiTokens
 import com.ebook.common.ui.SectionLabel
 
-/**
- * 更多设置面板（替代原 MoreSettingPop）：翻页方式选择 + 按键翻页 / 点击翻页开关。
- *
- * 翻页方式（互斥二选一）单独一张卡，与下面的两个开关分开：「选哪一档」与
- * 「某个输入能不能翻页」是两类设置，单选钮与开关并排会让人以为单选也是一种开关。
- *
- * 开关行收进 [CommonCard] 分组并补齐说明文案（对齐共享设计语言，ADR-0006）；
- * 行间分割线按本面板的图标列缩进（[ReaderChromeTokens.switchDividerIndent]），
- * 不用 CommonListDivider 的 64dp——本卡开关行的内边距基准与 CommonListItem 不同。
- *
- * @param onTurnModeChanged 翻页方式即时回调，传的是翻页方式索引（0 = 左右翻页、1 = 上下滚屏，
- *   口径同 `ReadBookControl.turnModeIndex`）。开关与选中态由 `ReadBookControl.settings` 驱动，
- *   唯独换模式仍需回调宿主：新容器要等重组后才成形，落点换算要等新视口回报（见 ReadBookScreen
- *   的 `pendingTurnModeSwitch`），这段时序面板自己做不了。
- */
+/** 切换翻页方式时由宿主在新视口就绪后换算阅读位置。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MoreSettingPanel(
     onDismiss: () -> Unit,
     onTurnModeChanged: (Int) -> Unit,
 ) {
-    // 开关与模式直接取可观察快照：写入即推进，面板不再维护本地镜像；
-    // 翻页方式仍需回调宿主（换模式要快照旧行数并同步导航判据，见 ReadBookScreen）。
     val settings by ReadBookControl.settings.collectAsStateWithLifecycle()
     val canKeyTurn = settings.canKeyTurn
     val canClickTurn = settings.canClickTurn
     val turnModeIndex = settings.turnModeIndex
-    // dragHandle = null：同亮度面板，标题已表明用途、关闭途径齐全，去掉手柄横杠
     ModalBottomSheet(onDismissRequest = onDismiss, dragHandle = null) {
-        Column(
-            modifier = Modifier
-                .padding(horizontal = CommonUiTokens.pagePadding)
-                .padding(top = ReaderChromeTokens.sheetTopPadding)
-        ) {
+        ReaderPanelColumn {
             SheetHeader(stringResource(R.string.setting))
             Spacer(modifier = Modifier.height(CommonUiTokens.sectionSpacing))
             SectionLabel(stringResource(R.string.reader_section_turn))
@@ -126,7 +105,6 @@ fun MoreSettingPanel(
                     )
                 }
             }
-            Spacer(modifier = Modifier.height(ReaderChromeTokens.sheetBottomPadding))
         }
     }
 }

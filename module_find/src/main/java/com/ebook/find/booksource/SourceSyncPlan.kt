@@ -4,7 +4,7 @@ import com.ebook.api.entity.SourceDefinition
 import com.ebook.api.entity.SourceFormat
 import com.ebook.api.library.LIBRARY_MAX_RULE_BYTES
 import com.ebook.api.library.LibrarySource
-import com.ebook.api.library.LibrarySync
+import com.ebook.api.library.LibraryRevisions
 import com.ebook.api.library.ruleDigest
 import com.ebook.api.utils.CoroutineAdapter
 import com.ebook.common.analyze.source.SourceCatalog
@@ -25,10 +25,7 @@ sealed interface SourceChange {
         val sourceId: Long,
     ) : Pending
 
-    data class Download(
-        val previous: SourceDefinition?,
-        val preview: ImportPreviewItem,
-    ) : Pending
+    data class Download(val preview: ImportPreviewItem) : Pending
 
     /** 恢复只提交到服务器，旧版原文不会经过本机规则模型重编码。 */
     data class Revision(
@@ -68,7 +65,7 @@ class SourceSyncPlan @Inject constructor(
     private val catalog: SourceCatalog,
     private val codec: SourceCodec,
     private val imports: SourceImportPlan,
-    private val api: LibrarySync,
+    private val api: LibraryRevisions,
 ) {
     suspend fun prepareUpload(tag: String, remote: LibrarySource?): SourceChange {
         val definition = catalog.getDefinition(tag) ?: return SourceChange.Invalid
@@ -90,14 +87,8 @@ class SourceSyncPlan @Inject constructor(
         val source = api.source(selected.id)
         if (source.copy(ruleJson = null) != selected.copy(ruleJson = null)) return SourceChange.Changed
         val item = checkedPreview(source) ?: return SourceChange.Invalid
-        val previous = catalog.getDefinition(source.tag)
-        val unchanged = when (previous) {
-            is SourceDefinition.Script -> previous.rawJson == source.ruleJson
-            is SourceDefinition.Native -> previous.rule == item.nativeRule
-            null -> false
-        }
-        if (item.isValid && unchanged) return SourceChange.Same
-        return SourceChange.Download(previous, item)
+        if (item.isValid && item.target?.unchanged == true) return SourceChange.Same
+        return SourceChange.Download(item)
     }
 
     /** 传输层已核对原文摘要。这里用既有导入器确认顶层字段、格式与规则声明一致。 */
@@ -196,12 +187,8 @@ class SourceSyncPlan @Inject constructor(
 
     suspend fun restore(change: SourceChange.Download, stillOwner: () -> Boolean = { true }): Boolean {
         val item = change.preview
-        if (!item.isValid || catalog.getDefinition(item.displayUrl) != change.previous ||
-            catalog.getFormatByUrl(item.displayUrl) != item.overwriteFormat
-        ) return false
-        currentCoroutineContext().ensureActive()
-        if (!stillOwner()) throw CancellationException()
-        val outcome = imports.commit(listOf(item))
+        if (!item.isValid) return false
+        val outcome = imports.commit(listOf(item), stillOwner)
         outcome.failures.firstOrNull()?.let { throw it }
         return outcome.success == 1
     }

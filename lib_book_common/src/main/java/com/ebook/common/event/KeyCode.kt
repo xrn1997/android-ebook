@@ -12,15 +12,6 @@ interface KeyCode {
 
     interface Login {
         companion object {
-            //存储是否登录
-            const val SP_IS_LOGIN = "sp_is_login"
-
-            //存储用户名、昵称、头像、id（密码不落盘，无密码键）
-            const val SP_USERNAME = "sp_username"
-            const val SP_IMAGE = "sp_image"
-            const val SP_NICKNAME = "sp_nickname"
-            const val SP_USER_ID = "sp_user_id"
-            const val PATH = "therouter_path" //这个值不能随便改，受制于theRouter
             private const val BASE_PATH = "/ebook/user/"
 
             //登录
